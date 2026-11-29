@@ -45,7 +45,8 @@ def imports():
 
     import marimo as mo
 
-    from scripts import unified_policy, upsampling
+    from scripts import unified_policy
+    from scripts.mode import storage as mode_storage
     from scripts.local_judge import (
         LocalJudgeServer,
         normalize_endpoint,
@@ -76,13 +77,13 @@ def imports():
         server_panel,
         stratified_sample,
         unified_policy,
-        upsampling,
+        mode_storage,
     )
 
 
 @app.cell(hide_code=True)
-def drive_filesystem(mo, upsampling):
-    fs = upsampling.drive_filesystem()
+def drive_filesystem(mo, mode_storage):
+    fs = mode_storage.drive_filesystem()
     mo.output.clear_console()
     return (fs,)
 
@@ -490,10 +491,10 @@ def assemble_system(
 
 
 @app.cell
-def upload(drive_control, fs, mo, s0_dir, upsampling):
+def upload(drive_control, fs, mo, s0_dir, mode_storage):
     _view = None
     if drive_control.value and (s0_dir / "system.json").exists():
-        upsampling.finish_step(s0_dir, {"system": "S0"}, fs, "MoDE/systems/S0")
+        mode_storage.finish_step(s0_dir, {"system": "S0"}, fs, "MoDE/systems/S0")
         _view = mo.callout("S0 uploaded to Drive.", kind="success")
     _view
     return

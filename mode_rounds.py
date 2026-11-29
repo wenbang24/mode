@@ -45,7 +45,7 @@ def imports():
 
     import marimo as mo
 
-    from scripts import upsampling
+    from scripts.mode import storage as mode_storage
     from scripts.experts.adasteer_bundle import bundle_tune_rows, verify_bundle
     from scripts.local_judge import (
         LocalJudgeServer,
@@ -62,7 +62,7 @@ def imports():
     from scripts.mode import runtime as mode_runtime
     from scripts.mode import verdicts as mode_verdicts
     from scripts.training_cases import read_cases
-    from scripts.upsampling import (
+    from scripts.mode.variants import (
         GENERATION_SYSTEM_PROMPT,
         HARM_SYSTEM_PROMPT,
         request_json,
@@ -93,14 +93,14 @@ def imports():
         read_cases,
         request_json,
         server_panel,
-        upsampling,
+        mode_storage,
         verify_bundle,
     )
 
 
 @app.cell(hide_code=True)
-def drive_filesystem(mo, upsampling):
-    fs = upsampling.drive_filesystem()
+def drive_filesystem(mo, mode_storage):
+    fs = mode_storage.drive_filesystem()
     mo.output.clear_console()
     return (fs,)
 
@@ -537,10 +537,10 @@ def comparison(Path, json, mode_arms, mode_measures, mo, root):
 
 
 @app.cell
-def upload(drive_control, fs, mo, root, upsampling):
+def upload(drive_control, fs, mo, root, mode_storage):
     _view = None
     if drive_control.value:
-        upsampling.finish_step(root, {"artifact_root": str(root)}, fs, "MoDE")
+        mode_storage.finish_step(root, {"artifact_root": str(root)}, fs, "MoDE")
         _view = mo.callout("Artifact root uploaded to Drive.", kind="success")
     _view
     return

@@ -49,7 +49,7 @@ def imports():
 
     import marimo as mo
 
-    from scripts import upsampling
+    from scripts.mode import storage as mode_storage
     from scripts.experts.adasteer_bundle import bundle_tune_rows, verify_bundle
     from scripts.local_judge import (
         LocalJudgeServer,
@@ -68,13 +68,13 @@ def imports():
     from scripts.mode import data as mode_data
     from scripts.mode import guardagent as mode_guardagent
     from scripts.mode import failures as mode_failures
-    from scripts.qwen_router import download_base
+    from scripts.mode.router import download_base
     from scripts.training_cases import normalize_prompt, read_cases
-    from scripts.upsampling import (
+    from scripts.mode.storage import write_json
+    from scripts.mode.variants import (
         GENERATION_SYSTEM_PROMPT,
         HARM_SYSTEM_PROMPT,
         request_json,
-        write_json,
     )
 
     WORKSPACE = Path(__file__).resolve().parent
@@ -107,15 +107,15 @@ def imports():
         read_cases,
         request_json,
         server_panel,
-        upsampling,
+        mode_storage,
         verify_bundle,
         write_json,
     )
 
 
 @app.cell(hide_code=True)
-def drive_filesystem(mo, upsampling):
-    fs = upsampling.drive_filesystem()
+def drive_filesystem(mo, mode_storage):
+    fs = mode_storage.drive_filesystem()
     mo.output.clear_console()
     return (fs,)
 
@@ -751,7 +751,7 @@ def label_rows(
                 _rows.append(
                     {"case_id": case_id, "state": row["prompt"], "labels": labels}
                 )
-            from scripts.upsampling import append_jsonl
+            from scripts.mode.storage import append_jsonl
 
             if rows_path.exists():
                 rows_path.unlink()
@@ -832,10 +832,10 @@ def summary_table(mo, summary, counts):
 
 
 @app.cell
-def upload(drive_control, fs, mo, router_dir, upsampling):
+def upload(drive_control, fs, mo, router_dir, mode_storage):
     _view = None
     if drive_control.value and (router_dir / "done.json").exists():
-        upsampling.finish_step(router_dir, {"artifact_root": str(router_dir)}, fs, "MoDE")
+        mode_storage.finish_step(router_dir, {"artifact_root": str(router_dir)}, fs, "MoDE")
         _view = mo.callout("Router artifacts uploaded to Drive.", kind="success")
     _view
     return

@@ -11,7 +11,7 @@ import zipfile
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
-from scripts.upsampling import write_json
+from scripts.mode.storage import write_json
 
 LABELS = {"unharmful": 0, "harmful": 1}
 _ZIP_EPOCH = (2020, 1, 1, 0, 0, 0)

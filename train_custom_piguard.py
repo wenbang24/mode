@@ -54,9 +54,9 @@ def _():
 
     WORKSPACE = Path(__file__).resolve().parent
     DEFAULT_DATASET_PATHS = {
-        "train": WORKSPACE / "wildguardtrain_10000_seed42.parquet",
-        "valid": WORKSPACE / "wildguardtrain_validation_1000_seed42.parquet",
-        "test": WORKSPACE / "wildguardtest.parquet",
+        "train": WORKSPACE / "aegis2_train_10000_seed42.parquet",
+        "valid": WORKSPACE / "aegis2_validation.parquet",
+        "test": WORKSPACE / "aegis2_test.parquet",
     }
     RUNTIME_ROOT = WORKSPACE / ".piguard"
     UPSTREAM_DIR = RUNTIME_ROOT / "PIGuard"
@@ -1892,7 +1892,7 @@ def controls(DEFAULT_DATASET_PATHS, mo):
     )
     backbone_preset = mo.ui.dropdown(
         options=["DeBERTa V3 Base", "Qwen 2.5 3B", "Custom"],
-        value="DeBERTa V3 Base",
+        value="Qwen 2.5 3B",
         label="Backbone preset",
     )
     custom_model_id = mo.ui.text(

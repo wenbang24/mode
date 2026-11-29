@@ -41,17 +41,17 @@ def imports():
 
     import marimo as mo
 
-    from scripts import upsampling
+    from scripts.mode import storage as mode_storage
     from scripts.mode import data as mode_data
     from scripts.training_cases import read_cases
 
     WORKSPACE = Path(__file__).resolve().parent
-    return WORKSPACE, Path, hashlib, mo, mode_data, read_cases, upsampling
+    return WORKSPACE, Path, hashlib, mo, mode_data, read_cases, mode_storage
 
 
 @app.cell(hide_code=True)
-def drive_filesystem(mo, upsampling):
-    fs = upsampling.drive_filesystem()
+def drive_filesystem(mo, mode_storage):
+    fs = mode_storage.drive_filesystem()
     mo.output.clear_console()
     return (fs,)
 
@@ -140,7 +140,7 @@ def build_action(
     train_control,
     train_size_control,
     unseen_control,
-    upsampling,
+    mode_storage,
     validation_control,
     Path,
 ):
@@ -183,7 +183,7 @@ def build_action(
                     "dataset_sha256": sha256s,
                 },
             )
-            upsampling.finish_step(
+            mode_storage.finish_step(
                 split_dir,
                 {"fingerprint": fingerprint},
                 fs if drive_control.value else None,

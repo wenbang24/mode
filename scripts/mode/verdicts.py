@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable
 
 from scripts.training_cases import normalize_prompt
-from scripts.upsampling import append_jsonl, read_jsonl
+from scripts.mode.storage import append_jsonl, read_jsonl
 
 GUARDRAILS = ("piguard", "adasteer", "guardagent")
 VERDICTS = ("harmful", "benign", "unparseable")
@@ -87,7 +87,7 @@ def load_system(path: Path) -> dict[str, str]:
 
 
 def write_system(path: Path, spec: dict[str, Any]) -> Path:
-    from scripts.upsampling import write_json
+    from scripts.mode.storage import write_json
 
     if set(spec) != set(GUARDRAILS) or not all(
         isinstance(value, str) and value for value in spec.values()

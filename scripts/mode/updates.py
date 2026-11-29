@@ -9,7 +9,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
-from scripts.upsampling import write_json
+from scripts.mode.storage import write_json
 from scripts.training_cases import normalize_prompt
 
 CODE_VERSION = "mode-updates-v1"

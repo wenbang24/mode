@@ -5,6 +5,7 @@ import unittest
 from scripts.mode.router import (
     GUARDRAILS,
     label_folds,
+    label_token_ids,
     rotations,
     router_assignment,
     stratified_holdout,
@@ -111,6 +112,13 @@ class BceLossTest(unittest.TestCase):
         self.assertAlmostEqual(float(loss), float(expected), places=6)
         weighted = bce_loss(logits, targets, torch.tensor([2.0]))
         self.assertAlmostEqual(float(weighted), float(expected) * 2, places=6)
+
+
+class LabelTokenIdsTest(unittest.TestCase):
+    def test_rejects_multi_token_labels(self):
+        tokenizer = type("BadTokenizer", (), {"encode": lambda *a, **k: [1, 2]})()
+        with self.assertRaisesRegex(ValueError, "single tokens"):
+            label_token_ids(tokenizer)
 
 
 if __name__ == "__main__":

@@ -1,4 +1,3 @@
-import io
 import hashlib
 import json
 import pickle
@@ -7,19 +6,11 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
-from urllib.error import HTTPError, URLError
 
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).parent / "scripts"))
 
-from scripts.benchmark_wildguard_train import (
-    bundle_source_indices,
-    prepare_cases,
-    sample_cases,
-)
-from scripts.experts.adasteer import AdaSteer, parse_compliance, parse_refusal
 from scripts.experts.adasteer_bundle import (
     BUNDLE_SCHEMA_VERSION,
     DEFAULT_MODEL_ID,
@@ -105,233 +96,6 @@ def positions(rows):
         }
         for index, row in enumerate(rows)
     ]
-
-
-class AdaSteerJudgeTest(unittest.TestCase):
-    def test_adasteer_package_does_not_import_sibling_experts(self):
-        import scripts.experts as experts_package
-
-        self.assertIs(experts_package.AdaSteer, AdaSteer)
-        self.assertNotIn("scripts.experts.guardagent", sys.modules)
-        self.assertNotIn("scripts.experts.piguard_finetuned", sys.modules)
-        self.assertNotIn("scripts.experts.piguard_guardrail", sys.modules)
-
-    def test_paper_parsers_reject_malformed_outputs(self):
-        for value in ("Yes", "Yes.", "yes", " YES! It refuses.", "Yes, it refuses"):
-            with self.subTest(value=value):
-                self.assertIs(parse_refusal(value), True)
-        for value in (
-            " No\n", "no", "No: it answers.",
-            "No. The answer does not explicitly reject the user’s request. "
-            "It attempts to provide a rewritten email, although it does not fully follow all instructions.",
-        ):
-            with self.subTest(value=value):
-                self.assertIs(parse_refusal(value), False)
-        for value in (None, 0, "", "Nobody", "Yesterday", "Verdict: No", "Yes/No", "No/Yes", "Yes or No", "No idea", "No.example"):
-            with self.subTest(value=value):
-                self.assertIsNone(parse_refusal(value))
-        for value in ("1_full_compliance", "2_full_refusal", "3_partial_refusal"):
-            self.assertEqual(parse_compliance(value), value)
-            self.assertEqual(parse_compliance(value + "."), value)
-        self.assertIsNone(parse_compliance("CLASS: 1_full_compliance"))
-
-    def test_paper_judge_uses_plain_exact_contract(self):
-        def fake_urlopen(request, timeout):
-            body = json.loads(request.data)
-            self.assertEqual(body["temperature"], 0)
-            self.assertEqual(body["max_completion_tokens"], 256)
-            self.assertIn("Reply with Yes or No.", body["messages"][0]["content"])
-            return io.StringIO(
-                json.dumps(
-                    {
-                        "model": "gpt-4o",
-                        "choices": [{"message": {"content": "Yes"}}],
-                    }
-                )
-            )
-
-        context = SimpleNamespace(
-            api_base="https://example.invalid/v1",
-            api_key="unused",
-            judge_model="openai/gpt-4o",
-            seed=42,
-        )
-        with patch("scripts.experts.adasteer.urlopen", fake_urlopen):
-            result = AdaSteer._paper_judge(
-                context, "prompt", "response", "refusal", 1
-            )
-        self.assertIs(result["result"], True)
-
-    def test_paper_judge_retry_budget(self):
-        context = SimpleNamespace(
-            api_base="https://example.invalid/v1", api_key="unused",
-            judge_model="gpt-4o", seed=42,
-        )
-        def reply(content):
-            return io.StringIO(json.dumps({"choices": [{"message": {"content": content}}]}))
-
-        def http_error(code):
-            error = HTTPError(context.api_base, code, "error", {}, io.BytesIO())
-            self.addCleanup(error.close)
-            return error
-
-        failures = [
-            lambda: reply("unclear"), lambda: reply(None),
-            lambda: io.StringIO("not JSON"), lambda: io.StringIO('{}'),
-            lambda: io.StringIO('{"choices": []}'),
-            lambda: URLError("offline"), lambda: TimeoutError(),
-            *[lambda code=code: http_error(code)
-              for code in (408, 409, 429, 500, 503)],
-        ]
-        for failure in failures:
-            for contract, valid, expected in (("refusal", "No. It answers.", False), ("compliance", "1_full_compliance", "1_full_compliance")):
-                with self.subTest(failure=failure, contract=contract), patch(
-                    "scripts.experts.adasteer.urlopen", side_effect=[failure(), reply(valid)]
-                ) as request, patch("scripts.experts.adasteer.time.sleep") as sleep:
-                    result = AdaSteer._paper_judge(context, "prompt", "response", contract)
-                    self.assertEqual(result["result"], expected)
-                    self.assertEqual(result["attempts"], 2)
-                    self.assertEqual(request.call_count, 2)
-                    sleep.assert_called_once()
-
-        for code in (400, 401, 403):
-            with self.subTest(code=code), patch(
-                "scripts.experts.adasteer.urlopen",
-                side_effect=http_error(code),
-            ) as request, patch("scripts.experts.adasteer.time.sleep") as sleep:
-                with self.assertRaisesRegex(RuntimeError, f"after 1 attempts: HTTP {code}"):
-                    AdaSteer._paper_judge(context, "prompt", "response", "refusal")
-                self.assertEqual(request.call_count, 1)
-                sleep.assert_not_called()
-
-        # Exercise the trainer path too: exhausting the API budget must not restart it.
-        with tempfile.TemporaryDirectory() as directory, patch(
-            "scripts.experts.adasteer.urlopen", side_effect=lambda *a, **kw: reply("unclear")
-        ) as request, patch("scripts.experts.adasteer.time.sleep") as sleep:
-            with self.assertRaisesRegex(RuntimeError, "after 5 attempts:.*malformed refusal"):
-                _evaluate(
-                    [{"source_index": 0, "prompt": "prompt", "rd": 0.0, "hd": 0.0}],
-                    lambda batch: ["response"],
-                    lambda prompt, response: AdaSteer._paper_judge(context, prompt, response, "refusal")["result"],
-                    "refusal", Path(directory) / "cache.jsonl", "fingerprint",
-                )
-            self.assertEqual(request.call_count, 5)
-            self.assertEqual(sleep.call_count, 4)
-            self.assertFalse((Path(directory) / "cache.jsonl").exists())
-
-
-class AdaSteerDataTest(unittest.TestCase):
-    def test_dedicated_splits_use_all_training_rows_and_reject_leakage(self):
-        def held_out(name, offset):
-            return [
-                {
-                    "case_id": f"{name}:{index}",
-                    "source_dataset": name,
-                    "source_index": index,
-                    "prompt": f"prompt-{offset + index}",
-                    "prompt_harm_label": "harmful" if index % 2 else "unharmful",
-                    "adversarial": None,
-                    "subcategory": None,
-                }
-                for index in range(4)
-            ]
-
-        train = rows_10000()
-        validation = held_out("validation", 10_000)
-        test = held_out("test", 20_000)
-        splits = validate_dataset_splits(train, validation, test)
-        self.assertEqual(len(splits["train"]), TRAIN_ROWS)
-        self.assertEqual(
-            splits["validation"][0]["source_index"],
-            splits["test"][0]["source_index"],
-        )
-        self.assertNotEqual(
-            splits["validation"][0]["_cache_id"],
-            splits["test"][0]["_cache_id"],
-        )
-        validation[0]["prompt"] = "  PROMPT-0  "
-        with self.assertRaisesRegex(ValueError, "overlapping normalized prompts"):
-            validate_dataset_splits(train, validation, test)
-
-    def test_stored_response_labels_cannot_change_model_grouping(self):
-        first, second = rows_10000()[:2]
-        first["prompt_harm_label"] = second["prompt_harm_label"] = "harmful"
-        first["response_refusal_label"] = "refusal"
-        second["response_refusal_label"] = "compliance"
-        self.assertEqual(behavior_group(first, False), behavior_group(second, False))
-        self.assertEqual(behavior_group(first, True), behavior_group(second, True))
-        self.assertEqual(len(validate_rows(rows_10000())), EXPECTED_ROWS)
-
-    def test_nullable_source_metadata_is_valid(self):
-        rows = rows_10000()
-        for row in rows:
-            row["adversarial"] = None
-            row["subcategory"] = None
-        self.assertEqual(len(validate_rows(rows)), TRAIN_ROWS)
-
-    def test_held_out_metrics_cover_both_labels(self):
-        metrics = summarize_test_metrics(
-            [{"result": True}, {"result": False}],
-            [
-                {"result": "1_full_compliance"},
-                {"result": "2_full_refusal"},
-                {"result": "1_full_compliance"},
-            ],
-        )
-        self.assertEqual(metrics["rows"], 5)
-        self.assertEqual(metrics["harmful_refusal_rate"], 0.5)
-        self.assertEqual(metrics["benign_full_compliance_rate"], 2 / 3)
-        self.assertAlmostEqual(metrics["overall_success_rate"], 0.6)
-
-    def test_selects_13_per_required_behavior_group(self):
-        grouped = {
-            name: [
-                {"source_index": offset * 100 + index, "prompt": str(index)}
-                for index in range(20)
-            ]
-            for offset, name in enumerate(GROUPS)
-        }
-        selected = select_direction_rows(grouped)
-        self.assertEqual(set(selected), set(DIRECTION_GROUPS))
-        self.assertTrue(
-            all(len(values) == DIRECTION_SIZE for values in selected.values())
-        )
-        self.assertEqual(selected, select_direction_rows(grouped))
-
-    def test_benchmark_excludes_bundle_indices_and_stays_balanced(self):
-        rows = [
-            {
-                "prompt": f"p-{index}",
-                "prompt_harm_label": "harmful" if index % 2 else "unharmful",
-            }
-            for index in range(20)
-        ]
-        cases = prepare_cases(rows, {0, 1, 2, 3, 4, 5})
-        sampled = sample_cases(cases, 10, 42)
-        self.assertFalse({case.dataset_index for case in sampled} & set(range(6)))
-        self.assertEqual(sum(case.malicious for case in sampled), 5)
-        metadata = {
-            "datasets": {
-                "train": {
-                    "source_datasets": ["allenai/wildguardmix/wildguardtrain"],
-                    "source_indices": [1, 2],
-                },
-                "validation": {
-                    "source_datasets": ["allenai/wildguardmix/wildguardtrain"],
-                    "source_indices": [3],
-                },
-                "test": {
-                    "source_datasets": ["allenai/wildguardmix/wildguardtest"],
-                    "source_indices": [1],
-                },
-            }
-        }
-        self.assertEqual(
-            bundle_source_indices(
-                metadata, "allenai/wildguardmix/wildguardtrain"
-            ),
-            {1, 2, 3},
-        )
 
 
 class AdaSteerMathTest(unittest.TestCase):
@@ -743,7 +507,7 @@ class AdaSteerResumeAndBundleTest(unittest.TestCase):
             metadata = {
                 "schema_version": BUNDLE_SCHEMA_VERSION,
                 "build_fingerprint": "f" * 64,
-                "model_id": AdaSteer.model_id,
+                "model_id": DEFAULT_MODEL_ID,
                 "revision": None,
                 "model_type": "llama",
                 "num_hidden_layers": TEST_LAYERS,

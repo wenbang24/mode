@@ -9,7 +9,7 @@ import math
 from pathlib import Path
 from typing import Any, Callable
 
-from scripts.upsampling import write_json
+from scripts.mode.storage import write_json
 
 DEFAULT_CUTOFF = 0.5
 

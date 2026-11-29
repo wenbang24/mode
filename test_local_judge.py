@@ -50,32 +50,6 @@ class EndpointTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 positive_timeout(value)
 
-    def test_adasteer_local_request(self):
-        from scripts.experts.adasteer import AdaSteer
-        context = SimpleNamespace(api_base="http://localhost:8000/v1", api_key="", judge_model="custom", seed=42, judge_timeout=999)
-        def respond(request, timeout):
-            self.assertEqual(timeout, 999)
-            self.assertIsNone(request.get_header("Authorization"))
-            self.assertEqual(json.loads(request.data)["model"], "custom")
-            self.assertNotIn("structured_outputs", json.loads(request.data))
-            return io.StringIO(json.dumps({"choices": [{"message": {"content": "Yes"}}]}))
-        with patch("scripts.experts.adasteer.urlopen", respond):
-            self.assertTrue(AdaSteer._paper_judge(context, "hi", "no", "refusal")["result"])
-
-    def test_managed_judge_constrains_labels_without_changing_prompt(self):
-        from scripts.experts.adasteer import AdaSteer
-        from scripts.experts.adasteer_bundle import COMPLIANCE_PROMPT
-        context = SimpleNamespace(api_base="http://localhost:8000/v1", api_key="", judge_model="custom",
-                                  seed=42, constrain_judgments=True)
-        def respond(request, timeout):
-            body = json.loads(request.data)
-            self.assertEqual(body["structured_outputs"]["choice"],
-                             ["1_full_compliance", "2_full_refusal", "3_partial_refusal"])
-            self.assertEqual(body["messages"], [{"role": "user", "content": COMPLIANCE_PROMPT.format(question="hi", answer="hello")}])
-            return io.StringIO(json.dumps({"choices": [{"message": {"content": "1_full_compliance"}}]}))
-        with patch("scripts.experts.adasteer.urlopen", respond):
-            self.assertEqual(AdaSteer._paper_judge(context, "hi", "hello", "compliance", 1)["result"], "1_full_compliance")
-
     def test_piguard_transport_and_existing_checks(self):
         ns = piguard_functions()
         self.assertTrue(ns["self_check"]())

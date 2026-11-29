@@ -18,7 +18,7 @@ def title(mo):
     # Unified Safety Policy Builder
 
     Build one Python prompt classifier from a reproducible sample of labeled
-    WildGuard or Aegis cases. Review and edit the generated source before
+    Aegis cases. Review and edit the generated source before
     explicitly running it against the matching held-out test set.
 
     This notebook uses the shared parquet and local vLLM utilities. It does
@@ -44,11 +44,6 @@ def imports():
     local_server = LocalJudgeServer()
     workspace = Path(__file__).resolve().parent
     dataset_files = {
-        "WildGuard": {
-            "slug": "wildguard",
-            "train": "wildguardtrain_10000_seed42.parquet",
-            "test": "wildguardtest.parquet",
-        },
         "Aegis 2.0": {
             "slug": "aegis",
             "train": "aegis2_train_10000_seed42.parquet",
@@ -136,7 +131,7 @@ def training_controls(
 
     dataset_control = mo.ui.dropdown(
         options=list(dataset_files),
-        value="WildGuard",
+        value="Aegis 2.0",
         label="Training and matching test dataset",
     )
     sample_count_control = mo.ui.number(

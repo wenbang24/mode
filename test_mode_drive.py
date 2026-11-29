@@ -1,8 +1,11 @@
 """Offline tests for the Drive create-or-overwrite upload path."""
 
+import importlib.util
+from pathlib import Path
+import tempfile
 import unittest
 
-from scripts.upsampling import drive_put_file
+from scripts.mode.storage import drive_put_file, finish_step
 
 
 class _Response:
@@ -76,6 +79,50 @@ class DrivePutFileTest(unittest.TestCase):
         self.assertIn("it\\'s a \\\\b.json", list_call["q"])
         self.assertIn("'parent-1' in parents", list_call["q"])
         self.assertIn("trashed = false", list_call["q"])
+
+
+class _FakeMemoryFS:
+    def __init__(self):
+        self.files = {}
+        self.directories = set()
+
+    def makedirs(self, path, exist_ok=False):
+        self.directories.add(path.rstrip("/"))
+
+    def put_file(self, source, destination):
+        self.files[destination] = Path(source).read_bytes()
+        parent = destination.rsplit("/", 1)[0] if "/" in destination else ""
+        self.makedirs(parent, exist_ok=True)
+
+
+class FinishStepTest(unittest.TestCase):
+    def test_finish_step_uploads_done_marker_last_and_skips_checkpoints(self):
+        if importlib.util.find_spec("fsspec"):
+            import fsspec
+
+            fs = fsspec.filesystem("memory")
+        else:
+            fs = _FakeMemoryFS()
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            completed = root / "completed"
+            (completed / "nested").mkdir(parents=True)
+            (completed / "nested" / "result.jsonl").write_text('{"id": 1}\n')
+            (completed / "checkpoint").mkdir()
+            (completed / "checkpoint" / "weights.bin").write_bytes(b"do not upload")
+            (completed / "epochs").mkdir()
+            (completed / "epochs" / "checkpoint").write_bytes(b"do not upload")
+            upload_order = []
+            put_file = fs.put_file
+
+            def track_upload(source, destination):
+                upload_order.append(destination)
+                put_file(source, destination)
+
+            fs.put_file = track_upload
+            finish_step(completed, {"complete": True}, fs, "MoDE/upsampling/prep/completed")
+            self.assertTrue(upload_order[-1].endswith("/done.json"))
+            self.assertFalse(any("checkpoint" in path or "/epochs/" in path for path in upload_order))
 
 
 if __name__ == "__main__":

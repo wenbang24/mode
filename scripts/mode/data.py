@@ -13,7 +13,7 @@ from scripts.training_cases import (
     validate_cases,
     write_cases,
 )
-from scripts.upsampling import write_json
+from scripts.mode.storage import write_json
 
 DEFAULT_TRAIN_SIZE = 2000
 DEFAULT_EPRIME_SIZE = 2000

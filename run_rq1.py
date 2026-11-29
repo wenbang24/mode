@@ -8,7 +8,7 @@ from scripts.mode import arms as mode_arms, rounds as mode_rounds, runtime as mo
 from scripts.mode import verdicts as mode_verdicts, data as mode_data, guardagent as mode_guardagent
 from scripts.mode.arms import ASSIGNMENTS
 from scripts.training_cases import read_cases
-from scripts.upsampling import GENERATION_SYSTEM_PROMPT, HARM_SYSTEM_PROMPT, request_json
+from scripts.mode.variants import GENERATION_SYSTEM_PROMPT, HARM_SYSTEM_PROMPT, request_json
 
 W = Path("/workspace/mode")
 root = W / "artifacts/mode"
