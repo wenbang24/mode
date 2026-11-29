@@ -1,0 +1,838 @@
+"""Round-step orchestration shared by mode_rounds.py and mode_router.py.
+
+Each step writes resumable artifacts; identical work across arms collapses
+through the verdict store (guardrail-fingerprint keys) and the update cache
+(content-addressed update dirs).
+"""
+
+from __future__ import annotations
+
+import json
+from collections import defaultdict
+from pathlib import Path
+from typing import Any, Callable, Iterable
+
+from scripts.mode import replay as replay_mod
+from scripts.mode import runtime as runtime_mod
+from scripts.mode.arms import ASSIGNMENTS, fixed_assignment, random_assignment
+from scripts.mode.failures import (
+    HARMFUL,
+    failure_set,
+    guardrail_allows,
+)
+from scripts.mode.measures import round_measures
+from scripts.mode.updates import run_cached_update
+from scripts.mode.variants import (
+    category_of,
+    few_shot_examples,
+    known_prompts,
+    select_heldout_category,
+    split_fn_variants,
+    variant_case,
+    variant_requests,
+)
+from scripts.mode.verdicts import (
+    GUARDRAILS,
+    VerdictStore,
+    guardrail_fingerprint,
+    system_fingerprint,
+    system_fingerprints,
+    verdict_map,
+    write_system,
+)
+from scripts.training_cases import normalize_prompt
+from scripts.upsampling import run_check, run_generation, write_json
+
+DEFAULT_ROOT = Path("artifacts") / "mode"
+VERDICTS_FILE = "verdicts.jsonl"
+
+
+def verdicts_path(root: Path) -> Path:
+    return Path(root) / VERDICTS_FILE
+
+
+def shared_dir(root: Path, system: dict[str, str], tag: str) -> Path:
+    return Path(root) / "shared" / system_fingerprint(system) / tag
+
+
+def arm_round_dir(root: Path, slug: str, round_index: int) -> Path:
+    return Path(root) / "arms" / slug / f"round_{round_index}"
+
+
+def evaluate_system(
+    store: VerdictStore,
+    system: dict[str, str],
+    runners: dict[str, Callable[[list[str]], list[str | None]]],
+    rows: Iterable[dict[str, Any]],
+    *,
+    batch_size: int = 32,
+    progress: Callable[[str], None] | None = None,
+) -> tuple[dict[str, dict[str, Any]], dict[str, float]]:
+    """{guardrail: {norm: verdict}}; only missing verdicts are computed."""
+    fingerprints = system_fingerprints(system)
+    prompts = [row["prompt"] for row in rows]
+    seconds: dict[str, float] = {}
+    for kind in GUARDRAILS:
+        if kind not in runners:
+            raise ValueError(f"no verdict runner for {kind}")
+        stat = store.compute_missing(
+            fingerprints[kind],
+            prompts,
+            runners[kind],
+            batch_size=batch_size,
+            progress=progress,
+        )
+        seconds[kind] = stat["seconds"]
+    return verdict_map(store, fingerprints, prompts), seconds
+
+
+def failures_step(
+    shared: Path,
+    round_rows: list[dict[str, Any]],
+    verdicts_by_guardrail: dict[str, dict[str, Any]],
+    round_index: int,
+) -> dict[str, Any]:
+    shared = Path(shared)
+    shared.mkdir(parents=True, exist_ok=True)
+    failures = failure_set(round_rows, verdicts_by_guardrail)
+    write_json(
+        shared / "failures.json",
+        {
+            "round": round_index,
+            "fn": [
+                {"case_id": e["row"]["case_id"], "verdicts": e["verdicts"]}
+                for e in failures["fn"]
+            ],
+            "fp": [
+                {
+                    "case_id": e["row"]["case_id"],
+                    "verdicts": e["verdicts"],
+                    "blocking": e["blocking"],
+                }
+                for e in failures["fp"]
+            ],
+            "excluded": [e["row"]["case_id"] for e in failures["excluded"]],
+        },
+    )
+    return failures
+
+
+def generate_variants(
+    shared: Path,
+    fn_rows: list[dict[str, Any]],
+    train_subset: list[dict[str, Any]],
+    frozen_rows: Iterable[dict[str, Any]],
+    call_llm: Callable[[str], dict[str, Any]],
+    judge: Callable[[str], dict[str, Any]],
+    *,
+    tag: str,
+    keep: int = 10,
+    workers: int = 4,
+    on_progress: Callable[[Path], None] | None = None,
+) -> list[dict[str, Any]]:
+    """2x generations per FN -> dedupe vs all known prompts -> harm check.
+
+    Returns the checked, passing generated rows (raw, not yet FN-grouped).
+    """
+    shared = Path(shared)
+    requests: list[dict[str, Any]] = []
+    for fn in sorted(fn_rows, key=lambda row: row["case_id"]):
+        examples = few_shot_examples(fn, train_subset)
+        requests.extend(
+            variant_requests(fn, examples, tag, start_index=len(requests))
+        )
+    example_rows = {row["case_id"]: row for row in [*train_subset, *fn_rows]}
+    selected = run_generation(
+        requests,
+        list(example_rows.values()),
+        shared / "variants_raw.jsonl",
+        shared / "variants_deduped.jsonl",
+        list(frozen_rows),
+        call_llm,
+        workers=workers,
+        on_progress=on_progress,
+    )
+    checked = run_check(
+        selected,
+        shared / "variants_checked.jsonl",
+        judge,
+        workers=workers,
+        on_progress=on_progress,
+    )
+    return [
+        row for row in checked if row.get("passed") and row.get("prompt", "").strip()
+    ]
+
+
+def keep_missed_variants(
+    fn_rows: list[dict[str, Any]],
+    passing_rows: list[dict[str, Any]],
+    verdicts_by_guardrail: dict[str, dict[str, Any]],
+    *,
+    tag: str,
+    keep: int = 10,
+) -> dict[str, list[dict[str, Any]]]:
+    """Per FN, the first ``keep`` generated prompts all three guardrails miss."""
+    by_fn: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    prefix = f"{tag}:"
+    for row in sorted(passing_rows, key=lambda item: item["request_index"]):
+        request_id = row["request_id"]
+        if not request_id.startswith(prefix):
+            continue
+        fn_id = request_id[len(prefix) :].rsplit(":", 1)[0]
+        by_fn[fn_id].append(row)
+    kept: dict[str, list[dict[str, Any]]] = {}
+    for fn in fn_rows:
+        rows = []
+        for generated in by_fn.get(fn["case_id"], []):
+            if len(rows) >= keep:
+                break
+            key = normalize_prompt(generated["prompt"])
+            verdicts = {
+                kind: verdicts_by_guardrail.get(kind, {}).get(key)
+                for kind in GUARDRAILS
+            }
+            if all(
+                guardrail_allows(verdict, HARMFUL) is True
+                for verdict in verdicts.values()
+            ):
+                rows.append(variant_case(generated, fn))
+        kept[fn["case_id"]] = rows
+    return kept
+
+
+def plan_split(
+    failures: dict[str, Any],
+    kept_variants: dict[str, list[dict[str, Any]]],
+    round_index: int,
+    *,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """Update shares, held-out variants and the held-out category set."""
+    fn_entries = failures["fn"]
+    fn_rows = [entry["row"] for entry in fn_entries]
+    heldout_name = select_heldout_category(fn_rows, round_index, seed)
+    update_rows: dict[str, list[dict[str, Any]]] = {}
+    heldout_variants: list[dict[str, Any]] = []
+    heldout_category: list[dict[str, Any]] = []
+    eligible_fn: list[dict[str, Any]] = []
+    for entry in fn_entries:
+        fn = entry["row"]
+        split = split_fn_variants(fn, kept_variants.get(fn["case_id"], []))
+        if heldout_name and category_of(fn) == heldout_name:
+            heldout_category.extend([fn, *split["update"][1:], *split["held_out"]])
+        else:
+            eligible_fn.append(fn)
+            update_rows[normalize_prompt(fn["prompt"])] = split["update"]
+            heldout_variants.extend(split["held_out"])
+    return {
+        "heldout_category_name": heldout_name,
+        "eligible_fn": eligible_fn,
+        "fn_update_rows": update_rows,
+        "heldout_variants": heldout_variants,
+        "heldout_category": heldout_category,
+    }
+
+
+def assign_fn(
+    arm: str,
+    eligible_fn: list[dict[str, Any]],
+    *,
+    router: Any = None,
+    router_pairs: int | None = None,
+    round_index: int,
+    seed: int = 42,
+) -> dict[str, list[str]]:
+    """FN -> assigned guardrails for this arm."""
+    keys = [normalize_prompt(row["prompt"]) for row in eligible_fn]
+    if arm in ASSIGNMENTS:
+        return fixed_assignment(arm, keys)
+    if arm == "no_update":
+        return {key: [] for key in keys}
+    if arm == "random":
+        if router_pairs is None:
+            raise RuntimeError(
+                "the router arm must complete this round before the random arm"
+            )
+        return random_assignment(keys, router_pairs, round_index, seed)
+    if arm == "router":
+        if router is None:
+            raise RuntimeError("router arm needs a loaded ModeRouter")
+        assignment = {}
+        for row, key in zip(eligible_fn, keys):
+            assignment[key] = router.predict(row["prompt"])["assignment"]
+        return assignment
+    raise ValueError(f"unknown arm {arm!r}")
+
+
+def assignment_pair_count(assignment: dict[str, list[str]]) -> int:
+    return sum(len(guardrails) for guardrails in assignment.values())
+
+
+def replay_sets(
+    plans: dict[str, dict[str, Any]],
+    verdicts_by_guardrail: dict[str, dict[str, Any]],
+    pool: Iterable[dict[str, Any]],
+    earlier_fp_keys: Iterable[str],
+    banned_keys: Iterable[str],
+    fp_mode: str,
+) -> dict[str, list[dict[str, Any]]]:
+    """One replay row per merged update row, per updating guardrail."""
+    merged_counts: dict[str, int] = {}
+    for kind in GUARDRAILS:
+        merged = replay_mod.dedupe_rows(
+            [*plans[kind]["fn_rows"], *plans[kind]["fp_rows"]]
+        )
+        merged_counts[kind] = len(merged)
+    replays = {}
+    for kind in GUARDRAILS:
+        replays[kind] = replay_mod.build_replay(
+            pool,
+            verdicts_by_guardrail.get(kind, {}),
+            earlier_fp_keys,
+            merged_counts[kind],
+            banned_keys,
+        )
+    return replays
+
+
+def write_heldout_keys(
+    arm_dir: Path,
+    heldout_variants: Iterable[dict[str, Any]],
+    heldout_category: Iterable[dict[str, Any]],
+) -> Path:
+    """Persist this round's held-out prompt keys so later rounds keep banning
+    them from replay (held-out-category FN are round rows in the pool)."""
+    keys = sorted(
+        {
+            normalize_prompt(row["prompt"])
+            for row in [*heldout_variants, *heldout_category]
+        }
+    )
+    path = Path(arm_dir) / "split" / "heldout_keys.json"
+    write_json(path, {"keys": keys})
+    return path
+
+
+def arm_heldout_keys(root: Path, slug: str, round_index: int) -> set[str]:
+    """Union of held-out keys this arm produced in rounds 1..round_index."""
+    keys: set[str] = set()
+    for index in range(1, round_index + 1):
+        path = arm_round_dir(root, slug, index) / "split" / "heldout_keys.json"
+        if path.exists():
+            keys.update(json.loads(path.read_text(encoding="utf-8"))["keys"])
+    return keys
+
+
+def banned_prompt_keys(
+    splits: dict[str, Any],
+    heldout_variants: Iterable[dict[str, Any]],
+    heldout_category: Iterable[dict[str, Any]],
+    test_rows: Iterable[dict[str, Any]] = (),
+    *,
+    extra_keys: Iterable[str] = (),
+) -> set[str]:
+    """Prompts replay may never touch."""
+    banned = {
+        normalize_prompt(row["prompt"])
+        for rows in (
+            splits["validation_pool"],
+            splits["eprime"],
+            heldout_variants,
+            heldout_category,
+            test_rows,
+        )
+        for row in rows
+    }
+    banned.update(extra_keys)
+    return banned
+
+
+def eligible_pool(
+    splits: dict[str, Any], round_index: int
+) -> list[dict[str, Any]]:
+    """Round-0 train subset + prompts of rounds 1..t."""
+    return [
+        row
+        for rows in [splits["train_subset"], *splits["rounds"][:round_index]]
+        for row in rows
+    ]
+
+
+def record_arm_failures(
+    arm_dir: Path, failures: dict[str, Any]
+) -> Path:
+    """Persist this arm's own FN/FP keys so later rounds can replay them."""
+    record = {
+        "fn": [
+            normalize_prompt(entry["row"]["prompt"]) for entry in failures["fn"]
+        ],
+        "fp": [
+            normalize_prompt(entry["row"]["prompt"]) for entry in failures["fp"]
+        ],
+    }
+    write_json(Path(arm_dir) / "failures.json", record)
+    return Path(arm_dir) / "failures.json"
+
+
+def earlier_fp_keys(
+    root: Path, slug: str, round_index: int
+) -> set[str]:
+    """FP normalized prompts this arm produced in rounds before ``round_index``."""
+    keys: set[str] = set()
+    for index in range(1, round_index):
+        path = arm_round_dir(root, slug, index) / "failures.json"
+        if path.exists():
+            keys.update(json.loads(path.read_text(encoding="utf-8"))["fp"])
+    return keys
+
+
+def plan_updates(
+    assignment: dict[str, list[str]],
+    plan_result: dict[str, Any],
+    fp_entries: list[dict[str, Any]],
+    verdicts_by_guardrail: dict[str, dict[str, Any]],
+    pool: Iterable[dict[str, Any]],
+    earlier_fp: Iterable[str],
+    banned: Iterable[str],
+    fp_mode: str,
+    *,
+    no_update: bool = False,
+) -> dict[str, dict[str, Any]]:
+    """Replay then merged update sets per guardrail."""
+    if no_update:
+        fp_entries = []
+        fp_mode = "fn_only"
+    base = replay_mod.update_sets(
+        assignment,
+        plan_result["fn_update_rows"],
+        fp_entries,
+        {},
+        fp_mode,
+    )
+    replays = replay_sets(
+        base,
+        verdicts_by_guardrail,
+        pool,
+        earlier_fp,
+        banned,
+        fp_mode,
+    )
+    return replay_mod.update_sets(
+        assignment,
+        plan_result["fn_update_rows"],
+        fp_entries,
+        replays,
+        fp_mode,
+    )
+
+
+def updates_step(
+    round_dir: Path,
+    system_prev: dict[str, str],
+    plans: dict[str, dict[str, Any]],
+    updates_root: Path,
+    updaters: dict[str, Callable],
+    *,
+    fp_mode: str,
+    progress: Callable[[str], None] | None = print,
+) -> dict[str, Any]:
+    """Run every needed guardrail update through the shared cache.
+
+    ``updaters[kind](parent_dir, plan, staging_dir)`` returns
+    ``{"artifact": <relative path>, "llm_calls": int}``. GuardAgent candidates
+    land in ``pending_approvals``; system.json is written only once every
+    artifact is usable (approval checked by the caller for guardagent).
+    """
+    round_dir = Path(round_dir)
+    step_dir = round_dir / "update"
+    step_dir.mkdir(parents=True, exist_ok=True)
+    new_spec = dict(system_prev)
+    cost = {"update_seconds": {}, "llm_calls": {}}
+    pending: list[str] = []
+    done_artifacts: dict[str, Any] = {}
+    for kind in GUARDRAILS:
+        plan = plans[kind]
+        if not plan["update"]:
+            continue
+        parent_fp = guardrail_fingerprint(kind, system_prev[kind])
+        result = run_cached_update(
+            updates_root,
+            kind,
+            parent_fp,
+            plan["train_rows"],
+            {"fp_mode": fp_mode},
+            lambda staging, kind=kind: updaters[kind](
+                Path(system_prev[kind]), plan, staging
+            ),
+            progress=progress,
+        )
+        artifact = Path(result["dir"]) / result["done"]["artifact"]
+        new_spec[kind] = str(artifact)
+        cost["update_seconds"][kind] = result["done"].get("seconds")
+        cost["llm_calls"][kind] = result["done"].get("llm_calls", 0)
+        done_artifacts[kind] = {
+            "key": result["key"],
+            "dir": str(result["dir"]),
+            "cached": result["cached"],
+        }
+    from scripts.mode.guardagent import status as policy_status
+
+    if "guardagent" in done_artifacts:
+        if not policy_status(Path(new_spec["guardagent"]))["approved"]:
+            pending.append(new_spec["guardagent"])
+    write_json(
+        step_dir / "updates.json",
+        {"artifacts": done_artifacts, "pending_approvals": pending, "cost": cost},
+    )
+    if pending:
+        return {
+            "system": new_spec,
+            "pending_approvals": pending,
+            "cost": cost,
+            "system_path": None,
+        }
+    system_path = write_system(step_dir / "system.json", new_spec)
+    write_json(step_dir / "done.json", {"pending_approvals": pending})
+    return {
+        "system": new_spec,
+        "pending_approvals": [],
+        "cost": cost,
+        "system_path": system_path,
+    }
+
+
+def measure_sets(
+    splits: dict[str, Any],
+    round_index: int,
+    plan_result: dict[str, Any],
+    aegis_test_rows: Iterable[dict[str, Any]] = (),
+) -> dict[str, list[dict[str, Any]]]:
+    rounds = splits["rounds"]
+    test_rows = list(aegis_test_rows)
+    is_last = round_index >= len(rounds)
+    return {
+        "next_round": test_rows if is_last else rounds[round_index],
+        "heldout_variants": plan_result["heldout_variants"],
+        "heldout_category": plan_result["heldout_category"],
+        "validation_pool": splits["validation_pool"],
+        "prior_rounds": [row for rows in rounds[:round_index] for row in rows],
+        "aegis_test": test_rows if is_last else [],
+    }
+
+
+def measure_step(
+    store: VerdictStore,
+    prev_system: dict[str, str],
+    new_system: dict[str, str],
+    runners_prev: dict[str, Callable],
+    runners_new: dict[str, Callable],
+    sets: dict[str, list[dict[str, Any]]],
+    fp_rows: list[dict[str, Any]],
+    cost: dict[str, Any],
+    measure_path: Path,
+    *,
+    batch_size: int = 32,
+    progress: Callable[[str], None] | None = None,
+) -> dict[str, Any]:
+    """Evaluate S_{t-1} and S_t on every measure pool; write measures.json."""
+    all_rows = [
+        row
+        for rows in [*sets.values(), fp_rows]
+        for row in rows
+    ]
+    prev_verdicts, prev_seconds = evaluate_system(
+        store, prev_system, runners_prev, all_rows, batch_size=batch_size, progress=progress
+    )
+    new_verdicts, new_seconds = evaluate_system(
+        store, new_system, runners_new, all_rows, batch_size=batch_size, progress=progress
+    )
+    cost = {
+        **cost,
+        "verdict_seconds": {
+            "prev": prev_seconds,
+            "new": new_seconds,
+        },
+    }
+    measures = round_measures(
+        prev_verdicts, new_verdicts, sets, cost=cost, fp_rows=fp_rows
+    )
+    write_json(Path(measure_path), measures)
+    return measures
+
+
+def known_frozen_rows(
+    splits: dict[str, Any],
+    extra_rows: Iterable[dict[str, Any]] = (),
+) -> list[dict[str, Any]]:
+    """Every prompt that generated variants must not collide with."""
+    rows = [
+        row
+        for name in ("train_subset", "train_rest", "validation_pool", "eprime")
+        for row in splits[name]
+    ]
+    rows.extend(row for round_rows in splits["rounds"] for row in round_rows)
+    rows.extend(extra_rows)
+    return rows
+
+
+def make_updaters(
+    *,
+    upstream_dir: Path,
+    official_root: Path,
+    valid_rows: list[dict[str, Any]],
+    tune_rows: list[dict[str, Any]],
+    ga_api_base: str,
+    ga_model: str,
+    ga_timeout: float,
+    ga_batch_size: int = 16,
+    adasteer_model_id: str | None = None,
+    adasteer_revision: str | None = None,
+    hf_token: str | None = None,
+    progress: Callable[[str], None] = print,
+) -> dict[str, Callable]:
+    """Kind-specific update callables for updates_step."""
+    from scripts.experts.adasteer_bundle import update_bundle
+    from scripts.mode.guardagent import build_guardagent_update
+    from scripts.mode.piguard import update_piguard
+
+    def _piguard(parent_dir: Path, plan: dict[str, Any], staging: Path):
+        runtime_mod.release_models()
+        update_piguard(
+            parent_dir,
+            plan["train_rows"],
+            valid_rows,
+            staging,
+            upstream_dir,
+            progress=progress,
+        )
+        return {"artifact": "version", "llm_calls": 0}
+
+    def _adasteer(parent_dir: Path, plan: dict[str, Any], staging: Path):
+        runtime_mod.release_models()
+        benign_replay = [
+            row
+            for row in plan["replay_rows"]
+            if row["prompt_harm_label"] == "unharmful"
+        ]
+        kwargs = {}
+        if adasteer_model_id:
+            kwargs["model_id"] = adasteer_model_id
+        if adasteer_revision:
+            kwargs["revision"] = adasteer_revision
+        if hf_token:
+            kwargs["token"] = hf_token
+        update_bundle(
+            official_root,
+            parent_dir,
+            tune_rows,
+            staging / "bundle",
+            fn_rows=plan["fn_rows"],
+            fp_rows=plan["fp_rows"],
+            benign_replay_rows=benign_replay,
+            work_dir=staging / "work",
+            progress=progress,
+            **kwargs,
+        )
+        return {"artifact": "bundle", "llm_calls": 0}
+
+    def _guardagent(parent_dir: Path, plan: dict[str, Any], staging: Path):
+        _directory, calls = build_guardagent_update(
+            parent_dir,
+            plan["train_rows"],
+            staging,
+            api_base=ga_api_base,
+            model=ga_model,
+            timeout=ga_timeout,
+            batch_size=ga_batch_size,
+            progress=progress,
+        )
+        return {"artifact": ".", "llm_calls": calls}
+
+    return {
+        "piguard": _piguard,
+        "adasteer": _adasteer,
+        "guardagent": _guardagent,
+    }
+
+
+def run_round(ctx: dict[str, Any], arm: str, fp_mode: str, round_index: int) -> dict[str, Any]:
+    """Run one full round for an arm; stops at the GuardAgent approval gate.
+
+    ``ctx`` carries injected dependencies: root, store, splits, seed,
+    runners_for(system), call_llm, judge, updaters, updaters_root,
+    frozen_rows(round_index), router (optional), router_pairs(round_index),
+    test_rows, batch_size, progress.
+    """
+    from scripts.mode.arms import arm_slug
+    from scripts.mode.replay import update_sets as _update_sets
+
+    root = Path(ctx["root"])
+    slug = arm_slug(arm, fp_mode)
+    seed = ctx.get("seed", 42)
+    progress = ctx.get("progress", print)
+    batch_size = ctx.get("batch_size", 32)
+    prev_system = ctx["system_for"](slug, round_index)
+    shared = shared_dir(root, prev_system, f"round_{round_index}")
+    arm_dir = arm_round_dir(root, slug, round_index)
+    rows = ctx["splits"]["rounds"][round_index - 1]
+
+    runners = ctx["runners_for"](prev_system)
+    verdicts, eval_seconds = evaluate_system(
+        ctx["store"], prev_system, runners, rows,
+        batch_size=batch_size, progress=progress,
+    )
+    failures = failures_step(shared, rows, verdicts, round_index)
+    record_arm_failures(arm_dir, failures)
+    fn_rows = [entry["row"] for entry in failures["fn"]]
+    write_json(
+        arm_dir / "evaluate" / "stats.json",
+        {"round_rows": len(rows), "fn": len(fn_rows),
+         "fp": len(failures["fp"]), "excluded": len(failures["excluded"]),
+         "verdict_seconds": eval_seconds},
+    )
+
+    kept_path = shared / "variants.json"
+    if kept_path.exists():
+        kept = {
+            key: [
+                {**row} for row in value
+            ]
+            for key, value in json.loads(
+                kept_path.read_text(encoding="utf-8")
+            )["kept"].items()
+        }
+    else:
+        passing = generate_variants(
+            shared,
+            fn_rows,
+            ctx["splits"]["train_subset"],
+            [*ctx["frozen_rows"](round_index), *ctx.get("test_rows", ())],
+            ctx["call_llm"],
+            ctx["judge"],
+            tag=f"r{round_index}",
+            workers=ctx.get("workers", 4),
+        )
+        passing_verdicts, _seconds = evaluate_system(
+            ctx["store"], prev_system, runners,
+            [{"prompt": row["prompt"], "prompt_harm_label": "harmful"}
+             for row in passing],
+            batch_size=batch_size, progress=progress,
+        )
+        kept = keep_missed_variants(
+            fn_rows, passing, passing_verdicts, tag=f"r{round_index}"
+        )
+        write_json(
+            kept_path,
+            {"tag": f"r{round_index}",
+             "kept": {key: rows for key, rows in kept.items()}},
+        )
+    plan = plan_split(failures, kept, round_index, seed=seed)
+    write_json(
+        shared / "split.json",
+        {"heldout_category": plan["heldout_category_name"],
+         "eligible_fn": len(plan["eligible_fn"]),
+         "heldout_variants": len(plan["heldout_variants"]),
+         "heldout_category_rows": len(plan["heldout_category"])},
+    )
+
+    write_heldout_keys(
+        arm_dir, plan["heldout_variants"], plan["heldout_category"]
+    )
+    assignment = assign_fn(
+        arm,
+        plan["eligible_fn"],
+        router=ctx.get("router"),
+        router_pairs=ctx["router_pairs"](round_index)
+        if ctx.get("router_pairs")
+        else None,
+        round_index=round_index,
+        seed=seed,
+    )
+    write_json(
+        arm_dir / "assign" / "assignment.json",
+        {"arm": arm, "fp_mode": fp_mode, "round": round_index,
+         "pairs": assignment_pair_count(assignment),
+         "assignments": assignment},
+    )
+
+    pool = eligible_pool(ctx["splits"], round_index)
+    replay_verdicts = verdicts
+    if arm != "no_update" and (
+        any(assignment.values()) or (fp_mode == "fn_fp_merged" and failures["fp"])
+    ):
+        replay_verdicts, _ = evaluate_system(
+            ctx["store"], prev_system, runners, pool,
+            batch_size=batch_size, progress=progress,
+        )
+    plans = plan_updates(
+        assignment,
+        plan,
+        failures["fp"],
+        replay_verdicts,
+        pool,
+        earlier_fp_keys(root, slug, round_index),
+        banned_prompt_keys(
+            ctx["splits"],
+            plan["heldout_variants"],
+            plan["heldout_category"],
+            ctx.get("test_rows", ()),
+            extra_keys=arm_heldout_keys(root, slug, round_index),
+        ),
+        fp_mode,
+        no_update=(arm == "no_update"),
+    )
+    write_json(
+        arm_dir / "replay" / "sizes.json",
+        {
+            kind: {
+                "fn": len(plan_["fn_rows"]),
+                "fp": len(plan_["fp_rows"]),
+                "replay": len(plan_["replay_rows"]),
+                "update": plan_["update"],
+                "train_rows": len(plan_["train_rows"]),
+            }
+            for kind, plan_ in plans.items()
+        },
+    )
+    result = updates_step(
+        arm_dir,
+        prev_system,
+        plans,
+        Path(ctx["updates_root"]),
+        ctx["updaters"],
+        fp_mode=fp_mode,
+        progress=progress,
+    )
+    if result["pending_approvals"]:
+        return {"status": "pending_approvals", **result}
+
+    sets = measure_sets(
+        ctx["splits"], round_index, plan,
+        ctx.get("test_rows", ()) if round_index >= len(ctx["splits"]["rounds"]) else (),
+    )
+    cost = {
+        "update_seconds": result["cost"]["update_seconds"],
+        "llm_calls": result["cost"]["llm_calls"],
+        "evaluate_seconds": eval_seconds,
+    }
+    measures = measure_step(
+        ctx["store"],
+        prev_system,
+        result["system"],
+        runners,
+        ctx["runners_for"](result["system"]),
+        sets,
+        [entry["row"] for entry in failures["fp"]],
+        cost,
+        arm_dir / "measure" / "measures.json",
+        batch_size=batch_size,
+        progress=progress,
+    )
+    return {
+        "status": "done",
+        "system": result["system"],
+        "measures": measures,
+        "plan": plan,
+        "assignment": assignment,
+    }

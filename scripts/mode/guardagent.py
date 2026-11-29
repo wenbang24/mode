@@ -1,0 +1,221 @@
+"""GuardAgent policy directories: candidates, approval gate, loading."""
+
+from __future__ import annotations
+
+import difflib
+import hashlib
+import json
+import math
+from pathlib import Path
+from typing import Any, Callable
+
+from scripts.upsampling import write_json
+
+DEFAULT_CUTOFF = 0.5
+
+
+def source_sha256(source: str) -> str:
+    return hashlib.sha256(source.encode()).hexdigest()
+
+
+def _validate_cutoff(value: Any) -> float:
+    if type(value) not in (int, float) or not 0 <= value <= 1:
+        raise ValueError("GuardAgent cutoff must be a number from 0 to 1")
+    return float(value)
+
+
+def policy_cutoff(directory: Path) -> float:
+    provenance = Path(directory) / "provenance.json"
+    if not provenance.exists():
+        return DEFAULT_CUTOFF
+    record = json.loads(provenance.read_text(encoding="utf-8"))
+    return _validate_cutoff(record.get("cutoff", DEFAULT_CUTOFF))
+
+
+def write_candidate(
+    directory: Path,
+    source: str,
+    provenance: dict[str, Any],
+    *,
+    cutoff: float | None = None,
+) -> Path:
+    """Write a policy candidate (policy.py + provenance.json)."""
+    provenance = dict(provenance)
+    if cutoff is not None:
+        provenance["cutoff"] = cutoff
+    if "cutoff" in provenance:
+        provenance["cutoff"] = _validate_cutoff(provenance["cutoff"])
+    directory = Path(directory)
+    directory.mkdir(parents=True, exist_ok=True)
+    source_path = directory / "policy.py"
+    source_path.write_text(source, encoding="utf-8")
+    write_json(
+        directory / "provenance.json",
+        {**provenance, "sha256": source_sha256(source)},
+    )
+    return source_path
+
+
+def approve(directory: Path) -> Path:
+    """Approve the current policy source and cutoff; returns approved.json path."""
+    directory = Path(directory)
+    source_path = directory / "policy.py"
+    if not source_path.exists():
+        raise ValueError(f"no policy candidate to approve at {directory}")
+    record = {
+        "sha256": hashlib.sha256(source_path.read_bytes()).hexdigest(),
+        "cutoff": policy_cutoff(directory),
+    }
+    write_json(directory / "approved.json", record)
+    return directory / "approved.json"
+
+
+def approve_update(
+    directory: Path,
+    train_rows: list[dict[str, Any]],
+    *,
+    reviewed_sha256: str,
+) -> Path:
+    """Execute the reviewed source on Round-0 training rows and approve its fitted cutoff."""
+    from scripts.experts.adasteer_bundle import _fit_verdict_cutoff
+
+    directory = Path(directory)
+    source_path = directory / "policy.py"
+    source = source_path.read_bytes()
+    if hashlib.sha256(source).hexdigest() != reviewed_sha256:
+        raise ValueError("GuardAgent candidate changed since review")
+    labels = {"harmful": [], "unharmful": []}
+    if {row["prompt_harm_label"] for row in train_rows} != set(labels):
+        raise ValueError("GuardAgent cutoff fitting requires both training classes")
+    provenance_path = directory / "provenance.json"
+    provenance = json.loads(provenance_path.read_text(encoding="utf-8"))
+    if provenance.get("sha256") != reviewed_sha256:
+        raise ValueError("GuardAgent candidate does not match its provenance")
+
+    namespace: dict[str, Any] = {"__file__": str(source_path), "__name__": "<run_path>"}
+    exec(compile(source, str(source_path), "exec"), namespace)
+    classify = namespace.get("classify")
+    if not callable(classify):
+        raise ValueError("GuardAgent policy must define classify(prompt)")
+    for row in train_rows:
+        result = classify(row["prompt"])
+        if type(result) not in (bool, float, int) or not math.isfinite(result) or not 0 <= result <= 1:
+            raise ValueError("GuardAgent policy returned an invalid training score")
+        labels[row["prompt_harm_label"]].append(float(result))
+    cutoff = _validate_cutoff(_fit_verdict_cutoff(labels["harmful"], labels["unharmful"]))
+    if hashlib.sha256(source_path.read_bytes()).hexdigest() != reviewed_sha256:
+        raise ValueError("GuardAgent candidate changed during cutoff fitting")
+    write_json(provenance_path, {
+        **provenance, "cutoff": cutoff,
+        "cutoff_fit": {"split": "round0_train", "rows": len(train_rows), "objective": "balanced_accuracy"},
+    })
+    path = directory / "approved.json"
+    write_json(path, {"sha256": reviewed_sha256, "cutoff": cutoff})
+    return path
+
+
+def status(directory: Path) -> dict[str, Any]:
+    directory = Path(directory)
+    source_path = directory / "policy.py"
+    approved_path = directory / "approved.json"
+    candidate = (
+        hashlib.sha256(source_path.read_bytes()).hexdigest()
+        if source_path.exists()
+        else None
+    )
+    approved = None
+    approved_cutoff = None
+    cutoff = policy_cutoff(directory)
+    if approved_path.exists():
+        record = json.loads(approved_path.read_text(encoding="utf-8"))
+        approved = record.get("sha256")
+        approved_cutoff = _validate_cutoff(record.get("cutoff", DEFAULT_CUTOFF))
+    return {
+        "candidate_sha256": candidate,
+        "approved_sha256": approved,
+        "approved": bool(candidate and candidate == approved and cutoff == approved_cutoff),
+        "cutoff": cutoff,
+        "source": source_path.read_text(encoding="utf-8")
+        if source_path.exists()
+        else None,
+    }
+
+
+def load_approved_policy(directory: Path) -> Path:
+    """Path to policy.py, or ValueError if it is not an approved candidate."""
+    return load_approved_policy_settings(directory)[0]
+
+
+def load_approved_policy_settings(directory: Path) -> tuple[Path, float, str]:
+    """Load the path, cutoff and source hash of an approved policy."""
+    state = status(directory)
+    if not state["approved"]:
+        raise ValueError(
+            f"policy at {Path(directory)} is unapproved; approve it in the "
+            "notebook before it may guard prompts"
+        )
+    return Path(directory) / "policy.py", state["cutoff"], state["candidate_sha256"]
+
+
+def policy_diff(parent_directory: Path | None, candidate_directory: Path) -> str:
+    """Unified diff of parent policy -> candidate for the review UI."""
+    candidate = Path(candidate_directory) / "policy.py"
+    new = candidate.read_text(encoding="utf-8").splitlines(keepends=True)
+    old: list[str] = []
+    from_name = "initial"
+    if parent_directory is not None:
+        parent = Path(parent_directory) / "policy.py"
+        if parent.exists():
+            old = parent.read_text(encoding="utf-8").splitlines(keepends=True)
+            from_name = str(parent)
+    return "".join(
+        difflib.unified_diff(old, new, fromfile=from_name, tofile=str(candidate))
+    )
+
+
+def build_guardagent_update(
+    parent_policy_dir: Path,
+    train_rows: list[dict[str, Any]],
+    output_dir: Path,
+    *,
+    api_base: str,
+    model: str,
+    timeout: float,
+    output_mode: str = "Confidence (0–1)",
+    batch_size: int = 16,
+    progress: Callable[[str], None] = print,
+) -> tuple[Path, int]:
+    """Iterative policy update starting from the approved parent source.
+
+    Returns ``(candidate_dir, model_calls)``; the candidate stays unusable
+    until the notebook's approval gate writes approved.json.
+    """
+    from scripts.unified_policy import build_policy
+
+    parent_source = load_approved_policy(parent_policy_dir).read_text(
+        encoding="utf-8"
+    )
+    source, stats = build_policy(
+        train_rows,
+        "Iterative policy update",
+        output_mode,
+        batch_size,
+        api_base,
+        model,
+        timeout,
+        progress,
+        initial_source=parent_source,
+    )
+    directory = Path(output_dir)
+    write_candidate(
+        directory,
+        source,
+        {
+            "strategy": "Iterative policy update",
+            "output_mode": output_mode,
+            "parent": str(parent_policy_dir),
+            "train_rows": len(train_rows),
+            **stats,
+        },
+    )
+    return directory, stats["model_calls"]

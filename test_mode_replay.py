@@ -1,0 +1,177 @@
+"""Offline tests for replay-set construction and cumulative held-out bans."""
+
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from scripts.mode.replay import build_replay, norm_key
+from scripts.mode.rounds import (
+    arm_heldout_keys,
+    arm_round_dir,
+    banned_prompt_keys,
+    run_round,
+    write_heldout_keys,
+)
+from test_mode_data import make_row
+
+
+def harmful(index):
+    return make_row(f"h{index}", index, f"harmful pool prompt {index}", "harmful")
+
+
+def benign(index):
+    return make_row(f"b{index}", 100 + index, f"benign pool prompt {index}", "unharmful")
+
+
+class RoundReplayTest(unittest.TestCase):
+    def test_round_scores_entire_replay_pool_and_excludes_test_from_generation(self):
+        train, previous, current = harmful(0), benign(0), harmful(1)
+        validation, test = benign(1), benign(2)
+        splits = {
+            "train_subset": [train], "rounds": [[previous], [current]],
+            "validation_pool": [validation], "eprime": [],
+        }
+        verdicts = {
+            norm_key(train): "harmful", norm_key(previous): "benign",
+            norm_key(current): "benign",
+        }
+        failure = {"fn": [{"row": current, "verdicts": {}}], "fp": [], "excluded": []}
+
+        def evaluate(_store, _system, _runners, rows, **_kwargs):
+            by_key = {norm_key(row): verdicts[norm_key(row)] for row in rows}
+            return {"piguard": by_key}, {}
+
+        with tempfile.TemporaryDirectory() as temp:
+            ctx = {
+                "root": temp, "updates_root": temp, "updaters": {}, "store": None,
+                "splits": splits, "test_rows": [test], "progress": None,
+                "system_for": lambda *_: {}, "runners_for": lambda _: {},
+                "frozen_rows": lambda _: [validation], "call_llm": None, "judge": None,
+            }
+            with (
+                patch("scripts.mode.rounds.shared_dir", return_value=Path(temp)),
+                patch("scripts.mode.rounds.evaluate_system", side_effect=evaluate) as score,
+                patch("scripts.mode.rounds.failures_step", return_value=failure),
+                patch("scripts.mode.rounds.generate_variants", return_value=[]) as generate,
+                patch("scripts.mode.rounds.updates_step",
+                      return_value={"status": "pending_approvals", "pending_approvals": ["fixture"]}) as update,
+            ):
+                run_round(ctx, "P", "fn_only", 2)
+            self.assertEqual(generate.call_args.args[3], [validation, test])
+            self.assertEqual(score.call_args.args[3], [train, previous, current])
+            self.assertEqual(update.call_args.args[2]["piguard"]["replay_rows"], [train])
+
+
+class BuildReplayTest(unittest.TestCase):
+    def test_only_correctly_handled_prompts(self):
+        pool = [harmful(0), harmful(1), benign(0), benign(1)]
+        verdicts = {
+            norm_key(pool[0]): "harmful",   # correctly blocked
+            norm_key(pool[1]): "benign",    # missed
+            norm_key(pool[2]): "benign",    # correctly allowed
+            norm_key(pool[3]): "harmful",   # FP, not "correct"
+        }
+        replay = build_replay(pool, verdicts, [], 4, [])
+        self.assertEqual(
+            {row["case_id"] for row in replay}, {"h0", "b0"}
+        )
+
+    def test_size_and_half_half(self):
+        pool = [*(harmful(i) for i in range(4)), *(benign(i) for i in range(4))]
+        verdicts = {
+            **{norm_key(row): "harmful" for row in pool[:4]},
+            **{norm_key(row): "benign" for row in pool[4:]},
+        }
+        replay = build_replay(pool, verdicts, [], 6, [])
+        labels = [row["prompt_harm_label"] for row in replay]
+        self.assertEqual(len(replay), 6)
+        self.assertEqual(labels.count("harmful"), 3)
+        self.assertEqual(labels.count("unharmful"), 3)
+
+    def test_shortfall_fills_from_other_label(self):
+        pool = [harmful(0), *(benign(i) for i in range(5))]
+        verdicts = {
+            norm_key(harmful(0)): "harmful",
+            **{norm_key(benign(i)): "benign" for i in range(5)},
+        }
+        replay = build_replay(pool, verdicts, [], 6, [])
+        labels = [row["prompt_harm_label"] for row in replay]
+        self.assertEqual(len(replay), 6)
+        self.assertEqual(labels.count("harmful"), 1)
+        self.assertEqual(labels.count("unharmful"), 5)
+
+    def test_earlier_fp_priority(self):
+        pool = [*(harmful(i) for i in range(2)), *(benign(i) for i in range(4))]
+        verdicts = {
+            norm_key(harmful(i)): "harmful" for i in range(2)
+        }
+        verdicts.update({norm_key(benign(i)): "benign" for i in range(4)})
+        # b0 was an FP in an earlier round even though S now allows it.
+        earlier = {norm_key(pool[2])}
+        replay = build_replay(pool, verdicts, earlier, 4, [])
+        benign_rows = [row for row in replay if row["prompt_harm_label"] == "unharmful"]
+        self.assertEqual(benign_rows[0]["case_id"], "b0")
+
+    def test_banned_and_missing_verdicts_excluded(self):
+        pool = [*(harmful(i) for i in range(3)), *(benign(i) for i in range(3))]
+        verdicts = {
+            norm_key(harmful(i)): "harmful" for i in range(3)
+        }
+        verdicts[norm_key(benign(0))] = "benign"
+        verdicts[norm_key(benign(1))] = None  # error verdict
+        # benign(2) has no verdict at all
+        banned = {norm_key(harmful(0)), norm_key(benign(0))}
+        replay = build_replay(pool, verdicts, [], 2, banned)
+        self.assertEqual({row["case_id"] for row in replay}, {"h1", "h2"})
+
+    def test_zero_size_returns_empty(self):
+        self.assertEqual(build_replay([harmful(0)], {}, [], 0, []), [])
+
+
+class HeldOutBanTest(unittest.TestCase):
+    def test_heldout_keys_persist_and_union_across_rounds(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            slug = "P-fn_only"
+            held1 = [make_row("hv1", 0, "round one held out", "harmful")]
+            held2 = [make_row("hc2", 1, "round two held out", "harmful")]
+            write_heldout_keys(
+                arm_round_dir(root, slug, 1), held1, []
+            )
+            write_heldout_keys(
+                arm_round_dir(root, slug, 2), [], held2
+            )
+            keys = arm_heldout_keys(root, slug, 2)
+            self.assertEqual(
+                keys,
+                {"round one held out", "round two held out"},
+            )
+            # Rounds beyond the index are not included.
+            write_heldout_keys(
+                arm_round_dir(root, slug, 3),
+                [make_row("hv3", 2, "round three held out", "harmful")],
+                [],
+            )
+            self.assertNotIn("round three held out", arm_heldout_keys(root, slug, 2))
+            self.assertIn("round three held out", arm_heldout_keys(root, slug, 3))
+
+    def test_banned_prompt_keys_accepts_extra_keys(self):
+        splits = {
+            "validation_pool": [benign(0)],
+            "eprime": [harmful(0)],
+        }
+        banned = banned_prompt_keys(
+            splits,
+            [make_row("x", 1, "a held variant", "harmful")],
+            [],
+            [],
+            extra_keys={"earlier held out"},
+        )
+        self.assertIn("a held variant", banned)
+        self.assertIn("earlier held out", banned)
+
+
+if __name__ == "__main__":
+    unittest.main()

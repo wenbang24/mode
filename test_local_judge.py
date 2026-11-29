@@ -123,6 +123,24 @@ class EndpointTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "stale"):
                     bundle.build_bundle(**(args | {"judge_model": "other/model"}), judge_endpoint="http://localhost:8000/v1")
 
+    def test_detached_server_requires_opt_in_and_matching_model(self):
+        server = LocalJudgeServer()
+        settings = {"model": "Qwen/Qwen3.8-27B", "port": 8000}
+        with patch("scripts.local_judge.urlopen") as fetch:
+            with self.assertRaises(RuntimeError):
+                server.require_ready(settings)
+            fetch.assert_not_called()
+            fetch.side_effect = lambda *args, **kwargs: io.BytesIO(
+                b'{"data":[{"id":"Qwen/Qwen3.8-27B"}]}'
+            )
+            server.require_ready(settings, allow_external=True)
+            fetch.assert_called_once_with("http://127.0.0.1:8000/v1/models", timeout=2)
+            with self.assertRaises(RuntimeError):
+                server.require_ready(settings | {"model": "other"}, allow_external=True)
+            fetch.side_effect = OSError("unreachable")
+            with self.assertRaises(RuntimeError):
+                server.require_ready(settings, allow_external=True)
+
     def test_server_panel_does_not_start_on_render(self):
         import marimo as mo
         from scripts.local_judge import server_panel

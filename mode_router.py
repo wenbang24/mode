@@ -1,0 +1,845 @@
+# /// script
+# requires-python = ">=3.12,<3.13"
+# dependencies = [
+#     "marimo==0.24.0",
+#     "accelerate>=1.2,<2",
+#     "fsspec>=2024.6",
+#     "gdrive-fsspec",
+#     "pyarrow>=18",
+#     "torch>=2.7",
+#     "peft>=0.17,<0.19",
+#     "transformers==4.46.3",
+# ]
+# ///
+
+import marimo
+
+__generated_with = "0.24.0"
+app = marimo.App(width="full")
+
+
+@app.cell(hide_code=True)
+def title(mo):
+    mo.md(r"""
+    # MoDE assignment router (RQ2)
+
+    Builds the labeled data and trains the guardrail-assignment router:
+
+    1. Evaluate S0 on E′ and take its false negatives.
+    2. Generate E′ variants; split each FN's kept variants into an update
+       share and held-out variants.
+    3. Update each guardrail on its E′ update share + replay (`S′₁`);
+       `cross_fit` runs 5 label-stratified folds instead, labeling each FN by
+       the update that left its fold out.
+    4. Train Qwen2.5-3B + LoRA as a 3-option multiple-choice router
+       (per-guardrail BCE on the option-letter logit; 10% label-pattern
+       holdout for checkpoint selection; no calibration).
+
+    The trained checkpoint lands in `artifacts/mode/router/checkpoint` —
+    point mode_rounds' router control at it.
+    """)
+    return
+
+
+@app.cell
+def imports():
+    import json
+    import os
+    from pathlib import Path
+
+    import marimo as mo
+
+    from scripts import upsampling
+    from scripts.experts.adasteer_bundle import bundle_tune_rows, verify_bundle
+    from scripts.local_judge import (
+        LocalJudgeServer,
+        normalize_endpoint,
+        positive_timeout,
+        server_panel,
+    )
+    from scripts.mode import replay as mode_replay
+    from scripts.mode import rounds as mode_rounds
+    from scripts.mode import router as mode_router
+    from scripts.mode.router import FIXED_MODES
+    from scripts.mode import runtime as mode_runtime
+    from scripts.mode import updates as mode_updates
+    from scripts.mode import variants as mode_variants
+    from scripts.mode import verdicts as mode_verdicts
+    from scripts.mode import data as mode_data
+    from scripts.mode import guardagent as mode_guardagent
+    from scripts.mode import failures as mode_failures
+    from scripts.qwen_router import download_base
+    from scripts.training_cases import normalize_prompt, read_cases
+    from scripts.upsampling import (
+        GENERATION_SYSTEM_PROMPT,
+        HARM_SYSTEM_PROMPT,
+        request_json,
+        write_json,
+    )
+
+    WORKSPACE = Path(__file__).resolve().parent
+    local_server = LocalJudgeServer()
+    return (
+        FIXED_MODES,
+        GENERATION_SYSTEM_PROMPT,
+        HARM_SYSTEM_PROMPT,
+        WORKSPACE,
+        Path,
+        bundle_tune_rows,
+        download_base,
+        json,
+        local_server,
+        mo,
+        mode_data,
+        mode_failures,
+        mode_guardagent,
+        mode_replay,
+        mode_rounds,
+        mode_router,
+        mode_runtime,
+        mode_updates,
+        mode_variants,
+        mode_verdicts,
+        normalize_endpoint,
+        normalize_prompt,
+        os,
+        positive_timeout,
+        read_cases,
+        request_json,
+        server_panel,
+        upsampling,
+        verify_bundle,
+        write_json,
+    )
+
+
+@app.cell(hide_code=True)
+def drive_filesystem(mo, upsampling):
+    fs = upsampling.drive_filesystem()
+    mo.output.clear_console()
+    return (fs,)
+
+
+@app.cell
+def server_controls(local_server, mo, server_panel):
+    server_settings, server_view, get_server_status = server_panel(mo, local_server)
+    timeout_control = mo.ui.number(
+        start=1, value=180, step=1, label="Model request timeout (seconds)"
+    )
+    mo.vstack([mo.md("## Local model server"), server_view, timeout_control])
+    return get_server_status, server_settings, timeout_control
+
+
+@app.cell
+def controls(FIXED_MODES, WORKSPACE, mo):
+    splits_control = mo.ui.text(
+        value=str(WORKSPACE / "artifacts/mode/data"),
+        label="Split directory or its parent root",
+        full_width=True,
+    )
+    s0_control = mo.ui.text(
+        value=str(WORKSPACE / "artifacts/mode/systems/S0"),
+        label="S0 system directory (system.json inside)",
+        full_width=True,
+    )
+    fixed_mode_control = mo.ui.dropdown(
+        options=FIXED_MODES,
+        value="variants",
+        label="Label mode",
+    )
+    upstream_control = mo.ui.text(
+        value=str(WORKSPACE / ".piguard/PIGuard"),
+        label="Patched PIGuard upstream checkout",
+        full_width=True,
+    )
+    adasteer_control = mo.ui.text(
+        value=str(WORKSPACE / "AdaSteer"),
+        label="Official AdaSteer checkout",
+        full_width=True,
+    )
+    model_id_control = mo.ui.text(
+        value="Qwen/Qwen2.5-3B-Instruct", label="AdaSteer / router base model",
+        full_width=True,
+    )
+    hf_cache_control = mo.ui.text(
+        value=str(WORKSPACE / ".hf_cache"),
+        label="HF cache for the router base snapshot",
+        full_width=True,
+    )
+    validation_control = mo.ui.text(
+        value=str(WORKSPACE / "aegis2_validation.parquet"),
+        label="Aegis validation Parquet",
+        full_width=True,
+    )
+    test_control = mo.ui.text(
+        value=str(WORKSPACE / "aegis2_test.parquet"),
+        label="Aegis test Parquet (replay ban only)",
+        full_width=True,
+    )
+    router_dir_control = mo.ui.text(
+        value=str(WORKSPACE / "artifacts/mode/router"),
+        label="Router output directory",
+        full_width=True,
+    )
+    device_control = mo.ui.dropdown(
+        options=["auto", "cuda", "cpu"], value="auto", label="Device"
+    )
+    batch_control = mo.ui.number(
+        start=1, value=32, step=1, label="Verdict batch size"
+    )
+    workers_control = mo.ui.number(
+        start=1, value=4, step=1, label="LLM generation workers"
+    )
+    ga_batch_control = mo.ui.number(
+        start=4, value=16, step=1, label="GuardAgent update batch size"
+    )
+    drive_control = mo.ui.checkbox(value=False, label="Upload finished artifacts to Drive")
+    mo.vstack(
+        [
+            mo.md("## Inputs"),
+            splits_control,
+            s0_control,
+            mo.hstack([fixed_mode_control, device_control, batch_control]),
+            upstream_control,
+            adasteer_control,
+            model_id_control,
+            hf_cache_control,
+            validation_control,
+            test_control,
+            router_dir_control,
+            mo.hstack([workers_control, ga_batch_control]),
+            drive_control,
+        ]
+    )
+    return (
+        adasteer_control,
+        batch_control,
+        device_control,
+        drive_control,
+        fixed_mode_control,
+        ga_batch_control,
+        hf_cache_control,
+        model_id_control,
+        router_dir_control,
+        s0_control,
+        splits_control,
+        test_control,
+        upstream_control,
+        validation_control,
+        workers_control,
+    )
+
+
+@app.cell
+def experiment(Path, mode_data, mode_verdicts, read_cases, s0_control, splits_control):
+    _root = Path(splits_control.value).expanduser().resolve()
+    if not (_root / "manifest.json").is_file():
+        _candidates = sorted(_root.glob("*/manifest.json"))
+        if len(_candidates) != 1:
+            raise ValueError(
+                f"expected exactly one split directory under {_root}, "
+                f"found {len(_candidates)}"
+            )
+        _root = _candidates[0].parent
+    splits = mode_data.load_splits(_root)
+    s0_dir = Path(s0_control.value).expanduser().resolve()
+    s0 = mode_verdicts.load_system(s0_dir / "system.json")
+    return s0, s0_dir, splits
+
+
+@app.cell
+def router_paths(Path, WORKSPACE, mode_rounds, mode_verdicts, router_dir_control, s0):
+    root = WORKSPACE / "artifacts/mode"
+    root.mkdir(parents=True, exist_ok=True)
+    store = mode_verdicts.VerdictStore(mode_rounds.verdicts_path(root))
+    shared = mode_rounds.shared_dir(root, s0, "eprime")
+    router_dir = Path(router_dir_control.value).expanduser().resolve()
+    router_dir.mkdir(parents=True, exist_ok=True)
+    return root, router_dir, shared, store
+
+
+@app.cell
+def eprime_controls(mo):
+    eprime_button = mo.ui.run_button(label="Evaluate S0 on E′ and build variants")
+    mo.vstack([mo.md("## E′ evaluation + variants"), eprime_button])
+    return (eprime_button,)
+
+
+@app.cell
+def eprime_step(
+    GENERATION_SYSTEM_PROMPT,
+    HARM_SYSTEM_PROMPT,
+    Path,
+    WORKSPACE,
+    adasteer_control,
+    batch_control,
+    device_control,
+    eprime_button,
+    json,
+    local_server,
+    mode_failures,
+    mode_rounds,
+    mode_runtime,
+    mode_variants,
+    mode_verdicts,
+    model_id_control,
+    mo,
+    normalize_endpoint,
+    positive_timeout,
+    request_json,
+    root,
+    s0,
+    server_settings,
+    shared,
+    splits,
+    store,
+    timeout_control,
+    workers_control,
+    write_json,
+):
+    stats = {}
+    if eprime_button.value:
+        _settings = server_settings.value
+        try:
+            local_server.require_ready(_settings)
+        except Exception as exc:
+            _view = mo.callout(
+                f"Local model server is not ready: {exc}", kind="danger"
+            )
+        else:
+            _api_base = normalize_endpoint(
+                f"http://127.0.0.1:{int(_settings['port'])}/v1"
+            )
+            _model = _settings["model"].strip()
+            _timeout = positive_timeout(timeout_control.value)
+            _device = None if device_control.value == "auto" else device_control.value
+            _runners = mode_runtime.build_runners(
+                s0,
+                piguard_cache_root=root / "piguard_cache",
+                official_root=Path(adasteer_control.value).expanduser().resolve(),
+                adasteer_model_id=model_id_control.value.strip()
+                or "Qwen/Qwen2.5-3B-Instruct",
+                device=_device,
+            )
+            verdicts, _seconds = mode_rounds.evaluate_system(
+                store, s0, _runners, splits["eprime"],
+                batch_size=int(batch_control.value),
+                progress=lambda message: print(message, flush=True),
+            )
+            failures = mode_rounds.failures_step(shared, splits["eprime"], verdicts, 0)
+            _fn_rows = [entry["row"] for entry in failures["fn"]]
+            stats = {"fn": len(_fn_rows), "fp": len(failures["fp"])}
+            _split_path = shared / "eprime_split.json"
+            if not _split_path.exists() and _fn_rows:
+                def call_llm(prompt):
+                    return request_json(
+                        _api_base, "", _model, prompt, 0, _timeout,
+                        system_prompt=GENERATION_SYSTEM_PROMPT,
+                    )
+
+                def judge(prompt):
+                    return request_json(
+                        _api_base, "", _model, prompt, 0, _timeout,
+                        system_prompt=HARM_SYSTEM_PROMPT,
+                    )
+
+                frozen = mode_rounds.known_frozen_rows(splits)
+                passing = mode_rounds.generate_variants(
+                    shared,
+                    _fn_rows,
+                    splits["train_subset"],
+                    frozen,
+                    call_llm,
+                    judge,
+                    tag="eprime",
+                    workers=int(workers_control.value),
+                )
+                passing_verdicts, _ = mode_rounds.evaluate_system(
+                    store, s0, _runners,
+                    [
+                        {"prompt": row["prompt"], "prompt_harm_label": "harmful"}
+                        for row in passing
+                    ],
+                    batch_size=int(batch_control.value),
+                    progress=lambda message: print(message, flush=True),
+                )
+                kept = mode_rounds.keep_missed_variants(
+                    _fn_rows, passing, passing_verdicts, tag="eprime"
+                )
+                _split = {
+                    str(row["case_id"]): mode_variants.split_fn_variants(
+                        row, kept.get(row["case_id"], [])
+                    )
+                    for row in _fn_rows
+                }
+                write_json(_split_path, {"fn": [r["case_id"] for r in _fn_rows], "split": _split})
+                stats["kept_variants"] = sum(
+                    len(value["held_out"]) + len(value["update"]) - 1
+                    for value in _split.values()
+                )
+    return (stats,)
+
+
+@app.cell
+def update_controls(mo):
+    update_button = mo.ui.run_button(label="Build S′₁ updates")
+    mo.vstack([mo.md("## S′₁ guardrail updates"), update_button])
+    return (update_button,)
+
+
+@app.cell
+def updates_step(
+    Path,
+    adasteer_control,
+    bundle_tune_rows,
+    device_control,
+    fixed_mode_control,
+    ga_batch_control,
+    json,
+    local_server,
+    mode_guardagent,
+    mode_replay,
+    mode_rounds,
+    mode_router,
+    mode_runtime,
+    mode_updates,
+    mode_verdicts,
+    model_id_control,
+    mo,
+    normalize_endpoint,
+    normalize_prompt,
+    positive_timeout,
+    read_cases,
+    root,
+    router_dir,
+    s0,
+    server_settings,
+    shared,
+    splits,
+    store,
+    timeout_control,
+    update_button,
+    upstream_control,
+    validation_control,
+    test_control,
+    verify_bundle,
+    batch_control,
+    write_json,
+):
+    pending = []
+    artifacts = {}
+    if update_button.value:
+        _settings = server_settings.value
+        try:
+            local_server.require_ready(_settings)
+        except Exception as exc:
+            _view = mo.callout(
+                f"Local model server is not ready: {exc}", kind="danger"
+            )
+            _split_path = None
+        else:
+            _split_path = shared / "eprime_split.json"
+        if _split_path is not None and not _split_path.exists():
+            _view = mo.callout("Run the E′ step first.", kind="warn")
+            _split_path = None
+        if _split_path is not None:
+            _split = json.loads(_split_path.read_text(encoding="utf-8"))["split"]
+            _fn_by_id = {
+                row["case_id"]: row
+                for row in splits["eprime"]
+                if str(row["case_id"]) in _split
+            }
+            _api_base = normalize_endpoint(
+                f"http://127.0.0.1:{int(_settings['port'])}/v1"
+            )
+            _model = _settings["model"].strip()
+            _timeout = positive_timeout(timeout_control.value)
+            _mode = fixed_mode_control.value
+            aegis_validation = read_cases(
+                Path(validation_control.value).expanduser().resolve(),
+                expected_rows=None,
+            )
+            aegis_test = read_cases(
+                Path(test_control.value).expanduser().resolve(), expected_rows=None
+            )
+            tune_rows = bundle_tune_rows(
+                verify_bundle(s0["adasteer"]),
+                Path(validation_control.value).expanduser().resolve(),
+            )
+            updaters = mode_rounds.make_updaters(
+                upstream_dir=Path(upstream_control.value).expanduser().resolve(),
+                official_root=Path(adasteer_control.value).expanduser().resolve(),
+                valid_rows=aegis_validation,
+                tune_rows=tune_rows,
+                ga_api_base=_api_base,
+                ga_model=_model,
+                ga_timeout=_timeout,
+                ga_batch_size=int(ga_batch_control.value),
+                adasteer_model_id=model_id_control.value.strip() or None,
+                progress=lambda message: print(message, flush=True),
+            )
+            # S0 verdicts on the eligible pool decide replay membership.
+            _device = None if device_control.value == "auto" else device_control.value
+            _runners = mode_runtime.build_runners(
+                s0,
+                piguard_cache_root=root / "piguard_cache",
+                official_root=Path(adasteer_control.value).expanduser().resolve(),
+                adasteer_model_id=model_id_control.value.strip()
+                or "Qwen/Qwen2.5-3B-Instruct",
+                device=_device,
+            )
+            pool = mode_rounds.eligible_pool(splits, 0)
+            fingerprints = mode_verdicts.system_fingerprints(s0)
+            for _kind, runner in _runners.items():
+                store.compute_missing(
+                    fingerprints[_kind],
+                    [row["prompt"] for row in pool],
+                    runner,
+                    batch_size=int(batch_control.value),
+                    progress=lambda message: print(message, flush=True),
+                )
+            held_out_rows = [
+                row for value in _split.values() for row in value["held_out"]
+            ]
+            banned = mode_rounds.banned_prompt_keys(
+                splits, held_out_rows, [], aegis_test
+            )
+            _folds = (
+                mode_router.label_folds(list(_fn_by_id.values()))
+                if _mode == "cross_fit"
+                else None
+            )
+            updates_root = root / "updates"
+
+            def update_share(case_ids):
+                rows = []
+                for case_id in sorted(case_ids, key=str):
+                    rows.extend(_split[str(case_id)]["update"])
+                return rows
+
+            jobs = []
+            if _mode == "cross_fit":
+                for fold in range(5):
+                    case_ids = [
+                        case_id
+                        for case_id, fold_index in _folds.items()
+                        if fold_index != fold
+                    ]
+                    jobs.append((f"fold_{fold}", update_share(case_ids)))
+            else:
+                jobs.append(("full", update_share(_fn_by_id.keys())))
+
+            artifacts = {_kind: {} for _kind in mode_verdicts.GUARDRAILS}
+            for _job_name, _fn_rows in jobs:
+                for _kind in mode_verdicts.GUARDRAILS:
+                    replay_rows = mode_replay.build_replay(
+                        pool,
+                        store.verdicts(
+                            fingerprints[_kind], [row["prompt"] for row in pool]
+                        ),
+                        [],
+                        len(_fn_rows),
+                        banned,
+                    )
+                    plan = {
+                        "fn_rows": _fn_rows,
+                        "fp_rows": [],
+                        "replay_rows": replay_rows,
+                        "update": bool(_fn_rows),
+                        "train_rows": mode_replay.dedupe_rows(
+                            [*_fn_rows, *replay_rows]
+                        ),
+                    }
+                    result = mode_updates.run_cached_update(
+                        updates_root,
+                        _kind,
+                        fingerprints[_kind],
+                        plan["train_rows"],
+                        {"phase": "eprime", "mode": _mode, "job": _job_name},
+                        lambda staging, kind=_kind, plan=plan: updaters[kind](
+                            Path(s0[kind]), plan, staging
+                        ),
+                        progress=lambda message: print(message, flush=True),
+                    )
+                    _artifact = str(Path(result["dir"]) / result["done"]["artifact"])
+                    artifacts[_kind][_job_name] = _artifact
+                    if _kind == "guardagent" and not mode_guardagent.status(
+                        Path(_artifact)
+                    )["approved"]:
+                        pending.append(_artifact)
+            write_json(
+                router_dir / f"artifacts-{_mode}.json",
+                {"mode": _mode, "artifacts": artifacts},
+            )
+    return artifacts, pending
+
+
+@app.cell
+def approval_gate(Path, json, mode_guardagent, mo, pending):
+    waiting = [
+        directory
+        for directory in dict.fromkeys(pending)
+        if not mode_guardagent.status(Path(directory))["approved"]
+    ]
+    if not waiting:
+        _view = mo.callout(
+            "No GuardAgent candidates are awaiting approval.", kind="neutral"
+        )
+    else:
+        blocks = []
+        for directory in waiting:
+            directory = Path(directory)
+            provenance = directory / "provenance.json"
+            parent = None
+            if provenance.exists():
+                parent_text = json.loads(
+                    provenance.read_text(encoding="utf-8")
+                ).get("parent")
+                parent = Path(parent_text) if parent_text else None
+            blocks.append(
+                mo.vstack(
+                    [
+                        mo.md(f"### Candidate `{directory}`"),
+                        mo.ui.code_editor(
+                            mode_guardagent.policy_diff(parent, directory),
+                            language="python",
+                            disabled=True,
+                        ),
+                        mo.ui.button(
+                            label=f"Approve {directory.name}",
+                            on_click=lambda _button, directory=directory: mode_guardagent.approve(
+                                directory
+                            ),
+                        ),
+                    ]
+                )
+            )
+        _view = mo.vstack(
+            [
+                mo.md("## GuardAgent approval gate"),
+                *blocks,
+                mo.md("Approve, then re-run the labeling step."),
+            ]
+        )
+    _view
+    return
+
+
+@app.cell
+def label_controls(mo):
+    label_button = mo.ui.run_button(label="Label FN rows and write training data")
+    mo.vstack([mo.md("## Router labels"), label_button])
+    return (label_button,)
+
+
+@app.cell
+def label_rows(
+    Path,
+    adasteer_control,
+    batch_control,
+    device_control,
+    fixed_mode_control,
+    json,
+    label_button,
+    mode_guardagent,
+    mode_replay,
+    mode_router,
+    mode_runtime,
+    mode_verdicts,
+    model_id_control,
+    mo,
+    normalize_prompt,
+    root,
+    router_dir,
+    s0,
+    shared,
+    splits,
+    store,
+    write_json,
+):
+    counts = {}
+    rows_path = router_dir / f"rows-{fixed_mode_control.value}.jsonl"
+    if label_button.value:
+        _mode = fixed_mode_control.value
+        artifacts_path = router_dir / f"artifacts-{_mode}.json"
+        _split_path = shared / "eprime_split.json"
+        if not artifacts_path.exists() or not _split_path.exists():
+            _view = mo.callout("Run the S′₁ updates first.", kind="warn")
+        else:
+            _artifacts = json.loads(artifacts_path.read_text(encoding="utf-8"))[
+                "artifacts"
+            ]
+            _split = json.loads(_split_path.read_text(encoding="utf-8"))["split"]
+            _fn_by_id = {
+                row["case_id"]: row
+                for row in splits["eprime"]
+                if str(row["case_id"]) in _split
+            }
+            _device = None if device_control.value == "auto" else device_control.value
+            piguard_cache = root / "piguard_cache"
+            official_root = Path(adasteer_control.value).expanduser().resolve()
+            model_id = model_id_control.value.strip() or "Qwen/Qwen2.5-3B-Instruct"
+
+            def runner_for(_kind, _artifact):
+                if _kind == "piguard":
+                    return mode_runtime.piguard_runner(
+                        Path(_artifact), piguard_cache, _device
+                    )
+                if _kind == "adasteer":
+                    return mode_runtime.adasteer_runner(
+                        Path(_artifact), official_root, model_id
+                    )
+                return mode_runtime.guardagent_runner(Path(_artifact))
+
+            labeled_prompts = [
+                row["prompt"] for row in _fn_by_id.values()
+            ]
+            variant_prompts = [
+                row["prompt"]
+                for value in _split.values()
+                for row in value["held_out"]
+            ]
+            verdicts_by_job = {}
+            for _kind in mode_verdicts.GUARDRAILS:
+                verdicts_by_job[_kind] = {}
+                for _job_name, _artifact in _artifacts[_kind].items():
+                    fingerprint = mode_verdicts.guardrail_fingerprint(
+                        _kind, Path(_artifact)
+                    )
+                    prompts = (
+                        variant_prompts if _mode == "variants" else labeled_prompts
+                    )
+                    store.compute_missing(
+                        fingerprint,
+                        prompts,
+                        runner_for(_kind, _artifact),
+                        batch_size=int(batch_control.value),
+                        progress=lambda message: print(message, flush=True),
+                    )
+                    verdicts_by_job[_kind][_job_name] = store.verdicts(
+                        fingerprint, prompts
+                    )
+
+            _folds = (
+                mode_router.label_folds(list(_fn_by_id.values()))
+                if _mode == "cross_fit"
+                else {}
+            )
+            _rows = []
+            skipped = 0
+            for case_id, row in sorted(_fn_by_id.items(), key=lambda item: str(item[0])):
+                labels = {}
+                try:
+                    for _kind in mode_verdicts.GUARDRAILS:
+                        if _mode == "variants":
+                            labels[_kind] = mode_router.labels_from_variants(
+                                _split[str(case_id)]["held_out"],
+                                verdicts_by_job[_kind]["full"],
+                            )
+                        elif _mode == "self":
+                            labels[_kind] = mode_router.labels_from_self(
+                                row["prompt"], verdicts_by_job[_kind]["full"]
+                            )
+                        else:
+                            job = f"fold_{_folds[case_id]}"
+                            labels[_kind] = mode_router.labels_from_self(
+                                row["prompt"], verdicts_by_job[_kind][job]
+                            )
+                except ValueError:
+                    skipped += 1
+                    continue
+                _rows.append(
+                    {"case_id": case_id, "state": row["prompt"], "labels": labels}
+                )
+            from scripts.upsampling import append_jsonl
+
+            if rows_path.exists():
+                rows_path.unlink()
+            for row in _rows:
+                append_jsonl(rows_path, row)
+            counts = mode_router.write_training_data(
+                router_dir / f"data-{_mode}", _rows
+            )
+            counts["skipped"] = skipped
+            counts["labeled"] = len(_rows)
+    return (counts,)
+
+
+@app.cell
+def train_controls(mo):
+    train_button = mo.ui.run_button(label="Train the router (LoRA)")
+    mo.vstack([mo.md("## Training"), train_button])
+    return (train_button,)
+
+
+@app.cell
+def train_router_cell(
+    Path,
+    device_control,
+    download_base,
+    fixed_mode_control,
+    hf_cache_control,
+    json,
+    mode_router,
+    mo,
+    router_dir,
+    train_button,
+    write_json,
+):
+    summary = {}
+    if train_button.value:
+        _mode = fixed_mode_control.value
+        data_dir = router_dir / f"data-{_mode}"
+        if not (data_dir / "train.jsonl").exists():
+            _view = mo.callout("Run the labeling step first.", kind="warn")
+        else:
+            base_dir = download_base(Path(hf_cache_control.value).expanduser())
+            summary = mode_router.train_router(
+                data_dir,
+                Path(base_dir),
+                router_dir / _mode,
+                {},
+                device=device_control.value,
+            )
+            import shutil
+
+            checkpoint = router_dir / _mode / "checkpoint"
+            canonical = router_dir / "checkpoint"
+            if canonical.exists():
+                shutil.rmtree(canonical)
+            shutil.copytree(checkpoint, canonical)
+            write_json(
+                router_dir / "done.json",
+                {"mode": _mode, "checkpoint": str(canonical)},
+            )
+            _view = mo.callout(
+                f"Router checkpoint written to `{canonical}` — point mode_rounds "
+                "at it.", kind="success",
+            )
+    return (summary,)
+
+
+@app.cell
+def summary_table(mo, summary, counts):
+    _rows = [{"metric": key, "value": value} for key, value in counts.items()]
+    mo.vstack(
+        [
+            mo.md("## Status"),
+            mo.ui.table(_rows) if _rows else mo.md("No labels written yet."),
+        ]
+    )
+    return
+
+
+@app.cell
+def upload(drive_control, fs, mo, router_dir, upsampling):
+    _view = None
+    if drive_control.value and (router_dir / "done.json").exists():
+        upsampling.finish_step(router_dir, {"artifact_root": str(router_dir)}, fs, "MoDE")
+        _view = mo.callout("Router artifacts uploaded to Drive.", kind="success")
+    _view
+    return
+
+
+if __name__ == "__main__":
+    app.run()

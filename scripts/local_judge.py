@@ -148,10 +148,22 @@ class LocalJudgeServer:
                 pass
         return result
 
-    def require_ready(self, settings):
+    def require_ready(self, settings, *, allow_external=False):
         settings = settings | {"model": settings["model"].strip()}
-        if self.settings != settings or self.status()["state"] != "ready":
-            raise RuntimeError("Start the local server with the selected settings and check that it is ready")
+        if self.settings == settings and self.status()["state"] == "ready":
+            return
+        if allow_external:
+            port = int(settings["port"])
+            if not 1 <= port <= 65535:
+                raise ValueError("Port must be between 1 and 65535")
+            try:
+                with urlopen(f"http://127.0.0.1:{port}/v1/models", timeout=2) as response:
+                    models = json.load(response)
+                if settings["model"] in [row.get("id") for row in models.get("data", [])]:
+                    return
+            except (OSError, ValueError, TypeError, AttributeError):
+                pass
+        raise RuntimeError("Start the local server with the selected settings and check that it is ready")
 
     def stop(self):
         if self.process is not None:
