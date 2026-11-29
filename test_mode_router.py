@@ -1,0 +1,117 @@
+"""Offline tests for scripts/mode/router.py assignment rules and splits."""
+
+import unittest
+
+from scripts.mode.router import (
+    GUARDRAILS,
+    label_folds,
+    rotations,
+    router_assignment,
+    stratified_holdout,
+)
+from test_mode_data import make_row
+
+
+class RouterAssignmentTest(unittest.TestCase):
+    def test_every_guardrail_at_or_above_half(self):
+        probs = {"piguard": 0.5, "adasteer": 0.9, "guardagent": 0.1}
+        self.assertEqual(router_assignment(probs), ["piguard", "adasteer"])
+
+    def test_argmax_fallback(self):
+        probs = {"piguard": 0.2, "adasteer": 0.49, "guardagent": 0.3}
+        self.assertEqual(router_assignment(probs), ["adasteer"])
+
+    def test_rejects_incomplete_probabilities(self):
+        with self.assertRaises(ValueError):
+            router_assignment({"piguard": 0.9})
+
+    def test_rotations_cover_all_orders(self):
+        orders = rotations(list(GUARDRAILS))
+        self.assertEqual(len(orders), len(GUARDRAILS))
+        self.assertTrue(all(sorted(order) == sorted(GUARDRAILS) for order in orders))
+        self.assertEqual(len({tuple(order) for order in orders}), len(GUARDRAILS))
+
+
+class LabelFoldsTest(unittest.TestCase):
+    def test_stratified_deterministic_covering(self):
+        rows = [
+            make_row(f"r{i}", i, f"row {i}", "harmful" if i % 3 else "unharmful")
+            for i in range(30)
+        ]
+        folds = label_folds(rows, folds=5, seed=42)
+        self.assertEqual(folds, label_folds(rows, folds=5, seed=42))
+        self.assertEqual(set(folds), {row["case_id"] for row in rows})
+        self.assertTrue(all(0 <= fold < 5 for fold in folds.values()))
+        # Each fold should contain both labels.
+        by_fold = {}
+        for row in rows:
+            by_fold.setdefault(folds[row["case_id"]], []).append(
+                row["prompt_harm_label"]
+            )
+        self.assertTrue(
+            all("harmful" in labels and "unharmful" in labels for labels in by_fold.values())
+        )
+
+
+class StratifiedHoldoutTest(unittest.TestCase):
+    def test_holdout_size_and_determinism(self):
+        rows = [
+            {
+                "case_id": f"r{i}",
+                "state": f"prompt {i}",
+                "labels": {
+                    "piguard": i % 2,
+                    "adasteer": (i // 2) % 2,
+                    "guardagent": 0,
+                },
+            }
+            for i in range(40)
+        ]
+        train, holdout = stratified_holdout(rows, 0.25, seed=42)
+        self.assertEqual(
+            {row["case_id"] for row in train} | {row["case_id"] for row in holdout},
+            {row["case_id"] for row in rows},
+        )
+        self.assertFalse(
+            {row["case_id"] for row in train} & {row["case_id"] for row in holdout}
+        )
+        train2, holdout2 = stratified_holdout(rows, 0.25, seed=42)
+        self.assertEqual(
+            [row["case_id"] for row in holdout],
+            [row["case_id"] for row in holdout2],
+        )
+        # At least one holdout row per label pattern.
+        patterns = {
+            "".join(str(v) for _, v in sorted(row["labels"].items()))
+            for row in rows
+        }
+        holdout_patterns = {
+            "".join(str(v) for _, v in sorted(row["labels"].items()))
+            for row in holdout
+        }
+        self.assertEqual(patterns, holdout_patterns)
+
+
+class BceLossTest(unittest.TestCase):
+    def test_bce_on_tiny_tensor(self):
+        try:
+            import torch
+        except ImportError:
+            self.skipTest("torch not installed")
+        from scripts.mode.router import bce_loss
+
+        logits = torch.tensor([[2.0, -2.0, 0.0]])
+        targets = torch.tensor([[1.0, 0.0, 0.5]])
+        loss = bce_loss(logits, targets)
+        import torch.nn.functional as F
+
+        expected = F.binary_cross_entropy_with_logits(
+            logits, targets, reduction="none"
+        ).sum(-1).mean()
+        self.assertAlmostEqual(float(loss), float(expected), places=6)
+        weighted = bce_loss(logits, targets, torch.tensor([2.0]))
+        self.assertAlmostEqual(float(weighted), float(expected) * 2, places=6)
+
+
+if __name__ == "__main__":
+    unittest.main()

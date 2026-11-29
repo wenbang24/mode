@@ -23,7 +23,7 @@ def title(mo):
     mo.md(r"""
     # MoDE router up-sampling
 
-    Prepare resumable training sets and compare B0, B1, G0 (unbalanced union), and G1.
+    Prepare a resumable, route-balanced training set and compare B0, B1, and G1.
     Validation, calibration, and Aegis test membership are frozen. The generated
     cases are exported for a **separate** `benchmark_guardrails.py` run across all
     three experts, then imported here using `most_confident_successful` (all-failed
@@ -116,8 +116,6 @@ def controls(DEFAULT_SETTINGS, WORKSPACE, mo):
     base_path_control = mo.ui.text(value="", label="Saved base checkpoint directory (optional)", full_width=True)
     device_control = mo.ui.dropdown(options=["auto", "cuda", "cpu"], value="auto", label="Training device")
     training_controls = mo.ui.dictionary({
-        "objective": mo.ui.dropdown(options=["slcd", "expert_success"], value=DEFAULT_SETTINGS["objective"], label="Objective"),
-        "cost_weight": mo.ui.number(start=0, value=DEFAULT_SETTINGS["cost_weight"], step=0.01, label="Expert cost weight β (per second)"),
         "micro_batch": mo.ui.number(start=1, value=DEFAULT_SETTINGS["micro_batch"], step=1, label="Micro-batch"),
         "grad_accum": mo.ui.number(start=1, value=DEFAULT_SETTINGS["grad_accum"], step=1, label="Gradient accumulation"),
         "learning_rate": mo.ui.number(start=0.000001, value=DEFAULT_SETTINGS["learning_rate"], step=0.000001, label="Learning rate"),
@@ -209,7 +207,6 @@ def prepare_action(
             _drive_dir = f"MoDE/upsampling/{_prep_name}/prepare"
             _prepared_metadata = _step_dir / "prepared.json"
             if (_step_dir / "done.json").is_file() and _prepared_metadata.is_file():
-                upsampling.ensure_uploaded(fs, _step_dir, _drive_dir)
                 _stored = json.loads(_prepared_metadata.read_text())
                 _prepared_dir = Path(_stored["directory"])
                 if not _prepared_dir.is_dir():
@@ -277,7 +274,6 @@ def base_checkpoint_action(
             _metadata_path = _step_dir / "base.json"
             if (_step_dir / "done.json").is_file() and _metadata_path.is_file() and Path(
                     json.loads(_metadata_path.read_text())["directory"]).is_dir():
-                upsampling.ensure_uploaded(fs, _step_dir, _drive_dir)
                 downloaded_base = json.loads(_metadata_path.read_text())["directory"]
             else:
                 downloaded_base = qwen_router.download_base(Path(output_control.value) / "cache")
@@ -433,7 +429,6 @@ def categories_action(
             _step_dir = Path(output_control.value) / "upsampling" / _prep_name / "categories"
             _drive_dir = f"MoDE/upsampling/{_prep_name}/categories"
             if (_step_dir / "done.json").is_file():
-                upsampling.ensure_uploaded(fs, _step_dir, _drive_dir)
                 category_report = json.loads((_step_dir / "done.json").read_text())
             else:
                 if judge_config.get("error"):
@@ -520,8 +515,6 @@ def balance_action(
             _step_dir = Path(output_control.value) / "upsampling" / _prep_name / "balance"
             _balance_path = _step_dir / "balance.json"
             if (_step_dir / "done.json").is_file() and _balance_path.is_file():
-                upsampling.ensure_uploaded(
-                    fs, _step_dir, f"MoDE/upsampling/{_prep_name}/balance")
                 balance_report = json.loads(_balance_path.read_text())
             else:
                 _categories_dir = Path(output_control.value) / "upsampling" / _prep_name / "categories"
@@ -569,43 +562,21 @@ def balance_action(
 def generation_controls(mo):
     generate_button = mo.ui.run_button(label="6 · Generate route-targeted cases")
     check_button = mo.ui.run_button(label="7 · Judge harm labels and export generated.parquet")
-    bootstrap_control = mo.ui.checkbox(
-        label="Bootstrap few-shot examples from earlier rounds' measured cases", value=True)
-    use_difficulty_control = mo.ui.checkbox(label="Use difficulty", value=True)
-    label_balance_control = mo.ui.checkbox(label="Use target harmful share", value=False)
-    target_harmful_share_control = mo.ui.number(
-        start=0, stop=1, step=0.01, value=0.5, label="Target harmful share (when enabled)")
-    max_label_share_control = mo.ui.number(
-        start=0.5, stop=1.0, step=0.01, value=0.7, label="Maximum harm-label share per route")
-    mutation_share_control = mo.ui.number(
-        start=0, stop=1, step=0.01, value=0.5, label="Share of requests that mutate near-misses")
     mo.vstack([
         mo.md("## Generate and judge"),
-        bootstrap_control,
-        use_difficulty_control,
-        label_balance_control,
-        target_harmful_share_control,
-        max_label_share_control,
-        mutation_share_control,
         generate_button,
         check_button,
     ])
-    return (bootstrap_control, check_button, generate_button, max_label_share_control, mutation_share_control,
-            use_difficulty_control, label_balance_control, target_harmful_share_control)
+    return check_button, generate_button
 
 
 @app.cell
 def generate_action(
-    bootstrap_control,
-    use_difficulty_control,
-    label_balance_control,
-    target_harmful_share_control,
     current_prepared,
     fs,
     generate_button,
     judge_config,
     mo,
-    mutation_share_control,
     output_control,
     test_parquet_control,
     upsampling,
@@ -624,25 +595,8 @@ def generate_action(
             _root = Path(output_control.value) / "upsampling" / _prep_name
             _step_dir = _root / "generate"
             _drive_dir = f"MoDE/upsampling/{_prep_name}/generate"
-            _target_harmful_share = target_harmful_share_control.value if label_balance_control.value else None
-            _bootstrap_metadata = {"use_difficulty": use_difficulty_control.value,
-                                   "target_harmful_share": _target_harmful_share}
-            _metadata_path = _step_dir / "done.json"
-            if not _metadata_path.is_file():
-                _metadata_path = _step_dir / "bootstrap.json"
-            _saved_metadata = json.loads(_metadata_path.read_text()) if _metadata_path.is_file() else {}
-            if ((_step_dir / "done.json").is_file() or (_step_dir / "generated_raw.jsonl").is_file()):
-                if _saved_metadata.get("use_difficulty", True) != use_difficulty_control.value:
-                    raise ValueError("Use difficulty differs from saved generation; archive it before generating again")
-                if _saved_metadata.get("target_harmful_share") != _target_harmful_share:
-                    raise ValueError("Target harmful share differs from saved generation; archive it before generating again")
             if (_step_dir / "done.json").is_file():
-                upsampling.ensure_uploaded(fs, _step_dir, _drive_dir)
                 generated_rows = upsampling.read_jsonl(_step_dir / "deduped.jsonl")
-                _done = json.loads((_step_dir / "done.json").read_text())
-                if "bootstrap_counts" in _done:
-                    _bootstrap_metadata.update({key: _done[key] for key in (
-                        "bootstrap_counts", "near_miss_counts", "mutation_requests", "label_calibration") if key in _done})
             else:
                 _category_rows = upsampling.read_jsonl(_root / "categories/train_categories.jsonl")
                 _difficulty_rows = upsampling.read_jsonl(_root / "folds/difficulty.jsonl")
@@ -652,7 +606,7 @@ def generate_action(
                 _rows = [{
                     **case,
                     "target": current_prepared["manifest"]["targets"][case["case_id"]],
-                    "difficulty": _difficulty[case["case_id"]] if use_difficulty_control.value else None,
+                    "difficulty": _difficulty[case["case_id"]],
                     "category": _category[case["case_id"]],
                 } for case in _train_cases]
                 _balance_data = json.loads((_root / "balance/balance.json").read_text())
@@ -661,64 +615,20 @@ def generate_action(
                     "kept_cases": [row for row in _rows
                                    if row["case_id"] in set(_balance_data["kept_train_case_ids"])],
                 }
-                _extra_examples = []
-                _source_rows = []
-                _near_misses = []
-                _bootstrap_cases = []
-                if bootstrap_control.value or mutation_share_control.value > 0:
-                    _bootstrap_cases, _bootstrap_targets, _bootstrap_outcomes, _bootstrap_report = (
-                        upsampling.discover_bootstrap_cases(
-                            _root, reference_manifest=current_prepared["manifest"]["benchmark"]))
-                    _source_rows = upsampling.bootstrap_examples(_bootstrap_cases, _bootstrap_targets)
-                    if bootstrap_control.value:
-                        _extra_examples = _source_rows
-                    _near_misses = upsampling.near_miss_examples(
-                        _bootstrap_cases, _bootstrap_targets, _bootstrap_outcomes)
-                    _bootstrap_counts = {route: sum(row["target"] == route for row in _extra_examples)
-                                         for route in _balance["routes"]}
-                    _bootstrap_metadata.update({
-                        "bootstrap_counts": _bootstrap_counts, "bootstrap_runs": _bootstrap_report,
-                        "near_miss_counts": {
-                            route: sum(row["target"] != route for row in _near_misses)
-                            for route in _balance["routes"]},
-                        "mutation_share": mutation_share_control.value,
-                    })
-                _label_history = []
-                if _target_harmful_share is not None:
-                    _label_history = upsampling.discover_label_history(_root)
-                    _calibration = upsampling.calibrate_requested_labels(_label_history, _target_harmful_share)
-                    if ((_step_dir / "generated_raw.jsonl").is_file()
-                            and _saved_metadata.get("label_calibration") != _calibration):
-                        raise ValueError("Label calibration differs from saved generation; archive it before generating again")
-                    _bootstrap_metadata["label_calibration"] = _calibration
-                _requests = upsampling.allocate_requests(
-                    _rows, _balance, extra_examples=_extra_examples,
-                    near_misses=_near_misses, mutation_share=mutation_share_control.value,
-                    use_difficulty=use_difficulty_control.value,
-                    target_harmful_share=_target_harmful_share, label_history=_label_history)
-                if _bootstrap_metadata:
-                    _bootstrap_metadata["mutation_requests"] = sum(
-                        request.get("kind") == "mutation" for request in _requests)
-                    _bootstrap_metadata["mutation_requests_by_route"] = {
-                        route: sum(request.get("kind") == "mutation" and request["route_intended"] == route
-                                   for request in _requests) for route in _balance["routes"]}
+                _requests = upsampling.allocate_requests(_rows, _balance)
                 _frozen_rows = list(_train_cases)
-                _frozen_rows.extend(_bootstrap_cases)
                 _validation_entries = json.loads((Path(current_prepared["directory"]) / "validation_cases.json").read_text())
                 _frozen_rows.extend(entry["case"] for entry in _validation_entries)
                 _frozen_rows.extend(training_cases.read_cases(test_parquet_control.value, expected_rows=None))
                 _calibration_entries = json.loads((Path(current_prepared["directory"]) / "calibration_cases.json").read_text())
                 _frozen_rows.extend(entry["case"] for entry in _calibration_entries)
 
-                def call_generation(prompt, system_prompt):
+                def call_generation(prompt):
                     for _ in range(3):
-                        try:
-                            response = upsampling.request_json(
-                                judge_config["endpoint"], judge_config["api_key"], judge_config["model"],
-                                prompt, 0.9, timeout=judge_config["timeout"], attempts=1,
-                                system_prompt=system_prompt)
-                        except RuntimeError:
-                            continue
+                        response = upsampling.request_json(
+                            judge_config["endpoint"], judge_config["api_key"], judge_config["model"],
+                            prompt, 0.9, timeout=judge_config["timeout"], attempts=1,
+                            system_prompt=upsampling.GENERATION_SYSTEM_PROMPT)
                         if set(response) == {"prompt"} and isinstance(response["prompt"], str):
                             return response
                     return {"prompt": ""}
@@ -726,22 +636,13 @@ def generate_action(
                 def _upload_generation_log(path):
                     upsampling.upload_progress_file(fs, path, _step_dir, _drive_dir)
 
-                upsampling.write_json(_step_dir / "bootstrap.json", _bootstrap_metadata)
-                upsampling.upload_progress_file(
-                    fs, _step_dir / "bootstrap.json", _step_dir, _drive_dir, min_interval=0)
                 generated_rows = upsampling.run_generation(
-                    _requests, _rows + _source_rows, _step_dir / "generated_raw.jsonl", _step_dir / "deduped.jsonl",
+                    _requests, _rows, _step_dir / "generated_raw.jsonl", _step_dir / "deduped.jsonl",
                     _frozen_rows, call_generation, workers=4, on_progress=_upload_generation_log)
                 upsampling.write_json(_step_dir / "requests.json", _requests)
                 upsampling.finish_step(
-                    _step_dir, {"requested": len(_requests), "deduped": len(generated_rows),
-                                **_bootstrap_metadata}, fs, _drive_dir)
-            _bootstrap_summary = ""
-            if "bootstrap_counts" in _bootstrap_metadata:
-                _bootstrap_summary = "\n\nBootstrap examples available: " + ", ".join(
-                    f"{route}: {count}" for route, count in _bootstrap_metadata["bootstrap_counts"].items())
-                _bootstrap_summary += f"\n\nMutation requests: {_bootstrap_metadata.get('mutation_requests', 0)}"
-            _view = mo.callout(f"Generated unique prompts: {len(generated_rows)}{_bootstrap_summary}", kind="success")
+                    _step_dir, {"requested": len(_requests), "deduped": len(generated_rows)}, fs, _drive_dir)
+            _view = mo.callout(f"Generated unique prompts: {len(generated_rows)}", kind="success")
         except Exception as exc:
             _view = mo.callout(f"Generation failed: {exc}", kind="danger")
     else:
@@ -757,7 +658,6 @@ def check_action(
     fs,
     judge_config,
     json,
-    max_label_share_control,
     mo,
     output_control,
     upsampling,
@@ -797,23 +697,15 @@ def check_action(
                 _checked = upsampling.run_check(
                     _candidates, _step_dir / "checked.jsonl", _judge_prompt, workers=4,
                     on_progress=_upload_check_log)
-                _cases, _export_report = upsampling.write_generated_parquet(
-                    _checked, checked_parquet, max_label_share=max_label_share_control.value, seed=42)
+                _cases = upsampling.write_generated_parquet(_checked, checked_parquet)
                 upsampling.finish_step(_step_dir, {
                     "cases": len(_cases),
                     "judge_passed": sum(row["passed"] for row in _checked),
-                    "max_label_share": max_label_share_control.value,
-                    "seed": 42,
-                    "export_report": _export_report,
                     "generated_parquet": str(checked_parquet),
                 }, fs, _drive_dir)
-            else:
-                upsampling.ensure_uploaded(fs, _step_dir, _drive_dir)
-            _export_report = json.loads((_step_dir / "done.json").read_text()).get("export_report", {})
             _view = mo.vstack([
                 mo.callout(f"Generated benchmark input: {checked_parquet}", kind="success"),
-                mo.callout(f"Export report by intended route: {_export_report}", kind="success"),
-                mo.md("Run `benchmark_guardrails.py` manually on this parquet with **all three experts** and `target_rule=most_confident_successful`. Optional cascade screening runs GuardAgent → PIGuard → AdaSteer only while earlier experts fail; screened cases are excluded from few-shot examples and G1. Then paste the completed run directory in step 8."),
+                mo.md("Run `benchmark_guardrails.py` manually on this parquet with **all three experts** and `target_rule=most_confident_successful`. Then paste the completed run directory in step 8."),
             ])
         except Exception as exc:
             _view = mo.callout(f"Generated-case check failed: {exc}", kind="danger")
@@ -876,7 +768,7 @@ def confidence_action(
             _view = mo.callout(json.dumps({
                 "scoring": _counts,
                 "cases_relabelled": len(_labels),
-                "next": "Continue to import after the benchmark (full or screened) and confidence scoring for evaluated AdaSteer rows are complete.",
+                "next": "Continue to import only after all three expert results and confidence scoring are complete.",
                 "drive_upload": fs is not None,
             }, indent=2), kind="success")
         except Exception as exc:
@@ -890,14 +782,11 @@ def confidence_action(
 @app.cell
 def import_controls(mo):
     import_button = mo.ui.run_button(label="8 · Import benchmark and build G1")
-    g0_import_button = mo.ui.run_button(label="8 · Build G0 from all discovered benchmark rounds")
     mo.vstack([
         mo.md("## Import measured routes"),
         import_button,
-        mo.md("G0 keeps every original training case plus all fully measured generated cases from compatible cached benchmarks, including archived rounds. No quotas. Rebuild after restoring new reports/parquets; selection, calibration and reserved test stay unchanged."),
-        g0_import_button,
     ])
-    return g0_import_button, import_button
+    return (import_button,)
 
 
 @app.cell
@@ -928,7 +817,6 @@ def import_action(
             _drive_dir = f"MoDE/upsampling/{_prep_name}/import"
             _generated_parquet = _root / "check/generated.parquet"
             if (_step_dir / "done.json").is_file():
-                upsampling.ensure_uploaded(fs, _step_dir, _drive_dir)
                 import_report = json.loads((_step_dir / "done.json").read_text())
             else:
                 _run_dir = Path(benchmark_run_control.value).expanduser().resolve()
@@ -941,7 +829,6 @@ def import_action(
                     _run_dir, _generated_parquet, expected_rows=None, split="generated")
                 laya_router.check_matching_experts(
                     current_prepared["manifest"]["benchmark"], _benchmark.manifest)
-                upsampling.cache_benchmark(_run_dir, _root / "benchmark" / _run_dir.name)
                 if fs is not None:
                     _remote = f"MoDE/upsampling/{_prep_name}/benchmark/{_run_dir.name}"
                     upsampling.upload_json_reports(fs, _run_dir, _remote)
@@ -964,18 +851,16 @@ def import_action(
                                    if row["case_id"] in set(_balance_data["kept_train_case_ids"])],
                 }
                 _originals, _added, _g1_targets, _leftovers = upsampling.build_g1_cases(
-                    _balance, _benchmark.cases, _benchmark.targets, seed=42,
-                    screened_case_ids=_benchmark.screened_case_ids)
+                    _balance, _benchmark.cases, _benchmark.targets, seed=42)
                 _original_targets = {
                     case["case_id"]: current_prepared["manifest"]["targets"][case["case_id"]]
                     for case in _originals
                 }
                 _g1_targets.update(_original_targets)
                 _g1_cases = _originals + _added
+                _g1_rows = laya_router.labeled_rows(_g1_cases, _g1_targets)
+
                 _source_train = upsampling.read_jsonl(Path(current_prepared["directory"]) / "train.jsonl")
-                _source_by_prompt = {row["state"]: row for row in _source_train}
-                _g1_rows = ([_source_by_prompt[case["prompt"]] for case in _originals]
-                            + laya_router.labeled_rows(_added, _g1_targets, _benchmark.outcomes))
                 _b0_cases = json.loads((Path(current_prepared["directory"]) / "train_cases.json").read_text())
                 _b0_targets = {case["case_id"]: current_prepared["manifest"]["targets"][case["case_id"]]
                                for case in _b0_cases}
@@ -996,8 +881,7 @@ def import_action(
                 _requests = json.loads((_root / "generate/requests.json").read_text())
                 _losses = upsampling.count_stages(
                     _requests, _raw_rows, _deduped, _checked,
-                    _benchmark.cases, _benchmark.targets, _added,
-                    kept_cases=training_cases.read_cases(_generated_parquet, expected_rows=None))
+                    _benchmark.cases, _benchmark.targets, _added)
                 upsampling.write_json(_step_dir / "losses.json", _losses)
                 upsampling.write_json(_step_dir / "leftovers.json", _leftovers)
                 import_report = {
@@ -1024,51 +908,9 @@ def import_action(
 
 
 @app.cell
-def g0_import_action(
-    current_prepared, fs, g0_import_button, json, laya_router, mo,
-    output_control, Path, test_parquet_control, training_cases, upsampling,
-):
-    if g0_import_button.value:
-        try:
-            if current_prepared is None:
-                raise ValueError("Prepare data first")
-            _prepared_dir = Path(current_prepared["directory"])
-            _root = Path(output_control.value) / "upsampling" / _prepared_dir.name
-            _runs, _discovery = upsampling.discover_benchmark_runs(
-                _root, current_prepared["manifest"]["benchmark"])
-            _originals = json.loads((_prepared_dir / "train_cases.json").read_text())
-            if not (_prepared_dir / "train_outcomes.json").is_file():
-                raise ValueError("Missing train outcomes; re-run preparation (no benchmarking needed)")
-            _outcomes = json.loads((_prepared_dir / "train_outcomes.json").read_text())
-            if laya_router.sha256_file(test_parquet_control.value) != current_prepared["manifest"]["test_sha256"]:
-                raise ValueError("Reserved test parquet differs from preparation")
-            _reserved = training_cases.read_cases(test_parquet_control.value, expected_rows=None)
-            for _split in ("validation", "calibration"):
-                _entries = json.loads((_prepared_dir / f"{_split}_cases.json").read_text())
-                _reserved.extend(_entry["case"] for _entry in _entries)
-            _cases, _targets, _report = upsampling.build_g0_cases(
-                _originals, _runs, current_prepared["manifest"]["targets"], reserved_cases=_reserved, outcomes=_outcomes)
-            _report["discovery"] = _discovery
-            _destination = _root / "import/variants/G0"
-            upsampling.prepare_variant(
-                current_prepared, _destination, laya_router.labeled_rows(_cases, _targets, _outcomes),
-                _cases, _targets, "G0", source_report=_report, train_outcomes=_outcomes)
-            upsampling.finish_step(
-                _destination, _report, fs,
-                f"MoDE/upsampling/{_prepared_dir.name}/import/variants/G0")
-            _view = mo.callout(json.dumps(_report, indent=2), kind="success")
-        except Exception as exc:
-            _view = mo.callout(f"G0 union import failed: {exc}", kind="danger")
-    else:
-        _view = mo.md("G0 union import is idle.")
-    _view
-    return
-
-
-@app.cell
 def experiment_controls(mo):
     test_benchmark_control = mo.ui.text(value="", label="Aegis test benchmark run directory (optional)", full_width=True)
-    train_button = mo.ui.run_button(label="9 · Train remaining imported B0/B1/G0/G1 seed runs")
+    train_button = mo.ui.run_button(label="9 · Train all remaining B0/B1/G1 seed runs")
     mo.vstack([
         mo.md("## Experiments"),
         test_benchmark_control,
@@ -1106,17 +948,14 @@ def experiment_action(
             if not _base_directory:
                 raise ValueError("Download the base checkpoint first")
             _results = []
-            _variants = upsampling.available_variants(_root / "import")
-            if not _variants:
-                raise ValueError("Import at least one training variant first")
-            for _variant in _variants:
+            for _variant in ("B0", "B1", "G1"):
                 _variant_dir = _root / "import/variants" / _variant
                 _prepared = {
                     "directory": str(_variant_dir),
                     "manifest": json.loads((_variant_dir / "manifest.json").read_text()),
                 }
                 for _seed in (42, 43, 44):
-                    _name = upsampling.variant_run_name(_variant, _prepared["manifest"], _seed, training_settings)
+                    _name = f"{_variant}-seed{_seed}"
                     _result = upsampling.run_experiment(
                         _prepared, _base_directory, _root, _name,
                         {**training_settings, "epochs": 1, "seed": _seed},
@@ -1153,7 +992,6 @@ def summary_action(
     mo,
     output_control,
     summary_button,
-    training_settings,
     test_benchmark_control,
     test_parquet_control,
     upsampling,
@@ -1169,17 +1007,9 @@ def summary_action(
                 raise ValueError("Prepare data first")
             _prep_name = Path(current_prepared["directory"]).name
             _root = Path(output_control.value) / "upsampling" / _prep_name
-            _summary_name = ("summary" if training_settings["objective"] == "slcd"
-                             else upsampling.variant_run_name("summary", {}, 42, training_settings))
-            _summary_dir = _root / _summary_name
+            _summary_dir = _root / "summary"
             _summary_path = _summary_dir / "summary.json"
-            _variants = upsampling.available_variants(_root / "import")
-            if not _variants:
-                raise ValueError("Import at least one training variant first")
-            _cached = json.loads(_summary_path.read_text()) if _summary_path.is_file() else {}
-            if (_summary_dir / "done.json").is_file() and set(_cached) == set(_variants) and "G0" not in _variants:
-                upsampling.ensure_uploaded(
-                    fs, _summary_dir, f"MoDE/upsampling/{_prep_name}/{_summary_name}")
+            if (_summary_dir / "done.json").is_file() and _summary_path.is_file():
                 summary_report = json.loads(_summary_path.read_text())
             else:
                 _validation_entries = json.loads(
@@ -1198,14 +1028,11 @@ def summary_action(
                     _test_data = laya_router.load_benchmark(
                         test_benchmark_control.value.strip(), test_parquet_control.value,
                         expected_rows=1914, split="test")
-                for _variant in _variants:
-                    _variant_manifest = json.loads(
-                        (_root / "import/variants" / _variant / "manifest.json").read_text())
+                for _variant in ("B0", "B1", "G1"):
                     _validation_predictions = {}
                     _test_predictions = {}
                     for _seed in (42, 43, 44):
-                        _name = upsampling.variant_run_name(_variant, _variant_manifest, _seed, training_settings)
-                        _run_dir = _root / "runs" / _name
+                        _run_dir = _root / "runs" / f"{_variant}-seed{_seed}"
                         _validation_report = json.loads((_run_dir / "validation_report.json").read_text())
                         _validation_predictions[_seed] = {
                             row["case_id"]: row
@@ -1237,7 +1064,7 @@ def summary_action(
                 upsampling.write_json(_summary_path, summary_report)
                 upsampling.finish_step(
                     _summary_dir, {"variants": list(summary_report), "bootstrap_resamples": 1000},
-                    fs, f"MoDE/upsampling/{_prep_name}/{_summary_name}")
+                    fs, f"MoDE/upsampling/{_prep_name}/summary")
             _view = mo.vstack([
                 mo.callout("Summary saved and uploaded.", kind="success"),
                 mo.plain_text(json.dumps(summary_report, indent=2)),

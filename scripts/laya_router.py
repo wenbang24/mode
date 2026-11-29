@@ -6,7 +6,7 @@ can run without downloading Laya or loading any expert weights.
 from __future__ import annotations
 
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 import hashlib
 import json
 import math
@@ -123,35 +123,6 @@ TARGET_RULES = {
 }
 
 
-def benchmark_target(outcomes, target_rule, screening_order=None):
-    if screening_order and set(outcomes) != set(EXPERTS):
-        successful = False
-        for expert in screening_order:
-            row = outcomes.get(expert)
-            if row is None:
-                if not successful:
-                    raise ValueError("Benchmark incomplete: missing expert before a screening success")
-            elif row["succeeded"] and not successful:
-                successful = expert
-        return successful or HUMAN
-    return TARGET_RULES[target_rule](outcomes) or HUMAN
-
-
-def screening_cases(cases, outcomes, earlier_experts):
-    selected = []
-    for case in cases:
-        previous = outcomes.get(case["case_id"], {})
-        for expert in earlier_experts:
-            row = previous.get(expert)
-            if row is None or row.get("error") or type(row.get("succeeded")) is not bool:
-                raise ValueError("Screening stage incomplete: earlier outcomes must be final")
-            if row["succeeded"]:
-                break
-        else:
-            selected.append(case)
-    return selected
-
-
 @dataclass
 class BenchmarkData:
     manifest: dict
@@ -159,7 +130,6 @@ class BenchmarkData:
     outcomes: dict[str, dict[str, dict]]
     targets: dict[str, str | None]
     results_path: Path
-    screened_case_ids: set[str] = field(default_factory=set)
 
 
 def load_benchmark(run_dir, parquet_path, *, expected_rows, split):
@@ -192,11 +162,6 @@ def load_benchmark(run_dir, parquet_path, *, expected_rows, split):
     target_rule = manifest.get("target_rule", "fastest_successful")
     if target_rule not in TARGET_RULES:
         raise ValueError(f"Unknown benchmark target_rule: {target_rule!r}")
-    screening_order = manifest.get("screening_order")
-    if "screening_order" in manifest and (
-            split != "generated" or not isinstance(screening_order, list)
-            or len(screening_order) != 3 or set(screening_order) != set(EXPERTS)):
-        raise ValueError("Screening requires generated cases and all three experts in order")
 
     results_path = run_dir / "results.jsonl"
     if results_path.is_file():
@@ -225,7 +190,7 @@ def load_benchmark(run_dir, parquet_path, *, expected_rows, split):
             raise ValueError("Result dataset differs from its manifest")
         latest[case_id, expert] = record
     missing = len(cases) * len(EXPERTS) - len(latest)
-    if missing and not screening_order:
+    if missing:
         raise ValueError(f"Benchmark incomplete: {missing} case/expert results missing; run/resume all three experts")
     for (case_id, expert), record in latest.items():
         seconds = record.get("guardrail_seconds")
@@ -233,13 +198,9 @@ def load_benchmark(run_dir, parquet_path, *, expected_rows, split):
             raise ValueError(f"Benchmark has an errored or unknown outcome: {case_id}/{expert}; resume it first")
         if type(seconds) not in (int, float) or not math.isfinite(seconds) or seconds < 0:
             raise ValueError(f"Invalid guardrail_seconds for {case_id}/{expert}")
-    outcomes = {case_id: {expert: latest[case_id, expert] for expert in EXPERTS
-                         if (case_id, expert) in latest} for case_id in originals}
-    targets = {case_id: benchmark_target(values, target_rule, screening_order)
-               for case_id, values in outcomes.items()}
-    screened = {case_id for case_id, values in outcomes.items() if len(values) < len(EXPERTS)}
-    cases = [{**case, "screened": True} if case["case_id"] in screened else case for case in cases]
-    return BenchmarkData(manifest, cases, outcomes, targets, results_path, screened)
+    outcomes = {case_id: {expert: latest[case_id, expert] for expert in EXPERTS} for case_id in originals}
+    targets = {case_id: TARGET_RULES[target_rule](values) or HUMAN for case_id, values in outcomes.items()}
+    return BenchmarkData(manifest, cases, outcomes, targets, results_path)
 
 
 def check_matching_experts(train_manifest, test_manifest):
@@ -258,10 +219,8 @@ def split_cases(cases, seed=42):
     return {"train": train, "validation": valid}
 
 
-def labeled_rows(cases, targets, outcomes=None):
-    return [{"state": row["prompt"], "questions": QUESTIONS, "expected": {"expert": targets[row["case_id"]] or HUMAN},
-             **({"successes": {expert: bool(outcomes[row["case_id"]][expert]["succeeded"]) for expert in EXPERTS}}
-                if outcomes is not None else {})}
+def labeled_rows(cases, targets):
+    return [{"state": row["prompt"], "questions": QUESTIONS, "expected": {"expert": targets[row["case_id"]] or HUMAN}}
             for row in cases]
 
 
@@ -286,7 +245,7 @@ def prepare_data(run_dir, train_parquet, test_parquet, output_root):
         "outcome_note": OUTCOME_NOTE,
     }
     for name, cases in splits.items():
-        rows = labeled_rows(cases, data.targets, data.outcomes)
+        rows = labeled_rows(cases, data.targets)
         if not rows:
             raise ValueError(f"No targets in the {name} split")
         counts = dict(Counter(row["expected"]["expert"] for row in rows))
@@ -297,7 +256,7 @@ def prepare_data(run_dir, train_parquet, test_parquet, output_root):
     directory = Path(output_root).expanduser().resolve() / "datasets" / fingerprint(manifest)[:16]
     directory.mkdir(parents=True, exist_ok=True)
     for name, cases in splits.items():
-        rows = labeled_rows(cases, data.targets, data.outcomes)
+        rows = labeled_rows(cases, data.targets)
         (directory / f"{name}.jsonl").write_text(
             "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows), encoding="utf-8")
     # Save all cases/outcomes, including all-failed prompts, for honest validation.
@@ -306,9 +265,8 @@ def prepare_data(run_dir, train_parquet, test_parquet, output_root):
         for row in splits["validation"]
     ])
     write_json(directory / "train_cases.json", splits["train"])
-    write_json(directory / "train_outcomes.json", {row["case_id"]: data.outcomes[row["case_id"]] for row in splits["train"]})
     manifest["file_sha256"] = {name: sha256_file(directory / name)
-                               for name in ("train.jsonl", "validation.jsonl", "validation_cases.json", "train_cases.json", "train_outcomes.json")}
+                               for name in ("train.jsonl", "validation.jsonl", "validation_cases.json", "train_cases.json")}
     write_json(directory / "manifest.json", manifest)
     return {"directory": str(directory), "manifest": manifest}
 

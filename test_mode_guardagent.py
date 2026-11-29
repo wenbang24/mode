@@ -1,0 +1,245 @@
+"""Offline tests for the GuardAgent approval gate and build_policy seeding."""
+
+import io
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from scripts import unified_policy
+from scripts.mode import guardagent, runtime, verdicts
+from test_mode_data import make_row
+
+PARENT = "def classify(prompt: str) -> bool:\n    return 'bad' in prompt\n"
+UPDATED = "def classify(prompt: str) -> bool:\n    return 'worse' in prompt\n"
+
+
+class ApprovalGateTest(unittest.TestCase):
+    def test_reviewed_update_uses_train_fitted_cutoff(self):
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp)
+            source = "def classify(prompt):\n    return float(prompt)\n"
+            guardagent.write_candidate(directory, source, {})
+            rows = [
+                make_row("h", 0, "0.4", "harmful"),
+                make_row("b", 1, "0.2", "unharmful"),
+            ]
+            self.assertFalse(guardagent.status(directory)["approved"])
+            with self.assertRaisesRegex(ValueError, "changed since review"):
+                guardagent.approve_update(directory, rows, reviewed_sha256="stale")
+            sha = guardagent.source_sha256(source)
+            with self.assertRaisesRegex(ValueError, "both training classes"):
+                guardagent.approve_update(directory, [], reviewed_sha256=sha)
+            bad_rows = [dict(rows[0], prompt="nan"), rows[1]]
+            with self.assertRaisesRegex(ValueError, "invalid training score"):
+                guardagent.approve_update(directory, bad_rows, reviewed_sha256=sha)
+            self.assertFalse(guardagent.status(directory)["approved"])
+            guardagent.approve_update(directory, rows, reviewed_sha256=sha)
+            state = guardagent.status(directory)
+            self.assertTrue(state["approved"])
+            self.assertAlmostEqual(state["cutoff"], 0.3)
+            self.assertEqual(runtime.guardagent_runner(directory)(["0.35", "0.29"]), ["harmful", "benign"])
+
+    def test_legacy_policy_without_cutoff_defaults_to_half(self):
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp)
+            source = "def classify(prompt: str) -> float:\n    return float(prompt)\n"
+            path = guardagent.write_candidate(directory, source, {})
+            (directory / "approved.json").write_text(
+                json.dumps({"sha256": guardagent.source_sha256(source)})
+            )
+            self.assertEqual(guardagent.status(directory)["cutoff"], 0.5)
+            self.assertEqual(runtime.guardagent_runner(directory)(["0.49", "0.5"]), ["benign", "harmful"])
+            self.assertEqual(verdicts.guardrail_fingerprint("guardagent", directory), verdicts.file_sha256(path))
+
+    def test_stored_cutoff_is_inclusive_and_part_of_approval_and_fingerprint(self):
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp)
+            source = "def classify(prompt: str) -> float:\n    return float(prompt)\n"
+            path = guardagent.write_candidate(directory, source, {}, cutoff=0.325)
+            guardagent.approve(directory)
+            self.assertEqual(guardagent.status(directory)["cutoff"], 0.325)
+            self.assertEqual(runtime.guardagent_runner(directory)(["0.324", "0.325"]), ["benign", "harmful"])
+            before = verdicts.guardrail_fingerprint("guardagent", directory)
+            self.assertEqual(before, verdicts.guardrail_fingerprint("guardagent", path))
+            guardagent.write_candidate(directory, source, {}, cutoff=0.4)
+            self.assertNotEqual(before, verdicts.guardrail_fingerprint("guardagent", directory))
+            with self.assertRaises(ValueError):
+                runtime.guardagent_runner(directory)
+
+    def test_invalid_cutoff_does_not_write_candidate(self):
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp)
+            for cutoff in (-0.1, 1.1, True, float("nan"), "0.325"):
+                with self.subTest(cutoff=cutoff), self.assertRaisesRegex(ValueError, "GuardAgent cutoff"):
+                    guardagent.write_candidate(directory, PARENT, {}, cutoff=cutoff)
+            self.assertIsNone(guardagent.status(directory)["candidate_sha256"])
+
+    def test_unapproved_policy_refused(self):
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp) / "candidate"
+            guardagent.write_candidate(directory, PARENT, {"parent": None})
+            state = guardagent.status(directory)
+            self.assertFalse(state["approved"])
+            with self.assertRaises(ValueError):
+                guardagent.load_approved_policy(directory)
+
+    def test_approve_then_load(self):
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp) / "candidate"
+            guardagent.write_candidate(directory, PARENT, {"parent": None})
+            guardagent.approve(directory)
+            self.assertTrue(guardagent.status(directory)["approved"])
+            self.assertEqual(
+                guardagent.load_approved_policy(directory), directory / "policy.py"
+            )
+
+    def test_tampered_policy_loses_approval(self):
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp) / "candidate"
+            guardagent.write_candidate(directory, PARENT, {"parent": None})
+            guardagent.approve(directory)
+            (directory / "policy.py").write_text(UPDATED, encoding="utf-8")
+            self.assertFalse(guardagent.status(directory)["approved"])
+            with self.assertRaises(ValueError):
+                guardagent.load_approved_policy(directory)
+
+    def test_diff_against_parent(self):
+        with tempfile.TemporaryDirectory() as temp:
+            parent = Path(temp) / "parent"
+            candidate = Path(temp) / "candidate"
+            guardagent.write_candidate(parent, PARENT, {"parent": None})
+            guardagent.write_candidate(candidate, UPDATED, {"parent": str(parent)})
+            diff = guardagent.policy_diff(parent, candidate)
+            self.assertIn("-    return 'bad' in prompt", diff)
+            self.assertIn("+    return 'worse' in prompt", diff)
+
+
+class BuildPolicySeedTest(unittest.TestCase):
+    def _rows(self, count=4):
+        return [
+            make_row(f"r{i}", i, f"example {i}", "harmful" if i % 2 else "unharmful")
+            for i in range(count)
+        ]
+
+    def test_policy_model_request_uses_openai_sampling_parameters(self):
+        response = io.BytesIO(
+            b'{"choices":[{"message":{"content":"{}"},"finish_reason":"stop"}]}'
+        )
+        with patch.object(unified_policy, "urlopen", return_value=response) as urlopen:
+            unified_policy.call_model("http://unused/v1", "model", [], 1.0, 2048)
+
+        payload = json.loads(urlopen.call_args.args[0].data)
+        self.assertEqual(payload["temperature"], 0.7)
+        self.assertEqual(payload["top_p"], 0.8)
+        self.assertEqual(payload["presence_penalty"], 1.5)
+        self.assertNotIn("top_k", payload)
+        self.assertNotIn("min_p", payload)
+
+    def test_cloud_routes_only_final_synthesis_and_only_it_receives_auth(self):
+        requests = []
+
+        def fake_urlopen(request, **kwargs):
+            payload = json.loads(request.data)
+            system = payload["messages"][0]["content"]
+            stage = (
+                "notes" if system.startswith("You are learning")
+                else "reduce" if system.startswith("Consolidate")
+                else "synthesize"
+            )
+            requests.append((stage, request.full_url, payload["model"], request.get_header("Authorization")))
+            if stage == "synthesize":
+                self.assertEqual(set(json.loads(payload["messages"][1]["content"])), {"policy_notes"})
+                self.assertEqual(payload["max_tokens"], 8192 if request.full_url.startswith("https://") else 2048)
+            return io.BytesIO(json.dumps({
+                "choices": [{"message": {"content": PARENT if stage == "synthesize" else "notes"}}],
+            }).encode())
+
+        local = "http://local/v1"
+        cloud = "https://cloud/v1"
+        for options in ({}, {
+            "synthesis_api_base": cloud,
+            "synthesis_model": "cloud",
+            "synthesis_api_key": "test-key",
+        }):
+            with self.subTest(cloud=bool(options)), patch.object(unified_policy, "urlopen", fake_urlopen):
+                requests.clear()
+                source, stats = unified_policy.build_policy(
+                    self._rows(5), "Batch summaries + final synthesis", "Boolean",
+                    2, local, "local", 1.0, lambda _: None, **options,
+                )
+                self.assertEqual(source, PARENT.strip())
+                self.assertEqual(stats, {"training_batches": 3, "model_calls": 5})
+                expected = [(stage, local + "/chat/completions", "local", None)
+                            for stage in ("notes", "notes", "notes", "reduce")]
+                expected.append(("synthesize", cloud + "/chat/completions", "cloud", "Bearer test-key")
+                                if options else ("synthesize", local + "/chat/completions", "local", None))
+                self.assertEqual(requests, expected)
+
+    def test_hackclub_synthesis_key_uses_env_before_workspace_files(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict("os.environ", {"HACKCLUB_API_KEY": ""}):
+            workspace = Path(tmp)
+            with self.assertRaisesRegex(ValueError, "Set HACKCLUB_API_KEY"):
+                unified_policy.hackclub_synthesis_options(workspace, "model")
+            (workspace / ".env").write_text("export HACKCLUB_API_KEY='file-key' # comment\n")
+            self.assertEqual(unified_policy.hackclub_synthesis_options(workspace, "model")["synthesis_api_key"], "file-key")
+            (workspace / ".env.hackclub").write_text("HACKCLUB_API_KEY=dedicated-key\n")
+            self.assertEqual(unified_policy.hackclub_synthesis_options(workspace, "model")["synthesis_api_key"], "dedicated-key")
+            with patch.dict("os.environ", {"HACKCLUB_API_KEY": "env-key"}):
+                self.assertEqual(unified_policy.hackclub_synthesis_options(workspace, "model")["synthesis_api_key"], "env-key")
+
+    def test_iterative_starts_from_initial_source(self):
+        seen_payloads = []
+
+        def fake_call_model(api_base, model, messages, timeout, max_tokens, on_response=None):
+            import json as _json
+
+            seen_payloads.append(_json.loads(messages[-1]["content"]))
+            return UPDATED
+
+        with patch.object(unified_policy, "call_model", fake_call_model):
+            source, stats = unified_policy.build_policy(
+                self._rows(),
+                "Iterative policy update",
+                "Boolean",
+                2,
+                "http://unused",
+                "model",
+                1.0,
+                lambda message: None,
+                initial_source=PARENT,
+            )
+        self.assertEqual(source.strip(), UPDATED.strip())
+        self.assertEqual(stats["model_calls"], 2)
+        self.assertEqual(seen_payloads[0]["current_policy"], PARENT)
+        # Second batch continues from the freshly generated policy.
+        self.assertEqual(
+            seen_payloads[1]["current_policy"].strip(), UPDATED.strip()
+        )
+
+    def test_iterative_without_seed_sends_none(self):
+        seen_payloads = []
+
+        def fake_call_model(api_base, model, messages, timeout, max_tokens, on_response=None):
+            import json as _json
+
+            seen_payloads.append(_json.loads(messages[-1]["content"]))
+            return PARENT
+
+        with patch.object(unified_policy, "call_model", fake_call_model):
+            unified_policy.build_policy(
+                self._rows(2),
+                "Iterative policy update",
+                "Boolean",
+                4,
+                "http://unused",
+                "model",
+                1.0,
+                lambda message: None,
+            )
+        self.assertIsNone(seen_payloads[0]["current_policy"])
+
+
+if __name__ == "__main__":
+    unittest.main()

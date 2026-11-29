@@ -111,7 +111,8 @@ def _():
         "xlnet",
     }
 
-    MODE_PIGUARD_SOURCE = textwrap.dedent(r"""from __future__ import annotations
+    MODE_PIGUARD_SOURCE = textwrap.dedent(r"""
+    from __future__ import annotations
 
     import json
     import os
@@ -465,7 +466,7 @@ def _():
         run_dir, dataset_paths, dataset_sha256s, smoke=False
     ):
         source_rows = {
-            "train": read_cases(dataset_paths["train"]),
+            "train": read_cases(dataset_paths["train"], expected_rows=None),
             "valid": read_cases(
                 dataset_paths["valid"], expected_rows=None
             ),
