@@ -1,0 +1,8 @@
+{
+	"v": 1,
+	"main": "method.typ",
+	"typst": {
+		"command": "typst compile {main}",
+		"preview": false
+	}
+}

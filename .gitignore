@@ -8,4 +8,3 @@ artifacts/
 *.md
 .cache
 .venv/
-docs/

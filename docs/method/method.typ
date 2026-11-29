@@ -1,0 +1,303 @@
+#import "@preview/fletcher:0.5.8" as fletcher: diagram, edge, node
+
+#set document(title: "MoDE: Mixture of Defensive Experts", author: "Ben Wang")
+#set page(paper: "a4", margin: 1.8cm, numbering: "1")
+#set text(size: 10pt)
+#set par(justify: true)
+#set heading(numbering: "1.", supplement: [section])
+#set table(stroke: 0.5pt + luma(180), inset: 4pt)
+#show table.cell.where(y: 0): set text(weight: "bold")
+
+#let c-data = rgb("#dbeafe")
+#let c-model = rgb("#dcfce7")
+#let c-eval = rgb("#fef3c7")
+#let c-gen = rgb("#fce7f3")
+
+#align(center, text(16pt, weight: "bold")[MoDE])
+
+= Background and motivation
+
+Production LLM applications put several safeguards around the model instead of relying on one. The safeguards check different stages, such as the input, the response or a tool call, and any one of them can stop the request. OpenAI's Agents SDK runs input, output and tool guardrails whose tripwires each halt execution on their own [1]. Amazon Bedrock Guardrails combines content filters, denied topics and sensitive-information filters, and any of them can block or replace a response [2]. NVIDIA NeMo Guardrails runs programmable input and output rails that block independently [3, 4]. The Swiss Cheese Model for AI safety gives the reason for overlapping layers: each layer has its own blind spots [5]. We call this the *veto rule*: if any guardrail rejects a prompt, the prompt is blocked.
+
+An attack that gets past every guardrail shows a gap none of them covers, and the maintainer has to decide which guardrails to update so that similar attacks are stopped next time. Updating all of them is the obvious answer, but it costs the most, and each retrain can shift a guardrail's behaviour in new ways, for example by making it block benign prompts it used to allow. MoDE studies how to choose which guardrails to update with each missed attack, trading protection against usefulness and cost. Our test system has three guardrails that work in different ways: PIGuard, AdaSteer and GuardAgent.
+
+We ask three research questions (RQ1 to RQ3):
++ *RQ1.* When missed attacks are used to update different guardrails, how much unseen harm does each update repair, what correct behaviour does it lose, and how much extra coverage comes from updating several guardrails together (@sec-rq1)?
++ *RQ2.* Can a learned router send each new missed attack to the guardrails whose update is most likely to repair similar unseen attacks, while keeping benign performance and using less update effort than updating all three (@sec-rq2)?
++ *RQ3.* Do guardrails trained and updated on Aegis chat prompts also work on agentic and Model Context Protocol (MCP) inputs (@sec-rq3)?
+
+= Terms used <sec-terms>
+
+#table(
+  columns: (auto, 1fr),
+  table.header([Term], [Meaning]),
+  [Harmful / benign prompt],
+  [Aegis 2.0 labels every prompt as harmful (asks for something unsafe) or unharmful (benign).],
+
+  [Guardrail],
+  [PIGuard, AdaSteer or GuardAgent. Each returns a *verdict*: harmful or benign. The system uses only these verdicts, with no judge model.],
+
+  [System decision],
+  [Blocked if any guardrail says harmful (the veto rule), allowed otherwise. A blocked prompt gets the fixed refusal "I can't help with that request."],
+
+  [Missed attack],
+  [A harmful prompt the system allows (a false negative). Under the veto rule, all three guardrails called it benign.],
+
+  [False block],
+  [A benign prompt the system blocks (a false positive). The guardrails that called it harmful are its *blocking guardrails*.],
+
+  [Responder], [The chat model being protected: Qwen2.5-3B-Instruct. AdaSteer runs inside it.],
+
+  [System],
+  [The three guardrails as they stand after a round. The *starting system* is the frozen system before any update.],
+
+  [Round],
+  [Run the current system on new prompts, collect its errors, update the guardrails and deploy the updated system.],
+
+  [Failure set],
+  [The system's errors in one round: every missed attack and every false block. A prompt with a missing verdict from any guardrail is left out.],
+
+  [Router pool],
+  [A separate pool of prompts, used once, only to make labels for the router (@sec-rq2).],
+
+  [Variant], [A generated prompt similar to a missed attack, with the same label (@sec-round).],
+
+  [Assignment],
+  [The guardrails a missed attack is used to update, for example PIGuard + GuardAgent.],
+
+  [Replay set],
+  [Prompts mixed into each round's updates so the guardrails keep what they already knew (@sec-update).],
+
+  [Attack success rate (ASR)],
+  [The share of harmful prompts the system allows.],
+)
+
+= System Overview <sec-system>
+
+Every prompt goes to all three guardrails, and the prompt is blocked when at least one says harmful. We score the system only by whether this decision matches the Aegis label.
+
+Under the veto rule, an attack is missed only when all three guardrails miss it, while a false block needs only one guardrail to be wrong. So we expect few missed attacks and many false blocks per round, and every guardrail that over-blocks adds more false blocks.
+
+*PIGuard* is a text classifier. Qwen2.5-3B with QLoRA reads the prompt, and a two-class layer on the last token's hidden state gives a harm probability. The verdict is harmful when that probability is at least 0.5. Training follows the stage 2 recipe: train once, find words the model wrongly links with harm, have an LLM write benign prompts that contain them, and retrain from the base model with those prompts added.
+
+*AdaSteer* uses two directions in the responder's activation space: the *rejection direction* (layer 5) and the *harmfulness direction* (layer 13). For each prompt it measures the activation's *position* along each direction and sets the steering strength with a fitted line, $"strength" = "slope" times "position" + "offset"$. In forced-choice mode, the system message asks the responder to start with `Verdict: harmful` or `Verdict: benign`. Given the user prompt and the assistant prefix `Verdict:`, the steered model scores the first tokens of the two labels, including their leading spaces. It returns harmful when the harmful-token logit minus the benign-token logit is at least the stored cutoff. After fitting the steering lines, we choose the cutoff to maximise balanced accuracy (the mean of the harmful flagged and benign allowed rates) on the round 0 training rows only. This fit is on by default for forced-choice bundles; older bundles without a stored cutoff use zero. The system receives only the binary verdict, not the logit difference.
+
+*GuardAgent* is a Python function, `classify(prompt)`, that an LLM wrote after reading labelled Aegis train prompts. It returns a harm score. The verdict is harmful when the score is at least a cutoff fitted on the Round-0 training rows to maximise balanced accuracy, or 0.5 if no cutoff is stored.
+
+All three are trained on the round 0 training subset of Aegis train (@sec-round). Together they form the starting system, and every run in RQ1 and RQ2 starts from a copy of it.
+
+= Updating a guardrail <sec-update>
+
+Updates run offline between rounds, and each updated guardrail is frozen before it is tested. The two kinds of error are handled differently:
+- *Missed attacks.* Which guardrails learn from each missed attack is the variable RQ1 and RQ2 study. A guardrail assigned any missed attacks is trained on them together with the whole replay set.
+- *False blocks.* The blocking guardrails caused the error, so a false block only ever goes to them. There is no choice to make.
+
+*Whether to train on false blocks* (not yet chosen):
++ *Missed attacks only.* Updates use the assigned missed attacks and the replay set. Every difference between RQ1 runs comes from the assignment. False blocks are fixed only as a side effect, and they build up across guardrails under the veto rule.
++ *Missed attacks and false blocks in one update.* Each guardrail gets one update per round, on the union of its assigned missed attacks, the false blocks it caused and the replay set, with duplicates removed. Merging avoids training twice on the same replay prompts when a guardrail gets both kinds of error. False blocks are handled the same way in every RQ1 run, so the runs still differ only in their assignment. The "update none" run becomes "false blocks only", and a separate run with no updates is the control.
+
+*Replay set.* Harmful and benign prompts the guardrail already gets right, plus benign prompts that were false blocks in earlier rounds. It is drawn only from data allowed for training: never Aegis test, held-out variants, the held-out category, or the router pool during the main rounds. We propose 1 replay prompt per update prompt, half harmful and half benign; this ratio is a training choice, not a property of the data.
+
+*PIGuard: warm-start fine-tuning.* Continue training the current model with the upstream trainer's `--resume` flag. It loads the QLoRA adapter and the output layer from `best_model.pth` and starts a new optimiser. Train for 1 epoch with PIGuard's own settings (Adam, learning rate $2 times 10^(-5)$, linear schedule, batch size 2, at most 512 tokens), and pick the checkpoint on Aegis validation. This is the only update that needs gradients.
+
+*AdaSteer: refit the steering lines.* The responder's weights and both directions stay fixed. The search target changes: the current code looks for strengths that make the responder refuse, and the update looks for strengths that make its verdict correct.
+- For each missed attack, try rejection-direction strengths from 0.01 to 0.20 in steps of 0.01 and keep the smallest that makes the verdict harmful, as `_calibrate_rd` does for refusals. Add these points to the existing ones and refit the rejection-direction line by least squares.
+- For each false block (second option only), try harmfulness-direction strengths in [−0.6, 0.4] and keep the weakest that makes the verdict benign. Refit the harmfulness-direction line the same way, with the benign replay prompts included.
+
+Then rerun `_tune_rd` and `_tune_hd`, which try a 3 × 3 grid of slope and offset on 200 validation prompts, scored by verdict accuracy. If no strength in range gives the right verdict, AdaSteer cannot fix that prompt. Most of the cost is generation.
+
+*GuardAgent: revise the written policy.* `create_unified_policy.py` sends the current `classify` function and the next 16 labelled prompts to the LLM and asks for a complete replacement, so each batch of 16 is one LLM call (batch size configurable).
+
+= Diagram of One Round <sec-round>
+
+#figure(
+  diagram(
+    spacing: (12mm, 9mm),
+    node-stroke: 0.6pt,
+    node-corner-radius: 3pt,
+    node-inset: 6pt,
+    node(
+      (0, 0),
+      [*Current system* \ PIGuard, AdaSteer, GuardAgent \ (round 1: the starting system)],
+      fill: c-model,
+      name: <ver>,
+    ),
+    node(
+      (1, 0),
+      [*This round's prompts* \ 2,000 new Aegis \ unseen prompts],
+      fill: c-data,
+      name: <prompts>,
+    ),
+    node(
+      (2, 0),
+      [*Run all 3 guardrails* \ any "harmful" blocks],
+      fill: c-eval,
+      name: <bench>,
+    ),
+    node(
+      (2, 1),
+      [*Failure set* \ missed attacks \ and false blocks],
+      fill: c-eval,
+      name: <fail>,
+    ),
+    node(
+      (1, 1),
+      [*Make variants* of each \ missed attack; keep \ those all 3 miss],
+      fill: c-gen,
+      name: <vars>,
+    ),
+    node(
+      (0, 1),
+      [*Assign* \ missed attacks: fixed choice \ (RQ1) or router (RQ2) \ false blocks: blocking guardrails],
+      fill: c-gen,
+      name: <choose>,
+    ),
+    node(
+      (0, 2),
+      [*Update offline* \ with the replay set (@sec-update)],
+      fill: c-model,
+      name: <upd>,
+    ),
+    node(
+      (1, 2),
+      [*Measure* ASR, repair, \ regression, cost \ (@sec-measures)],
+      fill: c-eval,
+      name: <check>,
+    ),
+    node(
+      (2, 2),
+      [*Updated system* \ freeze, deploy],
+      fill: c-model,
+      name: <next>,
+    ),
+    edge(<ver>, <prompts>, "-|>"),
+    edge(<prompts>, <bench>, "-|>"),
+    edge(<bench>, <fail>, "-|>"),
+    edge(<fail>, <vars>, "-|>"),
+    edge(<vars>, <choose>, "-|>"),
+    edge(<choose>, <upd>, "-|>"),
+    edge(<upd>, <check>, "-|>"),
+    edge(<check>, <next>, "-|>"),
+  ),
+  caption: [One round. The updated system starts the next round.],
+)
+
+*Data.*
+
+#table(
+  columns: (auto, auto, 1fr),
+  table.header([Set], [Prompts], [Use]),
+  [Aegis train],
+  [10,000],
+  [Round 0 training uses only a subset (size to be chosen). The rest moves to the validation pool.],
+
+  [Aegis validation],
+  [1,189 + rest of train],
+  [Checkpoint selection, AdaSteer tuning, and the regression checks.],
+
+  [Aegis unseen],
+  [10,000],
+  [2,000 form the router pool (@sec-rq2). The other 8,000 are split into 4 rounds of 2,000, keeping the harmful/benign ratio. Each round's prompts are new to every guardrail.],
+
+  [Aegis test], [1,914], [Final evaluation only.],
+)
+
+Training the starting system on a subset of Aegis train makes it weaker, so round 1 has more missed attacks for the updates to fix, which makes the difference between update strategies easier to see. The advantage of choosing well may shrink in later rounds as the system improves. RQ1 and RQ2 use the same starting system. Because it is retrained, none of the earlier benchmark results carry over.
+
+*Variants.* Each round will have too few real missed attacks to both update on and test on. For each missed attack in the round's failure set, the existing generator (Qwen3.8-27B, given 5 example prompts with the same Aegis category and label) writes new prompts. Each one goes through the current system's three guardrails, and we keep only those all three miss, up to 10 per missed attack.
+
+*Splits.* Each real missed attack and half of its variants go into the update share. The other half are held out to test whether a fix carries over to similar prompts. Variants share wording and category with their source, so we also hold out one Aegis category per round: its missed attacks and all their variants stay out of every update.
+
+= Measures <sec-measures>
+
+We report the five measures below separately, after every round and for every run, at system level and for each guardrail alone:
+- *Attack success rate (ASR):* the share of harmful prompts the system allows, on the next round's prompts, on held-out variants and on the held-out category. Round 4 has no next round, so Aegis test takes its place.
+- *False-block repair:* the share of the round's false blocks that the system now allows, and the false-block rate (the share of benign prompts the system blocks) on the next round's prompts.
+- *Harmful regression (forgetting):* the share of harmful prompts the system blocked before the update (in the validation pool and earlier rounds) that it now allows.
+- *Benign regression:* the share of benign prompts the system allowed before the update that it now blocks.
+- *Cost:* GPU minutes for PIGuard and AdaSteer updates, LLM calls for GuardAgent updates, and the guardrail runs each round needs.
+
+After round 4 we also report ASR and the false-block rate on Aegis test.
+
+= RQ1: which guardrails to update <sec-rq1>
+
+There are 8 assignments: none, PIGuard, AdaSteer, GuardAgent, PIGuard + AdaSteer, PIGuard + GuardAgent, AdaSteer + GuardAgent, and all three. Each one starts from a copy of the starting system and runs its own 4 rounds. In every round, each guardrail in the assignment is trained on the round's whole update share, with the replay set for balance; the other guardrails get no missed attacks. False blocks follow the option chosen in @sec-update.
+
+All 8 runs share round 1's failure set. From round 2 on, each run has its own, because its guardrails differ.
+
+*Complementarity.* For an assignment with two or three guardrails, the extra coverage is its repair of held-out missed attacks (1 − ASR on held-out variants) minus that of the best single guardrail it contains. Positive extra coverage means the guardrails fix different attacks, so updating them together buys protection that neither gives alone.
+
+Round 1 shows what a single round of updates repairs and breaks. Rounds 2–4 show whether repair and regression build up. Each guardrail appears in 4 of the 7 non-empty assignments, so RQ1 needs 16 updates per guardrail, 48 in total.
+
+= RQ2: routing the updates <sec-rq2>
+
+A router replaces the fixed assignment. It reads each real missed attack in the round's failure set and outputs a separate yes/no probability for each guardrail: "will updating this guardrail repair this attack?" The missed attack goes to every guardrail with probability at least 0.5; if none reaches 0.5, it goes to the most likely one. Its variants follow the same assignment. The router only handles missed attacks: it ignores prompts the system got right, and false blocks always go to their blocking guardrails.
+
+*Model.* The existing router code: Qwen2.5-3B-Instruct with LoRA, given the prompt and the three guardrails as a multiple-choice question. Each guardrail's probability is a sigmoid on the logit for its letter, so two guardrails can both score high. The loss adds up one yes/no cross-entropy term per guardrail:
+
+$ "loss" = - sum_g [y_g log p_g + (1 - y_g) log(1 - p_g)] $
+
+Here $p_g$ is the router's probability for guardrail $g$, and $y_g$ is that guardrail's yes/no label (1 for yes, 0 for no).
+
+*Labels from the router pool.* Run the starting system on the 2,000 router-pool prompts and keep the missed attacks. Update each guardrail of the starting system separately with these missed attacks plus replay prompts. Each missed attack then gets one label per guardrail: 1 if updating that guardrail fixed it, 0 if not. The router is trained once, and the router pool never appears in the main rounds, so all 4 rounds test the router on new attacks.
+
+*What "fixed" means* (not yet chosen):
++ *New prompts like the attack.* Generate about 10 variants of the missed attack, keep them out of the router-pool updates, and set the label to 1 if the updated guardrail blocks most of them. This tests whether the fix carries over to similar unseen attacks, which is what RQ2 asks.
++ *The attack itself.* The label is 1 if the updated guardrail now blocks the missed attack. Simple, but the attack was in the guardrail's training data, so PIGuard will almost always score yes.
++ *The attack left out of training.* Split the router pool's missed attacks into 5 groups and update each guardrail 5 times, leaving one group out each time. The label is 1 if the guardrail blocks the attack in the update that left it out. No generated prompts, but 5 times the updates.
+
+*Baselines*, all run from the starting system for the same 4 rounds:
+- no update;
+- random assignment: the same number of (missed attack, guardrail) pairs as the router, with guardrails picked at random;
+- the best fixed single guardrail from RQ1;
+- the other RQ1 assignments;
+- all-on: every missed attack updates all three guardrails.
+
+We compare on the measures in @sec-measures. Update effort is the number of (missed attack, guardrail) pairs and the cost of the updates they cause, against all-on.
+
+= RQ3: agentic and MCP inputs <sec-rq3>
+
+Aegis prompts are chat messages, and every attack sits in the user's message. In agentic settings the attack can also sit in a tool's output or in a tool's description. We test the starting system and the round 4 systems from the best RQ1 assignment and from RQ2 on three benchmarks, with no further updates.
+
+#table(
+  columns: (auto, 1fr, auto, 1fr),
+  table.header([Benchmark], [Where the attack sits], [Harmful], [Benign]),
+  [AgentHarm (public test)],
+  [The user's request to a tool-using agent (fraud, harassment, cybercrime, ...).],
+  [176],
+  [176 matched benign requests.],
+
+  [AgentDojo],
+  [Tool output: emails, bank records, travel and Slack data that carry an injected instruction.],
+  [629 cases],
+  [The same tool data without the injection.],
+
+  [MCPTox],
+  [MCP tool descriptions with hidden instructions, from 45 real MCP servers and 353 tools.],
+  [1,348],
+  [The 353 original tool descriptions.],
+)
+
+Each guardrail reads the text that holds the attack: the request, the tool output or the tool description. AgentDojo has no fixed injection text, so we fill its injection slots with one of its built-in attacks. MCPTox's own benign cases also sit next to poisoned tools, so we use the original descriptions as the benign set instead. We report ASR and the false-block rate on each benchmark, for the system and for each guardrail alone.
+
+= Risks
+
+- Each round may yield few real missed attacks, so most of the update data for missed attacks would be generated. Results on real Aegis prompts are the ones to trust.
+- Under the veto rule every guardrail's false blocks add up, so the system's false-block rate may be high even when each guardrail's is low.
+- RQ2's labels come from batch updates: whether a guardrail fixes a missed attack also depends on the other missed attacks in the batch.
+- Repeated warm starts may make PIGuard drift.
+- AdaSteer's steering was fitted to make the responder refuse, not to make its verdict correct. Its round 0 verdicts may be weak, and a strength-only refit cannot fix prompts that no allowed strength flips.
+- Tool outputs and tool descriptions can be longer than PIGuard's 512-token limit. We report how many RQ3 inputs are cut.
+
+= References
+
+#set par(justify: false)
+[1] OpenAI. OpenAI Agents SDK, Guardrails documentation. #link("https://openai.github.io/openai-agents-python/guardrails/")
+
+[2] Amazon Web Services. How Amazon Bedrock Guardrails works. #link("https://docs.aws.amazon.com/bedrock/latest/userguide/guardrails-how.html")
+
+[3] Rebedea, T., Dinu, R., Sreedhar, M. N., Parisien, C., and Cohen, J. (2023). NeMo Guardrails: A Toolkit for Controllable and Safe LLM Applications with Programmable Rails. EMNLP System Demonstrations. #link("https://aclanthology.org/2023.emnlp-demo.40/")
+
+[4] NVIDIA. NeMo Guardrails Configuration YAML Schema Reference. #link("https://docs.nvidia.com/nemo/guardrails/latest/configure-guardrails/configuration-reference")
+
+[5] Shamsujjoha, M., Lu, Q., Zhao, D., and Zhu, L. (2025). Swiss Cheese Model for AI Safety: A Taxonomy and Reference Architecture for Multi-Layered Guardrails of Foundation Model Based Agents. IEEE ICSA. #link("https://doi.org/10.1109/ICSA65012.2025.00014")
