@@ -43,6 +43,11 @@ def fixed_assignment(arm: str, fn_keys: list[str]) -> dict[str, list[str]]:
     return {key: list(ASSIGNMENTS[arm]) for key in fn_keys}
 
 
+def singleton_requirements(arm: str) -> tuple[str, ...]:
+    experts = ASSIGNMENTS.get(arm, ())
+    return tuple(letter for letter, kind in SHORT.items() if kind in experts) if len(experts) > 1 else ()
+
+
 def fixed_system(
     arm: str, s0: dict[str, str], singleton: Callable[[str], dict[str, str]]
 ) -> dict[str, str]:

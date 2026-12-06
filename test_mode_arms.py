@@ -2,10 +2,14 @@
 
 import unittest
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import marimo as mo
 import mode_rounds
 
+from scripts.mode import arms, rounds
 from scripts.mode.arms import (
     ARMS,
     ASSIGNMENTS,
@@ -33,6 +37,51 @@ class ArmAssignmentTest(unittest.TestCase):
             ASSIGNMENTS=ASSIGNMENTS, WORKSPACE=Path.cwd(), mo=mo
         )
         self.assertEqual(defs["arms_control"].value, ["none", "P", "A", "G", "PA", "PG", "AG", "PAG"])
+
+    def test_notebook_schedules_singletons_before_selected_compositions(self):
+        for selected, approvals, expected in (
+            (["PA", "P"], [], ["P", "A", "PA"]),
+            (["PG"], ["candidate"], ["P", "G"]),
+        ):
+            with self.subTest(selected=selected), TemporaryDirectory() as temp:
+                root = Path(temp)
+
+                def run_round(ctx, arm, fp_mode, index):
+                    if arm == "G":
+                        return {"status": "pending_approvals", "pending_approvals": approvals}
+                    checkpoint = rounds.arm_round_dir(root, arm_slug(arm, fp_mode), index) / "update/system.json"
+                    checkpoint.parent.mkdir(parents=True)
+                    checkpoint.write_text("{}")
+                    return {"status": "done"}
+
+                controls = {
+                    "arms_control": selected, "device_control": "auto",
+                    "fp_mode_control": "fn_only", "run_button": True,
+                    "server_settings": {"model": "generator", "port": 8000},
+                }
+                with (
+                    patch.object(rounds, "make_updaters"),
+                    patch.object(rounds, "run_round", side_effect=run_round) as run,
+                ):
+                    _, defs = mode_rounds.run_arms.run(
+                        **{name: SimpleNamespace(value=value) for name, value in controls.items()},
+                        **{name: SimpleNamespace(value=".") for name in (
+                            "adasteer_control", "model_id_control", "upstream_control", "validation_control"
+                        )},
+                        **{name: SimpleNamespace(value=1) for name in (
+                            "batch_control", "ga_batch_control", "timeout_control", "workers_control"
+                        )},
+                        GENERATION_SYSTEM_PROMPT="", HARM_SYSTEM_PROMPT="",
+                        Path=Path, aegis_test=[], aegis_validation=[], bundle_tune_rows=Mock(),
+                        json=Mock(), local_server=Mock(), mode_arms=arms, mode_rounds=rounds,
+                        mode_runtime=Mock(), mode_verdicts=Mock(), mo=mo, normalize_endpoint=str,
+                        os=Mock(), positive_timeout=float, request_json=Mock(), root=root,
+                        s0={"adasteer": "s0"}, splits={"rounds": [[]]}, store=None, verify_bundle=Mock(),
+                    )
+                self.assertEqual([call.args[1] for call in run.call_args_list], expected)
+                self.assertEqual(defs["pending"], approvals)
+                if approvals:
+                    self.assertEqual(defs["results"][-1]["status"], "waiting for G-fn_only")
 
     def test_arm_order(self):
         self.assertEqual(

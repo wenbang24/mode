@@ -16,12 +16,12 @@ from scripts.mode import replay as replay_mod
 from scripts.mode import runtime as runtime_mod
 from scripts.mode.arms import (
     ASSIGNMENTS,
-    SHORT,
     arm_slug,
     fixed_assignment,
     fixed_system,
     fixed_update_fps,
     random_assignment,
+    singleton_requirements,
 )
 from scripts.mode.failures import (
     HARMFUL,
@@ -685,7 +685,8 @@ def run_round(ctx: dict[str, Any], arm: str, fp_mode: str, round_index: int) -> 
     progress = ctx.get("progress", print)
     batch_size = ctx.get("batch_size", 32)
     system_for = ctx["system_for"]
-    composition = arm in ASSIGNMENTS and len(ASSIGNMENTS[arm]) > 1
+    requirements = singleton_requirements(arm)
+    composition = bool(requirements)
     if arm in ASSIGNMENTS:
         s0 = system_for(slug, 1)
         prev_system = fixed_system(
@@ -768,7 +769,7 @@ def run_round(ctx: dict[str, Any], arm: str, fp_mode: str, round_index: int) -> 
     if composition:
         common = set.intersection(*(
             round_heldout_keys(arm_round_dir(root, arm_slug(letter, fp_mode), round_index))
-            for letter, kind in SHORT.items() if kind in ASSIGNMENTS[arm]
+            for letter in requirements
         ))
         for name in ("heldout_variants", "heldout_category"):
             plan[name] = [

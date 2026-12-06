@@ -28,8 +28,9 @@ def title(mo):
 
     - P, A, and G each update only their named guardrail. All three guardrails
       still vote, with unnamed guardrails fixed at Round 0.
-    - PA, PG, AG, and PAG combine the same-round singleton checkpoints without
-      training again. None keeps all three guardrails at Round 0.
+    - PA, PG, AG, and PAG run any required singleton arms first, then combine
+      their same-round checkpoints without training again. None keeps all
+      three guardrails at Round 0.
     - Under `fn_fp_merged`, a false positive goes to the named guardrail only if
       it blocked the prompt (`fn_only` ignores false positives).
 
@@ -411,13 +412,31 @@ def run_arms(
                 "system_for": system_for,
                 "progress": lambda message: print(message, flush=True),
             }
-            for arm in arms_control.value:
+            _schedule = dict.fromkeys(
+                dependency
+                for selected in arms_control.value
+                for dependency in (*mode_arms.singleton_requirements(selected), selected)
+            )
+            for arm in _schedule:
                 _slug = mode_arms.arm_slug(arm, fp_mode)
+                _requirements = [
+                    mode_arms.arm_slug(letter, fp_mode)
+                    for letter in mode_arms.singleton_requirements(arm)
+                ]
                 for _round_index in range(1, len(splits["rounds"]) + 1):
                     arm_dir = mode_rounds.arm_round_dir(root, _slug, _round_index)
                     if (arm_dir / "measure/measures.json").exists():
                         results.append({"arm": _slug, "round": _round_index, "status": "done (cached)"})
                         continue
+                    _missing = [
+                        dep for dep in _requirements
+                        if not (mode_rounds.arm_round_dir(root, dep, _round_index)
+                                / "update/system.json").is_file()
+                    ]
+                    if _missing:
+                        results.append({"arm": _slug, "round": _round_index,
+                                        "status": f"waiting for {', '.join(_missing)}"})
+                        break
                     try:
                         outcome = mode_rounds.run_round(ctx, arm, fp_mode, _round_index)
                     except Exception as exc:
