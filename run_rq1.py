@@ -11,17 +11,18 @@ from scripts.training_cases import read_cases
 from scripts.mode.variants import GENERATION_SYSTEM_PROMPT, HARM_SYSTEM_PROMPT, request_json
 
 W = Path("/workspace/mode")
-root = W / "artifacts/mode"
+workspace = W / "artifacts/mode"
+root = workspace / "frozen-experts"
 FP_MODE = "fn_only"
 BATCH = int(os.environ.get("RQ1_BATCH", "8"))
 MAX_ROUND = int(os.environ.get("RQ1_MAX_ROUND", "4"))
 log = lambda m: print(time.strftime("%H:%M:%S"), m, flush=True)
 
-splits = mode_data.load_splits(root / "data/5f8037e9acce6483")
-s0 = mode_verdicts.load_system(root / "systems/S0/system.json")
+splits = mode_data.load_splits(workspace / "data/5f8037e9acce6483")
+s0 = mode_verdicts.load_system(workspace / "systems/S0/system.json")
 aegis_validation = read_cases(W / "aegis2_validation.parquet", expected_rows=None)
 aegis_test = read_cases(W / "aegis2_test.parquet", expected_rows=None)
-store = mode_verdicts.VerdictStore(mode_rounds.verdicts_path(root))
+store = mode_verdicts.VerdictStore(mode_rounds.verdicts_path(workspace))
 settings = {"port": 8000, "model": "Qwen/Qwen3.8-27B"}
 LocalJudgeServer().require_ready(settings, allow_external=True)
 api = normalize_endpoint("http://127.0.0.1:8000/v1"); model = settings["model"]; timeout = 180.0

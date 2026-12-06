@@ -14,7 +14,14 @@ from typing import Any, Callable, Iterable
 
 from scripts.mode import replay as replay_mod
 from scripts.mode import runtime as runtime_mod
-from scripts.mode.arms import ASSIGNMENTS, fixed_assignment, random_assignment
+from scripts.mode.arms import (
+    ASSIGNMENTS,
+    arm_slug,
+    fixed_assignment,
+    fixed_system,
+    fixed_update_fps,
+    random_assignment,
+)
 from scripts.mode.failures import (
     HARMFUL,
     failure_set,
@@ -37,6 +44,7 @@ from scripts.mode.verdicts import (
     GUARDRAILS,
     VerdictStore,
     guardrail_fingerprint,
+    load_system,
     system_fingerprint,
     system_fingerprints,
     verdict_map,
@@ -403,6 +411,7 @@ def plan_updates(
 ) -> dict[str, dict[str, Any]]:
     """Replay then merged update sets per guardrail."""
     if no_update:
+        assignment = {}
         fp_entries = []
         fp_mode = "fn_only"
     base = replay_mod.update_sets(
@@ -666,15 +675,29 @@ def run_round(ctx: dict[str, Any], arm: str, fp_mode: str, round_index: int) -> 
     frozen_rows(round_index), router (optional), router_pairs(round_index),
     test_rows, batch_size, progress.
     """
-    from scripts.mode.arms import arm_slug
-    from scripts.mode.replay import update_sets as _update_sets
-
     root = Path(ctx["root"])
     slug = arm_slug(arm, fp_mode)
     seed = ctx.get("seed", 42)
     progress = ctx.get("progress", print)
     batch_size = ctx.get("batch_size", 32)
-    prev_system = ctx["system_for"](slug, round_index)
+    system_for = ctx["system_for"]
+    composition = arm in ASSIGNMENTS and len(ASSIGNMENTS[arm]) > 1
+    if arm in ASSIGNMENTS:
+        s0 = system_for(slug, 1)
+        prev_system = fixed_system(
+            arm, s0, lambda letter: system_for(arm_slug(letter, fp_mode), round_index)
+        )
+    else:
+        prev_system = system_for(slug, round_index)
+    if composition:
+        combined = fixed_system(
+            arm,
+            s0,
+            lambda letter: load_system(
+                arm_round_dir(root, arm_slug(letter, fp_mode), round_index)
+                / "update/system.json"
+            ),
+        )
     shared = shared_dir(root, prev_system, f"round_{round_index}")
     arm_dir = arm_round_dir(root, slug, round_index)
     rows = ctx["splits"]["rounds"][round_index - 1]
@@ -741,7 +764,7 @@ def run_round(ctx: dict[str, Any], arm: str, fp_mode: str, round_index: int) -> 
     write_heldout_keys(
         arm_dir, plan["heldout_variants"], plan["heldout_category"]
     )
-    assignment = assign_fn(
+    assignment = {} if composition else assign_fn(
         arm,
         plan["eligible_fn"],
         router=ctx.get("router"),
@@ -758,10 +781,11 @@ def run_round(ctx: dict[str, Any], arm: str, fp_mode: str, round_index: int) -> 
          "assignments": assignment},
     )
 
+    update_fps = fixed_update_fps(arm, failures["fp"])
     pool = eligible_pool(ctx["splits"], round_index)
     replay_verdicts = verdicts
-    if arm != "no_update" and (
-        any(assignment.values()) or (fp_mode == "fn_fp_merged" and failures["fp"])
+    if not composition and arm != "no_update" and (
+        any(assignment.values()) or (fp_mode == "fn_fp_merged" and update_fps)
     ):
         replay_verdicts, _ = evaluate_system(
             ctx["store"], prev_system, runners, pool,
@@ -770,7 +794,7 @@ def run_round(ctx: dict[str, Any], arm: str, fp_mode: str, round_index: int) -> 
     plans = plan_updates(
         assignment,
         plan,
-        failures["fp"],
+        update_fps,
         replay_verdicts,
         pool,
         earlier_fp_keys(root, slug, round_index),
@@ -782,7 +806,7 @@ def run_round(ctx: dict[str, Any], arm: str, fp_mode: str, round_index: int) -> 
             extra_keys=arm_heldout_keys(root, slug, round_index),
         ),
         fp_mode,
-        no_update=(arm == "no_update"),
+        no_update=composition or arm == "no_update",
     )
     write_json(
         arm_dir / "replay" / "sizes.json",
@@ -797,15 +821,23 @@ def run_round(ctx: dict[str, Any], arm: str, fp_mode: str, round_index: int) -> 
             for kind, plan_ in plans.items()
         },
     )
-    result = updates_step(
-        arm_dir,
-        prev_system,
-        plans,
-        Path(ctx["updates_root"]),
-        ctx["updaters"],
-        fp_mode=fp_mode,
-        progress=progress,
-    )
+    if composition:
+        write_system(arm_dir / "update/system.json", combined)
+        result = {
+            "system": combined,
+            "pending_approvals": [],
+            "cost": {"update_seconds": {}, "llm_calls": {}},
+        }
+    else:
+        result = updates_step(
+            arm_dir,
+            prev_system,
+            plans,
+            Path(ctx["updates_root"]),
+            ctx["updaters"],
+            fp_mode=fp_mode,
+            progress=progress,
+        )
     if result["pending_approvals"]:
         return {"status": "pending_approvals", **result}
 

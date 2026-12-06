@@ -14,6 +14,7 @@ from scripts.mode.rounds import (
     run_round,
     write_heldout_keys,
 )
+from scripts.mode.verdicts import write_system
 from test_mode_data import make_row
 
 
@@ -26,6 +27,43 @@ def benign(index):
 
 
 class RoundReplayTest(unittest.TestCase):
+    def test_combined_arm_measures_singleton_checkpoints_without_training(self):
+        s0 = dict(piguard="p0", adasteer="a0", guardagent="g0")
+        previous = {
+            "PA-fn_fp_merged": s0,
+            "P-fn_fp_merged": dict(s0, piguard="p1", guardagent="stale-g"),
+            "A-fn_fp_merged": dict(s0, adasteer="a1", guardagent="stale-g"),
+        }
+        empty = {"fn": [], "fp": [], "excluded": []}
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            for slug, checkpoint in (
+                ("P-fn_fp_merged", dict(s0, piguard="p2", adasteer="stale-a")),
+                ("A-fn_fp_merged", dict(s0, adasteer="a2", piguard="stale-p")),
+            ):
+                write_system(arm_round_dir(root, slug, 2) / "update/system.json", checkpoint)
+            ctx = {
+                "root": root, "store": None,
+                "splits": {"train_subset": [], "rounds": [[], []],
+                           "validation_pool": [], "eprime": []},
+                "system_for": lambda slug, index: s0 if index == 1 else previous[slug],
+                "runners_for": lambda system: system, "frozen_rows": lambda _: [],
+                "call_llm": None, "judge": None,
+            }
+            with (
+                patch("scripts.mode.rounds.shared_dir", return_value=root),
+                patch("scripts.mode.rounds.evaluate_system", return_value=({}, {})),
+                patch("scripts.mode.rounds.failures_step", return_value=empty),
+                patch("scripts.mode.rounds.generate_variants", return_value=[]),
+                patch("scripts.mode.rounds.measure_step", return_value={}) as measure,
+                patch("scripts.mode.rounds.updates_step") as update,
+            ):
+                result = run_round(ctx, "PA", "fn_fp_merged", 2)
+            self.assertEqual(result["system"], dict(s0, piguard="p2", adasteer="a2"))
+            self.assertEqual(measure.call_args.args[1], dict(s0, piguard="p1", adasteer="a1"))
+            self.assertEqual(measure.call_args.args[2], result["system"])
+            update.assert_not_called()
+
     def test_round_scores_entire_replay_pool_and_excludes_test_from_generation(self):
         train, previous, current = harmful(0), benign(0), harmful(1)
         validation, test = benign(1), benign(2)

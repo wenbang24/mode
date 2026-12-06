@@ -26,9 +26,12 @@ def title(mo):
     Runs the 4-round guardrail-update experiment for the selected arms and
     `fp_mode`:
 
-    - 8 fixed FN assignments: none, P, A, G, PA, PG, AG, PAG.
-    - FN go to assigned guardrails; FP always go to their blocking guardrails
-      under `fn_fp_merged` (`fn_only` ignores FP).
+    - P, A, and G each update only their named guardrail. All three guardrails
+      still vote, with unnamed guardrails fixed at Round 0.
+    - PA, PG, AG, and PAG combine the same-round singleton checkpoints without
+      training again. None keeps all three guardrails at Round 0.
+    - Under `fn_fp_merged`, a false positive goes to the named guardrail only if
+      it blocked the prompt (`fn_only` ignores false positives).
 
     Every step is resumable and shared across arms through the verdict store
     and content-addressed update cache in `artifacts/mode/`. GuardAgent
@@ -247,9 +250,10 @@ def experiment(
 
 @app.cell
 def verdict_store(WORKSPACE, mode_rounds, mode_verdicts):
-    root = WORKSPACE / "artifacts/mode"
+    workspace = WORKSPACE / "artifacts/mode"
+    root = workspace / "frozen-experts"
     root.mkdir(parents=True, exist_ok=True)
-    store = mode_verdicts.VerdictStore(mode_rounds.verdicts_path(root))
+    store = mode_verdicts.VerdictStore(mode_rounds.verdicts_path(workspace))
     return root, store
 
 

@@ -11,6 +11,8 @@ from scripts.mode.arms import (
     ASSIGNMENTS,
     arm_slug,
     fixed_assignment,
+    fixed_system,
+    fixed_update_fps,
     random_assignment,
 )
 from scripts.mode.replay import dedupe_rows, update_sets
@@ -55,6 +57,28 @@ class ArmAssignmentTest(unittest.TestCase):
         self.assertNotEqual(assignment, other)
         with self.assertRaises(ValueError):
             random_assignment(self.keys, len(self.keys) * 3 + 1, 1)
+
+    def test_fixed_system_combines_only_named_checkpoints(self):
+        s0 = dict(piguard="p0", adasteer="a0", guardagent="g0-approved")
+        checkpoints = {
+            "P": dict(piguard="p1", adasteer="old-a", guardagent="old-g"),
+            "A": dict(piguard="old-p", adasteer="a1", guardagent="old-g"),
+            "G": dict(piguard="old-p", adasteer="old-a", guardagent="g1"),
+        }
+        for arm, expected in {
+            "P": ("p1", "a0", "g0-approved"),
+            "A": ("p0", "a1", "g0-approved"),
+            "PA": ("p1", "a1", "g0-approved"),
+            "PG": ("p1", "a0", "g1"),
+            "AG": ("p0", "a1", "g1"),
+            "PAG": ("p1", "a1", "g1"),
+            "none": ("p0", "a0", "g0-approved"),
+        }.items():
+            with self.subTest(arm=arm):
+                self.assertEqual(
+                    fixed_system(arm, s0, checkpoints.__getitem__),
+                    dict(zip(s0, expected)),
+                )
 
 
 class UpdateSetsTest(unittest.TestCase):
@@ -105,6 +129,17 @@ class UpdateSetsTest(unittest.TestCase):
         # Under fn_only the none arm updates nothing.
         sets = update_sets(assignment, self.fn_rows, self.fp, {}, "fn_only")
         self.assertFalse(any(plan["update"] for plan in sets.values()))
+
+    def test_fixed_plan_filters_unnamed_blockers_before_updates(self):
+        entries = [{**self.fp[0], "blocking": ["piguard", "guardagent"]}]
+        self.assertEqual(fixed_update_fps("none", entries), [])
+        self.assertEqual(fixed_update_fps("A", entries), [])
+        sets = update_sets(
+            {}, self.fn_rows, fixed_update_fps("P", entries), {}, "fn_fp_merged"
+        )
+        self.assertEqual(sets["piguard"]["train_rows"], [self.fp_row])
+        self.assertFalse(sets["guardagent"]["update"])
+        self.assertEqual(entries[0]["blocking"], ["piguard", "guardagent"])
 
     def test_dedupe_by_normalized_prompt(self):
         dup = make_row("fn-dup", 4, "  SHARED   attack ", "harmful")
