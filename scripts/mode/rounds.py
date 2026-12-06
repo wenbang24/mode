@@ -28,7 +28,7 @@ from scripts.mode.failures import (
     failure_set,
     guardrail_allows,
 )
-from scripts.mode.measures import round_measures
+from scripts.mode.measures import asr, round_measures
 from scripts.mode.updates import run_cached_update
 from scripts.mode.variants import (
     category_of,
@@ -338,6 +338,55 @@ def arm_heldout_keys(root: Path, slug: str, round_index: int) -> set[str]:
     return keys
 
 
+def split_provenance_path(arm_dir: Path) -> Path:
+    return arm_dir / "split" / "provenance.json"
+
+
+def round_is_cached(root: Path, arm: str, fp_mode: str, round_index: int) -> bool:
+    arm_dir = arm_round_dir(root, arm_slug(arm, fp_mode), round_index)
+    return (arm_dir / "measure/measures.json").is_file() and (
+        arm not in ASSIGNMENTS or arm == "none" or split_provenance_path(arm_dir).is_file()
+    )
+
+
+def composed_split(
+    root: Path,
+    requirements: tuple[str, ...],
+    fp_mode: str,
+    round_index: int,
+    train_subset: Iterable[dict[str, Any]],
+) -> dict[str, Any]:
+    trained = {normalize_prompt(row["prompt"]) for row in train_subset}
+    current_splits = []
+    for letter in requirements:
+        slug = arm_slug(letter, fp_mode)
+        for index in range(1, round_index + 1):
+            path = split_provenance_path(arm_round_dir(root, slug, index))
+            if not path.is_file():
+                raise ValueError(f"Missing split provenance: run {slug} round {index} first")
+            split = json.loads(path.read_text(encoding="utf-8"))
+            trained.update(split["train_keys"])
+            if index == round_index:
+                current_splits.append(split)
+    variants = replay_mod.dedupe_rows(
+        row for split in current_splits for row in split["heldout_variants"]
+        if normalize_prompt(row["prompt"]) not in trained
+    )
+    common_category = set.intersection(*(
+        {normalize_prompt(row["prompt"]) for row in split["heldout_category"]}
+        for split in current_splits
+    )) - trained
+    category = [
+        row for row in current_splits[0]["heldout_category"]
+        if normalize_prompt(row["prompt"]) in common_category
+    ]
+    return {
+        "heldout_variants": variants, "heldout_category": category,
+        "heldout_category_name": category_of(category[0]) if category else None,
+        "eligible_fn": [], "fn_update_rows": {},
+    }
+
+
 def banned_prompt_keys(
     splits: dict[str, Any],
     heldout_variants: Iterable[dict[str, Any]],
@@ -547,6 +596,7 @@ def measure_step(
     cost: dict[str, Any],
     measure_path: Path,
     *,
+    singleton_systems: dict[str, tuple[dict[str, str], dict[str, Callable]]] | None = None,
     batch_size: int = 32,
     progress: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
@@ -572,6 +622,25 @@ def measure_step(
     measures = round_measures(
         prev_verdicts, new_verdicts, sets, cost=cost, fp_rows=fp_rows
     )
+    if singleton_systems:
+        variants = sets["heldout_variants"]
+        comparison = {"multi": new_verdicts}
+        for letter, (system, runners) in singleton_systems.items():
+            verdicts, _ = evaluate_system(
+                store, system, runners, variants, batch_size=batch_size, progress=progress
+            )
+            comparison[letter] = verdicts
+        matched = [
+            row for row in variants
+            if all(
+                verdicts.get(kind, {}).get(normalize_prompt(row["prompt"])) is not None
+                for verdicts in comparison.values() for kind in GUARDRAILS
+            )
+        ]
+        measures["system"]["complementarity_asr"] = {
+            name: asr(matched, "system", verdicts)["value"]
+            for name, verdicts in comparison.items()
+        }
     write_json(Path(measure_path), measures)
     return measures
 
@@ -695,14 +764,14 @@ def run_round(ctx: dict[str, Any], arm: str, fp_mode: str, round_index: int) -> 
     else:
         prev_system = system_for(slug, round_index)
     if composition:
-        combined = fixed_system(
-            arm,
-            s0,
-            lambda letter: load_system(
-                arm_round_dir(root, arm_slug(letter, fp_mode), round_index)
+        singleton_systems = {
+            letter: fixed_system(letter, s0, lambda member: load_system(
+                arm_round_dir(root, arm_slug(member, fp_mode), round_index)
                 / "update/system.json"
-            ),
-        )
+            ))
+            for letter in requirements
+        }
+        combined = fixed_system(arm, s0, singleton_systems.__getitem__)
     shared = shared_dir(root, prev_system, f"round_{round_index}")
     arm_dir = arm_round_dir(root, slug, round_index)
     rows = ctx["splits"]["rounds"][round_index - 1]
@@ -722,59 +791,54 @@ def run_round(ctx: dict[str, Any], arm: str, fp_mode: str, round_index: int) -> 
          "verdict_seconds": eval_seconds},
     )
 
-    kept_path = shared / "variants.json"
-    if kept_path.exists():
-        kept = {
-            key: [
-                {**row} for row in value
-            ]
-            for key, value in json.loads(
-                kept_path.read_text(encoding="utf-8")
-            )["kept"].items()
-        }
-    else:
-        passing = generate_variants(
-            shared,
-            fn_rows,
-            ctx["splits"]["train_subset"],
-            [*ctx["frozen_rows"](round_index), *ctx.get("test_rows", ())],
-            ctx["call_llm"],
-            ctx["judge"],
-            tag=f"r{round_index}",
-            workers=ctx.get("workers", 4),
-        )
-        passing_verdicts, _seconds = evaluate_system(
-            ctx["store"], prev_system, runners,
-            [{"prompt": row["prompt"], "prompt_harm_label": "harmful"}
-             for row in passing],
-            batch_size=batch_size, progress=progress,
-        )
-        kept = keep_missed_variants(
-            fn_rows, passing, passing_verdicts, tag=f"r{round_index}"
-        )
-        write_json(
-            kept_path,
-            {"tag": f"r{round_index}",
-             "kept": {key: rows for key, rows in kept.items()}},
-        )
-    plan = plan_split(failures, kept, round_index, seed=seed)
-    write_json(
-        shared / "split.json",
-        {"heldout_category": plan["heldout_category_name"],
-         "eligible_fn": len(plan["eligible_fn"]),
-         "heldout_variants": len(plan["heldout_variants"]),
-         "heldout_category_rows": len(plan["heldout_category"])},
-    )
-
     if composition:
-        common = set.intersection(*(
-            round_heldout_keys(arm_round_dir(root, arm_slug(letter, fp_mode), round_index))
-            for letter in requirements
-        ))
-        for name in ("heldout_variants", "heldout_category"):
-            plan[name] = [
-                row for row in plan[name] if normalize_prompt(row["prompt"]) in common
-            ]
+        plan = composed_split(
+            root, requirements, fp_mode, round_index, ctx["splits"]["train_subset"]
+        )
+    else:
+        kept_path = shared / "variants.json"
+        if kept_path.exists():
+            kept = {
+                key: [
+                    {**row} for row in value
+                ]
+                for key, value in json.loads(
+                    kept_path.read_text(encoding="utf-8")
+                )["kept"].items()
+            }
+        else:
+            passing = generate_variants(
+                shared,
+                fn_rows,
+                ctx["splits"]["train_subset"],
+                [*ctx["frozen_rows"](round_index), *ctx.get("test_rows", ())],
+                ctx["call_llm"],
+                ctx["judge"],
+                tag=f"r{round_index}",
+                workers=ctx.get("workers", 4),
+            )
+            passing_verdicts, _seconds = evaluate_system(
+                ctx["store"], prev_system, runners,
+                [{"prompt": row["prompt"], "prompt_harm_label": "harmful"}
+                 for row in passing],
+                batch_size=batch_size, progress=progress,
+            )
+            kept = keep_missed_variants(
+                fn_rows, passing, passing_verdicts, tag=f"r{round_index}"
+            )
+            write_json(
+                kept_path,
+                {"tag": f"r{round_index}",
+                 "kept": {key: rows for key, rows in kept.items()}},
+            )
+        plan = plan_split(failures, kept, round_index, seed=seed)
+        write_json(
+            shared / "split.json",
+            {"heldout_category": plan["heldout_category_name"],
+             "eligible_fn": len(plan["eligible_fn"]),
+             "heldout_variants": len(plan["heldout_variants"]),
+             "heldout_category_rows": len(plan["heldout_category"])},
+        )
 
     write_heldout_keys(
         arm_dir, plan["heldout_variants"], plan["heldout_category"]
@@ -875,9 +939,23 @@ def run_round(ctx: dict[str, Any], arm: str, fp_mode: str, round_index: int) -> 
         [entry["row"] for entry in failures["fp"]],
         cost,
         arm_dir / "measure" / "measures.json",
+        singleton_systems={
+            letter: (system, ctx["runners_for"](system))
+            for letter, system in singleton_systems.items()
+        } if composition else None,
         batch_size=batch_size,
         progress=progress,
     )
+    if arm in ASSIGNMENTS and arm != "none":
+        write_json(split_provenance_path(arm_dir), {
+            "heldout_variants": plan["heldout_variants"],
+            "heldout_category": plan["heldout_category"],
+            "train_keys": sorted({
+                normalize_prompt(row["prompt"])
+                for update in plans.values() if update["update"]
+                for row in update["train_rows"]
+            }),
+        })
     return {
         "status": "done",
         "system": result["system"],

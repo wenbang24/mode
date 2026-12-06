@@ -68,7 +68,7 @@ while True:
           slug = mode_arms.arm_slug(arm, FP_MODE)
           if slug in blocked:
               continue
-          if (mode_rounds.arm_round_dir(root, slug, r) / "measure/measures.json").exists():
+          if mode_rounds.round_is_cached(root, arm, FP_MODE, r):
               status[f"{slug}/r{r}"] = "done (cached)"; continue
           log(f"=== round {r} arm {slug}")
           t = time.monotonic()

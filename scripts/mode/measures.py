@@ -161,16 +161,17 @@ def complementarity_rows(arm_measures: dict[str, dict[str, Any]]) -> list[dict[s
         arm, fp_mode, round_index = slug.rsplit("-", 2)
         if arm not in multi:
             continue
-        value = measures.get("asr_heldout_variants", {}).get("value")
+        matched = measures.get("complementarity_asr")
+        value = (matched.get("multi") if matched is not None
+                 else measures.get("asr_heldout_variants", {}).get("value"))
         if value is None:
             continue
         success = 1.0 - value
         best_single = None
         for code in arm:
             key = f"{code}-{fp_mode}-{round_index}"
-            single = arm_measures.get(key, {}).get("asr_heldout_variants", {}).get(
-                "value"
-            )
+            single = (matched.get(code) if matched is not None else
+                      arm_measures.get(key, {}).get("asr_heldout_variants", {}).get("value"))
             if single is None:
                 continue
             single_success = 1.0 - single

@@ -424,8 +424,7 @@ def run_arms(
                     for letter in mode_arms.singleton_requirements(arm)
                 ]
                 for _round_index in range(1, len(splits["rounds"]) + 1):
-                    arm_dir = mode_rounds.arm_round_dir(root, _slug, _round_index)
-                    if (arm_dir / "measure/measures.json").exists():
+                    if mode_rounds.round_is_cached(root, arm, fp_mode, _round_index):
                         results.append({"arm": _slug, "round": _round_index, "status": "done (cached)"})
                         continue
                     _missing = [

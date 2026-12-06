@@ -6,14 +6,18 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from scripts.mode.measures import complementarity_rows
 from scripts.mode.replay import build_replay, norm_key
 from scripts.mode.rounds import (
     arm_heldout_keys,
     arm_round_dir,
     banned_prompt_keys,
+    measure_step,
+    round_is_cached,
     run_round,
     write_heldout_keys,
 )
+from scripts.mode.storage import write_json
 from scripts.mode.verdicts import write_system
 from test_mode_data import make_row
 
@@ -35,6 +39,7 @@ class RoundReplayTest(unittest.TestCase):
             "A-fn_fp_merged": dict(s0, adasteer="a1", guardagent="stale-g"),
         }
         seen, unseen = harmful(1), harmful(2)
+        p_variant, a_variant, prior_training = harmful(4), harmful(5), harmful(6)
         other = make_row("other", 3, "other prompt", "harmful", subcategory="cat_b")
         failures = {"fn": [{"row": row} for row in (seen, unseen, other)],
                     "fp": [], "excluded": []}
@@ -47,6 +52,16 @@ class RoundReplayTest(unittest.TestCase):
                 write_system(arm_round_dir(root, slug, 2) / "update/system.json", checkpoint)
                 write_heldout_keys(arm_round_dir(root, slug, 2), [],
                                    [seen, unseen] if slug.startswith("P") else [unseen])
+                for index in (1, 2):
+                    is_p = slug.startswith("P")
+                    write_json(arm_round_dir(root, slug, index) / "split/provenance.json", {
+                        "heldout_variants": ([p_variant, prior_training] if is_p else [a_variant])
+                        if index == 2 else [],
+                        "heldout_category": ([seen, unseen] if is_p else [unseen])
+                        if index == 2 else [],
+                        "train_keys": [norm_key(prior_training if index == 1 else seen)]
+                        if not is_p else [],
+                    })
             ctx = {
                 "root": root, "store": None,
                 "splits": {"train_subset": [], "rounds": [[], []],
@@ -55,13 +70,24 @@ class RoundReplayTest(unittest.TestCase):
                 "runners_for": lambda system: system, "frozen_rows": lambda _: [],
                 "call_llm": None, "judge": None,
             }
+            old_report = arm_round_dir(root, "PA-fn_fp_merged", 2) / "measure/measures.json"
+            write_json(old_report, {})
+            self.assertFalse(round_is_cached(root, "PA", "fn_fp_merged", 2))
+
+            def evaluate(_store, system, _runners, rows, **_kwargs):
+                combined = system["piguard"] == "p2" and system["adasteer"] == "a2"
+                return {
+                    kind: {norm_key(row): "harmful" if combined else "benign" for row in rows}
+                    for kind in s0
+                }, {}
+
             with (
                 patch("scripts.mode.rounds.shared_dir", return_value=root),
-                patch("scripts.mode.rounds.evaluate_system", return_value=({}, {})),
+                patch("scripts.mode.rounds.evaluate_system", side_effect=evaluate),
                 patch("scripts.mode.rounds.failures_step", return_value=failures),
-                patch("scripts.mode.rounds.generate_variants", return_value=[]),
+                patch("scripts.mode.rounds.generate_variants", return_value=[]) as generate,
                 patch("scripts.mode.rounds.select_heldout_category", return_value="cat_a"),
-                patch("scripts.mode.rounds.measure_step", return_value={}) as measure,
+                patch("scripts.mode.rounds.measure_step", wraps=measure_step) as measure,
                 patch("scripts.mode.rounds.updates_step") as update,
             ):
                 result = run_round(ctx, "PA", "fn_fp_merged", 2)
@@ -69,6 +95,14 @@ class RoundReplayTest(unittest.TestCase):
             self.assertEqual(measure.call_args.args[1], dict(s0, piguard="p1", adasteer="a1"))
             self.assertEqual(measure.call_args.args[2], result["system"])
             self.assertEqual(measure.call_args.args[5]["heldout_category"], [unseen])
+            self.assertEqual(measure.call_args.args[5]["heldout_variants"], [p_variant, a_variant])
+            system = result["measures"]["system"]
+            self.assertEqual(system["asr_heldout_variants"]["n"], 2)
+            rows = complementarity_rows({"PA-fn_fp_merged-2": system})
+            self.assertEqual(rows[0]["arm"], "PA")
+            self.assertEqual(rows[0]["complementarity"], 1.0)
+            self.assertTrue(round_is_cached(root, "PA", "fn_fp_merged", 2))
+            generate.assert_not_called()
             update.assert_not_called()
 
     def test_round_scores_entire_replay_pool_and_excludes_test_from_generation(self):

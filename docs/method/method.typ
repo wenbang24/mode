@@ -225,7 +225,7 @@ There are eight systems: none, PIGuard, AdaSteer, GuardAgent, PIGuard + AdaSteer
 
 The three singleton runs share Round 1's failure set. From Round 2 on, each singleton finds failures using its own updated guardrail and the other two Round 0 guardrails. Evaluate the combinations by taking each named guardrail's checkpoint from its singleton at the same round, with any unnamed guardrail still at Round 0. Do not train the combined systems.
 
-*Complementarity.* For a system with two or three updated guardrails, the extra coverage is its repair of held-out missed attacks (1 − ASR on held-out variants) minus that of the best singleton it contains. Positive extra coverage means combining the checkpoints catches attacks that the best singleton misses.
+*Complementarity.* For a system with two or three updated guardrails, pool the constituent singletons' held-out variants for that round and remove any prompt used to train a constituent through that round. On this same pool, compare the combined system's repair (1 − ASR) to that of its best constituent singleton. Positive extra coverage means combining the checkpoints catches attacks that the best singleton misses.
 
 Round 1 shows what a single round of updates repairs and breaks. Rounds 2–4 show whether repair and regression build up. RQ1 runs at most four updates per guardrail, twelve in total.
 
