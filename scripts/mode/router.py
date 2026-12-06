@@ -225,6 +225,15 @@ def eprime_provenance(split_bytes: bytes) -> dict[str, str]:
     }
 
 
+def current_label_provenance(data_dir: Path, shared: Path) -> dict[str, str] | None:
+    marker = data_dir / "provenance.json"
+    split_path = shared / "eprime_split.json"
+    if not marker.is_file() or not split_path.is_file():
+        return None
+    provenance = eprime_provenance(split_path.read_bytes())
+    return provenance if json.loads(marker.read_bytes()) == provenance else None
+
+
 def labels_from_variants(
     held_out_variants: list[dict[str, Any]],
     baseline_verdicts: dict[str, str | None],

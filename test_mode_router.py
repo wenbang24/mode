@@ -96,7 +96,7 @@ class RepairLabelsTest(unittest.TestCase):
                     _, result = notebook.train_router_cell.run(
                         Path=Path, device_control=SimpleNamespace(value="cpu"),
                         download_base=download_base, fixed_mode_control=SimpleNamespace(value="cross_fit"),
-                        hf_cache_control=SimpleNamespace(value=root), json=json,
+                        hf_cache_control=SimpleNamespace(value=root),
                         mode_router=router, mo=mo, router_dir=root, shared=root,
                         train_button=SimpleNamespace(value=True), write_json=storage.write_json,
                     )
@@ -125,9 +125,21 @@ class RepairLabelsTest(unittest.TestCase):
                 "train_button": SimpleNamespace(value=True),
             }
             kwargs = {name: values[name] for name in notebook.train_router_cell.refs if name in values}
-            self.assertEqual(notebook.train_router_cell.run(**kwargs)[1]["summary"], {})
+            output, result = notebook.train_router_cell.run(**kwargs)
+            self.assertEqual(result["summary"], {})
+            self.assertIn("Rebuild the labels", output.text)
+            status_kwargs = {
+                "mo": mo, "counts": {"labeled": 308}, "labels_stale": result["labels_stale"],
+                "fixed_mode_control": SimpleNamespace(value="cross_fit"),
+                "mode_router": router, "router_dir": root, "shared": root,
+            }
+            status, _ = notebook.summary_table.run(**status_kwargs)
+            self.assertIn("Saved labels are stale", status.text)
+            self.assertNotIn("308", status.text)
             download_base.assert_not_called()
             storage.write_json(marker, router.eprime_provenance(split.read_bytes()))
+            status, _ = notebook.summary_table.run(**status_kwargs)
+            self.assertNotIn("Saved labels are stale", status.text)
             with self.assertRaisesRegex(RuntimeError, "reached training"):
                 notebook.train_router_cell.run(**kwargs)
 

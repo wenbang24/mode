@@ -796,7 +796,6 @@ def train_router_cell(
     download_base,
     fixed_mode_control,
     hf_cache_control,
-    json,
     mode_router,
     mo,
     router_dir,
@@ -805,20 +804,15 @@ def train_router_cell(
     write_json,
 ):
     summary = {}
+    labels_stale = False
+    _view = None
     if train_button.value:
         _mode = fixed_mode_control.value
         data_dir = router_dir / f"data-{_mode}"
-        _split_path = shared / "eprime_split.json"
-        _marker = data_dir / "provenance.json"
-        _provenance = (
-            mode_router.eprime_provenance(_split_path.read_bytes())
-            if _split_path.is_file() else None
-        )
         if not (data_dir / "train.jsonl").exists():
             _view = mo.callout("Run the labeling step first.", kind="warn")
-        elif _provenance is None or not _marker.is_file() or json.loads(
-            _marker.read_bytes()
-        ) != _provenance:
+        elif (_provenance := mode_router.current_label_provenance(data_dir, shared)) is None:
+            labels_stale = True
             _view = mo.callout("Rebuild the labels for the current majority-vote E′ split before training.", kind="warn")
         else:
             base_dir = download_base(Path(hf_cache_control.value).expanduser())
@@ -847,16 +841,22 @@ def train_router_cell(
                 f"Router checkpoint written to `{canonical}` — point mode_rounds "
                 "at it.", kind="success",
             )
-    return (summary,)
+    _view
+    return labels_stale, summary
 
 
 @app.cell
-def summary_table(mo, summary, counts):
+def summary_table(mo, counts, fixed_mode_control, labels_stale, mode_router, router_dir, shared):
     _rows = [{"metric": key, "value": value} for key, value in counts.items()]
+    _data_dir = router_dir / f"data-{fixed_mode_control.value}"
+    if (labels_stale or _rows) and mode_router.current_label_provenance(_data_dir, shared) is None:
+        _status = mo.callout("Saved labels are stale. Rebuild labels for the current E′ split.", kind="warn")
+    else:
+        _status = mo.ui.table(_rows) if _rows else mo.md("No labels written yet.")
     mo.vstack(
         [
             mo.md("## Status"),
-            mo.ui.table(_rows) if _rows else mo.md("No labels written yet."),
+            _status,
         ]
     )
     return
