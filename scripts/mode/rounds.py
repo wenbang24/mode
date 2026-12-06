@@ -16,6 +16,7 @@ from scripts.mode import replay as replay_mod
 from scripts.mode import runtime as runtime_mod
 from scripts.mode.arms import (
     ASSIGNMENTS,
+    SHORT,
     arm_slug,
     fixed_assignment,
     fixed_system,
@@ -324,13 +325,16 @@ def write_heldout_keys(
     return path
 
 
+def round_heldout_keys(arm_dir: Path) -> set[str]:
+    path = arm_dir / "split" / "heldout_keys.json"
+    return set(json.loads(path.read_text(encoding="utf-8"))["keys"]) if path.exists() else set()
+
+
 def arm_heldout_keys(root: Path, slug: str, round_index: int) -> set[str]:
     """Union of held-out keys this arm produced in rounds 1..round_index."""
     keys: set[str] = set()
     for index in range(1, round_index + 1):
-        path = arm_round_dir(root, slug, index) / "split" / "heldout_keys.json"
-        if path.exists():
-            keys.update(json.loads(path.read_text(encoding="utf-8"))["keys"])
+        keys.update(round_heldout_keys(arm_round_dir(root, slug, index)))
     return keys
 
 
@@ -760,6 +764,16 @@ def run_round(ctx: dict[str, Any], arm: str, fp_mode: str, round_index: int) -> 
          "heldout_variants": len(plan["heldout_variants"]),
          "heldout_category_rows": len(plan["heldout_category"])},
     )
+
+    if composition:
+        common = set.intersection(*(
+            round_heldout_keys(arm_round_dir(root, arm_slug(letter, fp_mode), round_index))
+            for letter, kind in SHORT.items() if kind in ASSIGNMENTS[arm]
+        ))
+        for name in ("heldout_variants", "heldout_category"):
+            plan[name] = [
+                row for row in plan[name] if normalize_prompt(row["prompt"]) in common
+            ]
 
     write_heldout_keys(
         arm_dir, plan["heldout_variants"], plan["heldout_category"]

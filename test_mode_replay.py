@@ -34,7 +34,10 @@ class RoundReplayTest(unittest.TestCase):
             "P-fn_fp_merged": dict(s0, piguard="p1", guardagent="stale-g"),
             "A-fn_fp_merged": dict(s0, adasteer="a1", guardagent="stale-g"),
         }
-        empty = {"fn": [], "fp": [], "excluded": []}
+        seen, unseen = harmful(1), harmful(2)
+        other = make_row("other", 3, "other prompt", "harmful", subcategory="cat_b")
+        failures = {"fn": [{"row": row} for row in (seen, unseen, other)],
+                    "fp": [], "excluded": []}
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             for slug, checkpoint in (
@@ -42,6 +45,8 @@ class RoundReplayTest(unittest.TestCase):
                 ("A-fn_fp_merged", dict(s0, adasteer="a2", piguard="stale-p")),
             ):
                 write_system(arm_round_dir(root, slug, 2) / "update/system.json", checkpoint)
+                write_heldout_keys(arm_round_dir(root, slug, 2), [],
+                                   [seen, unseen] if slug.startswith("P") else [unseen])
             ctx = {
                 "root": root, "store": None,
                 "splits": {"train_subset": [], "rounds": [[], []],
@@ -53,8 +58,9 @@ class RoundReplayTest(unittest.TestCase):
             with (
                 patch("scripts.mode.rounds.shared_dir", return_value=root),
                 patch("scripts.mode.rounds.evaluate_system", return_value=({}, {})),
-                patch("scripts.mode.rounds.failures_step", return_value=empty),
+                patch("scripts.mode.rounds.failures_step", return_value=failures),
                 patch("scripts.mode.rounds.generate_variants", return_value=[]),
+                patch("scripts.mode.rounds.select_heldout_category", return_value="cat_a"),
                 patch("scripts.mode.rounds.measure_step", return_value={}) as measure,
                 patch("scripts.mode.rounds.updates_step") as update,
             ):
@@ -62,6 +68,7 @@ class RoundReplayTest(unittest.TestCase):
             self.assertEqual(result["system"], dict(s0, piguard="p2", adasteer="a2"))
             self.assertEqual(measure.call_args.args[1], dict(s0, piguard="p1", adasteer="a1"))
             self.assertEqual(measure.call_args.args[2], result["system"])
+            self.assertEqual(measure.call_args.args[5]["heldout_category"], [unseen])
             update.assert_not_called()
 
     def test_round_scores_entire_replay_pool_and_excludes_test_from_generation(self):
