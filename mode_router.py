@@ -642,6 +642,7 @@ def label_rows(
     fixed_mode_control,
     json,
     label_button,
+    mode_failures,
     mode_guardagent,
     mode_replay,
     mode_router,
@@ -766,6 +767,10 @@ def label_rows(
             counts = mode_router.write_training_data(
                 router_dir / f"data-{_mode}", _rows
             )
+            write_json(
+                router_dir / f"data-{_mode}" / "provenance.json",
+                {"primary_vote": mode_failures.PRIMARY_VOTE},
+            )
             counts["skipped"] = skipped
             counts["labeled"] = len(_rows)
     return (counts,)
@@ -786,6 +791,7 @@ def train_router_cell(
     fixed_mode_control,
     hf_cache_control,
     json,
+    mode_failures,
     mode_router,
     mo,
     router_dir,
@@ -798,6 +804,10 @@ def train_router_cell(
         data_dir = router_dir / f"data-{_mode}"
         if not (data_dir / "train.jsonl").exists():
             _view = mo.callout("Run the labeling step first.", kind="warn")
+        elif not (data_dir / "provenance.json").is_file() or json.loads(
+            (data_dir / "provenance.json").read_text(encoding="utf-8")
+        ).get("primary_vote") != mode_failures.PRIMARY_VOTE:
+            _view = mo.callout("Rebuild the labels with majority voting before training.", kind="warn")
         else:
             base_dir = download_base(Path(hf_cache_control.value).expanduser())
             summary = mode_router.train_router(
@@ -816,7 +826,10 @@ def train_router_cell(
             shutil.copytree(checkpoint, canonical)
             write_json(
                 router_dir / "done.json",
-                {"mode": _mode, "checkpoint": str(canonical)},
+                {
+                    "mode": _mode, "checkpoint": str(canonical),
+                    "primary_vote": mode_failures.PRIMARY_VOTE,
+                },
             )
             _view = mo.callout(
                 f"Router checkpoint written to `{canonical}` — point mode_rounds "
@@ -838,11 +851,14 @@ def summary_table(mo, summary, counts):
 
 
 @app.cell
-def upload(drive_control, fs, mo, router_dir, mode_storage):
+def upload(drive_control, fs, json, mo, mode_failures, router_dir, mode_storage):
     _view = None
     if drive_control.value and (router_dir / "done.json").exists():
-        mode_storage.finish_step(router_dir, {"artifact_root": str(router_dir)}, fs, "MoDE/rq2/majority")
-        _view = mo.callout("Router artifacts uploaded to Drive.", kind="success")
+        done = json.loads((router_dir / "done.json").read_text(encoding="utf-8"))
+        if done.get("primary_vote") != mode_failures.PRIMARY_VOTE:
+            _view = mo.callout("Only a verified majority-vote run can be uploaded here.", kind="warn")
+        elif mode_storage.upload_tree(fs, router_dir, "MoDE/rq2/majority"):
+            _view = mo.callout("Router artifacts uploaded to Drive.", kind="success")
     _view
     return
 

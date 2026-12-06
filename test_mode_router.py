@@ -1,6 +1,16 @@
 """Offline tests for scripts/mode/router.py assignment rules and splits."""
 
+import json
+from pathlib import Path
+import tempfile
+from types import SimpleNamespace
 import unittest
+from unittest.mock import Mock
+
+import marimo as mo
+import mode_router as notebook
+
+from scripts.mode import failures, storage
 
 from scripts.mode.router import (
     GUARDRAILS,
@@ -30,6 +40,27 @@ class RepairLabelsTest(unittest.TestCase):
         updated = dict.fromkeys(prompts, "harmful")
         self.assertEqual(labels_from_variants(variants, {"a": "benign", "b": "harmful", "c": "harmful"}, updated), 0)
         self.assertEqual(labels_from_variants(variants, {"a": "benign", "b": "benign", "c": "harmful"}, updated), 1)
+
+    def test_training_rejects_labels_without_majority_provenance(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            data = root / "data-cross_fit"
+            data.mkdir()
+            (data / "train.jsonl").touch()
+            download_base = Mock()
+            for marker in (None, {"primary_vote": "veto"}):
+                with self.subTest(marker=marker):
+                    if marker:
+                        storage.write_json(data / "provenance.json", marker)
+                    _, result = notebook.train_router_cell.run(
+                        Path=Path, device_control=SimpleNamespace(value="cpu"),
+                        download_base=download_base, fixed_mode_control=SimpleNamespace(value="cross_fit"),
+                        hf_cache_control=SimpleNamespace(value=root), json=json,
+                        mode_failures=failures, mode_router=Mock(), mo=mo, router_dir=root,
+                        train_button=SimpleNamespace(value=True), write_json=storage.write_json,
+                    )
+                    self.assertEqual(result["summary"], {})
+            download_base.assert_not_called()
 
 
 class RouterAssignmentTest(unittest.TestCase):
