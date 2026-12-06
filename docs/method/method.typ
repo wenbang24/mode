@@ -239,10 +239,10 @@ Here $p_g$ is the router's probability for guardrail $g$, and $y_g$ is that guar
 
 *Labels from the router pool.* Run the starting system on the 2,000 router-pool prompts and keep the missed attacks. Update each guardrail of the starting system separately with these missed attacks plus replay prompts. Each missed attack then gets one label per guardrail: 1 if updating that guardrail fixed it, 0 if not. The router is trained once, and the router pool never appears in the main rounds, so all 4 rounds test the router on new attacks.
 
-*What "fixed" means* (not yet chosen):
-+ *New prompts like the attack.* Generate about 10 variants of the missed attack, keep them out of the router-pool updates, and set the label to 1 if the updated guardrail blocks most of them. This tests whether the fix carries over to similar unseen attacks, which is what RQ2 asks.
-+ *The attack itself.* The label is 1 if the updated guardrail now blocks the missed attack. Simple, but the attack was in the guardrail's training data, so PIGuard will almost always score yes.
-+ *The attack left out of training.* Split the router pool's missed attacks into 5 groups and update each guardrail 5 times, leaving one group out each time. The label is 1 if the guardrail blocks the attack in the update that left it out. No generated prompts, but 5 times the updates.
+*What "fixed" means* (not yet chosen): a guardrail repairs a prompt only if it allowed the prompt at Round 0 and blocks it after its update.
++ *New prompts like the attack.* Generate about 10 variants of the missed attack, keep them out of the router-pool updates, and set the label to 1 if the update repairs most of them. This tests whether the fix carries over to similar unseen attacks, which is what RQ2 asks.
++ *The attack itself.* The label is 1 if the update repairs the missed attack itself. Simple, but the attack was in the guardrail's training data.
++ *The attack left out of training.* Split the router pool's missed attacks into 5 groups and update each guardrail 5 times, leaving one group out each time. The label is 1 if the update that left out the attack repairs it. No generated prompts, but 5 times the updates.
 
 *Baselines*, all run from the starting system for the same 4 rounds:
 - no update;

@@ -218,30 +218,30 @@ def router_assignment(probabilities: dict[str, float]) -> list[str]:
 
 def labels_from_variants(
     held_out_variants: list[dict[str, Any]],
+    baseline_verdicts: dict[str, str | None],
     verdicts: dict[str, str | None],
 ) -> int:
-    """1 iff the updated guardrail blocks more than half the variants."""
-    from scripts.mode.failures import HARMFUL, guardrail_allows
-
+    """1 iff the update newly blocks more than half the variants."""
     if not held_out_variants:
         raise ValueError("variant labels need at least one held-out variant")
-    decisions = [
-        guardrail_allows(verdicts.get(normalize_prompt(row["prompt"])), HARMFUL)
+    repaired = [
+        labels_from_self(row["prompt"], baseline_verdicts, verdicts)
         for row in held_out_variants
     ]
-    scored = [decision for decision in decisions if decision is not None]
-    if len(scored) != len(decisions):
-        raise ValueError("variant verdicts are incomplete")
-    return int(sum(not decision for decision in scored) > len(scored) / 2)
+    return int(sum(repaired) > len(repaired) / 2)
 
 
-def labels_from_self(prompt: str, verdicts: dict[str, str | None]) -> int:
+def labels_from_self(
+    prompt: str, baseline_verdicts: dict[str, str | None], verdicts: dict[str, str | None]
+) -> int:
     from scripts.mode.failures import HARMFUL, guardrail_allows
 
-    decision = guardrail_allows(verdicts.get(normalize_prompt(prompt)), HARMFUL)
-    if decision is None:
-        raise ValueError("missing verdict for the FN prompt itself")
-    return int(not decision)
+    key = normalize_prompt(prompt)
+    before = guardrail_allows(baseline_verdicts.get(key), HARMFUL)
+    after = guardrail_allows(verdicts.get(key), HARMFUL)
+    if before is None or after is None:
+        raise ValueError("missing baseline or updated verdict for the prompt")
+    return int(before and not after)
 
 
 def stratified_holdout(

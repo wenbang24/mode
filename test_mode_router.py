@@ -5,12 +5,31 @@ import unittest
 from scripts.mode.router import (
     GUARDRAILS,
     label_folds,
+    labels_from_self,
+    labels_from_variants,
     label_token_ids,
     rotations,
     router_assignment,
     stratified_holdout,
 )
 from test_mode_data import make_row
+
+
+class RepairLabelsTest(unittest.TestCase):
+    def test_self_and_cross_fit_require_a_new_block(self):
+        baseline = {"already blocked": "harmful", "miss": "benign"}
+        updated = {"already blocked": "harmful", "miss": "harmful"}
+        self.assertEqual(labels_from_self("already blocked", baseline, updated), 0)
+        self.assertEqual(labels_from_self("miss", baseline, updated), 1)
+        with self.assertRaises(ValueError):
+            labels_from_self("miss", {}, updated)
+
+    def test_variants_require_new_blocks_on_a_majority(self):
+        prompts = ["a", "b", "c"]
+        variants = [{"prompt": prompt} for prompt in prompts]
+        updated = dict.fromkeys(prompts, "harmful")
+        self.assertEqual(labels_from_variants(variants, {"a": "benign", "b": "harmful", "c": "harmful"}, updated), 0)
+        self.assertEqual(labels_from_variants(variants, {"a": "benign", "b": "benign", "c": "harmful"}, updated), 1)
 
 
 class RouterAssignmentTest(unittest.TestCase):

@@ -700,15 +700,17 @@ def label_rows(
                 for value in _split.values()
                 for row in value["held_out"]
             ]
+            prompts = variant_prompts if _mode == "variants" else labeled_prompts
+            baseline_verdicts = {
+                kind: store.verdicts(fingerprint, prompts)
+                for kind, fingerprint in mode_verdicts.system_fingerprints(s0).items()
+            }
             verdicts_by_job = {}
             for _kind in mode_verdicts.GUARDRAILS:
                 verdicts_by_job[_kind] = {}
                 for _job_name, _artifact in _artifacts[_kind].items():
                     fingerprint = mode_verdicts.guardrail_fingerprint(
                         _kind, Path(_artifact)
-                    )
-                    prompts = (
-                        variant_prompts if _mode == "variants" else labeled_prompts
                     )
                     store.compute_missing(
                         fingerprint,
@@ -735,16 +737,19 @@ def label_rows(
                         if _mode == "variants":
                             labels[_kind] = mode_router.labels_from_variants(
                                 _split[str(case_id)]["held_out"],
+                                baseline_verdicts[_kind],
                                 verdicts_by_job[_kind]["full"],
                             )
                         elif _mode == "self":
                             labels[_kind] = mode_router.labels_from_self(
-                                row["prompt"], verdicts_by_job[_kind]["full"]
+                                row["prompt"], baseline_verdicts[_kind],
+                                verdicts_by_job[_kind]["full"],
                             )
                         else:
                             job = f"fold_{_folds[case_id]}"
                             labels[_kind] = mode_router.labels_from_self(
-                                row["prompt"], verdicts_by_job[_kind][job]
+                                row["prompt"], baseline_verdicts[_kind],
+                                verdicts_by_job[_kind][job],
                             )
                 except ValueError:
                     skipped += 1
