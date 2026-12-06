@@ -544,7 +544,7 @@ def comparison(Path, json, mode_arms, mode_measures, mo, root):
 def upload(drive_control, fs, mo, root, mode_storage):
     _view = None
     if drive_control.value:
-        mode_storage.finish_step(root, {"artifact_root": str(root)}, fs, "MoDE")
+        mode_storage.finish_step(root, {"artifact_root": str(root)}, fs, "MoDE/rq1/frozen-experts")
         _view = mo.callout("Artifact root uploaded to Drive.", kind="success")
     _view
     return
