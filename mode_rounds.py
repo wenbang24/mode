@@ -551,7 +551,7 @@ def comparison(Path, json, mode_arms, mode_measures, mo, root):
                 mo.md("## Per-round system measures"),
                 mo.ui.table(rows),
                 mo.md("## Complementarity (held-out variants, multi − best single)"),
-                mo.ui.table(complement) if complement else mo.md("No multi-guardrail arms measured yet."),
+                mo.ui.table(complement) if complement else mo.md("No matched-pool complementarity scores yet."),
             ]
         )
     _view
