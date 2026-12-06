@@ -250,7 +250,7 @@ def experiment(Path, mode_data, mode_verdicts, read_cases, s0_control, splits_co
 @app.cell
 def router_paths(Path, WORKSPACE, mode_rounds, mode_verdicts, router_dir_control, s0):
     workspace = WORKSPACE / "artifacts/mode"
-    root = workspace / "router/majority"
+    root = workspace / "router-work/majority"
     root.mkdir(parents=True, exist_ok=True)
     store = mode_verdicts.VerdictStore(mode_rounds.verdicts_path(workspace))
     shared = mode_rounds.shared_dir(root, s0, "eprime")

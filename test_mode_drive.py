@@ -103,6 +103,36 @@ class _FakeMemoryFS:
 
 
 class FinishStepTest(unittest.TestCase):
+    def test_rq2_default_upload_excludes_working_files(self):
+        fs = _FakeMemoryFS()
+        with tempfile.TemporaryDirectory() as temporary:
+            workspace = Path(temporary)
+            _, paths = mode_router.router_paths.run(
+                Path=Path, WORKSPACE=workspace,
+                mode_rounds=SimpleNamespace(
+                    verdicts_path=lambda workspace: workspace / "verdicts.jsonl",
+                    shared_dir=lambda root, *_: root / "shared",
+                ),
+                mode_verdicts=SimpleNamespace(VerdictStore=lambda path: path),
+                router_dir_control=SimpleNamespace(value=workspace / "artifacts/mode/router/majority"),
+                s0={},
+            )
+            root, output = paths["root"], paths["router_dir"]
+            for name in ("piguard_cache/bundle.json", "updates/piguard/fold/version/best_model.pth"):
+                artifact = root / name
+                artifact.parent.mkdir(parents=True, exist_ok=True)
+                artifact.write_bytes(b"working file")
+            storage.write_json(output / "done.json", {"primary_vote": "majority"})
+            (output / "rows-cross_fit.jsonl").write_bytes(b"labels")
+            mode_router.upload.run(
+                drive_control=SimpleNamespace(value=True), fs=fs, mo=mo,
+                router_dir=output, mode_storage=storage, json=json,
+                mode_failures=failures,
+            )
+            self.assertEqual(set(fs.files), {
+                "MoDE/rq2/majority/done.json", "MoDE/rq2/majority/rows-cross_fit.jsonl",
+            })
+
     def test_rq2_upload_rejects_legacy_or_veto_completion(self):
         fs = _FakeMemoryFS()
         destination = "MoDE/rq2/majority/rows-cross_fit.jsonl"
