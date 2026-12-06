@@ -1,6 +1,5 @@
 """Offline tests for scripts/mode/router.py assignment rules and splits."""
 
-import hashlib
 import json
 from pathlib import Path
 import tempfile
@@ -11,7 +10,7 @@ from unittest.mock import Mock
 import marimo as mo
 import mode_router as notebook
 
-from scripts.mode import failures, storage
+from scripts.mode import router, storage
 
 from scripts.mode.router import (
     GUARDRAILS,
@@ -37,7 +36,7 @@ class RepairLabelsTest(unittest.TestCase):
             current = {"split": {"fn": {"update": [], "held_out": [attacked]}}}
             split = shared / "eprime_split.json"
             storage.write_json(split, previous)
-            old_digest = hashlib.sha256(split.read_bytes()).hexdigest()
+            old_provenance = router.eprime_provenance(split.read_bytes())
             storage.write_json(split, current)
             fingerprint = Mock(side_effect=RuntimeError("reached current split labeling"))
             values = {
@@ -55,13 +54,13 @@ class RepairLabelsTest(unittest.TestCase):
             }
             manifest = root / "artifacts-variants.json"
             kwargs = {name: values[name] for name in notebook.label_rows.refs if name in values}
-            for digest in (None, old_digest):
-                with self.subTest(digest=digest):
-                    storage.write_json(manifest, {"artifacts": {}, "eprime_split_sha256": digest})
+            for provenance in (None, old_provenance):
+                with self.subTest(provenance=provenance):
+                    storage.write_json(manifest, {"artifacts": {}, "provenance": provenance})
                     self.assertEqual(notebook.label_rows.run(**kwargs)[1]["counts"], {})
             fingerprint.assert_not_called()
             storage.write_json(manifest, {
-                "artifacts": {}, "eprime_split_sha256": hashlib.sha256(split.read_bytes()).hexdigest(),
+                "artifacts": {}, "provenance": router.eprime_provenance(split.read_bytes()),
             })
             with self.assertRaisesRegex(RuntimeError, "reached current split labeling"):
                 notebook.label_rows.run(**kwargs)
@@ -87,8 +86,10 @@ class RepairLabelsTest(unittest.TestCase):
             data = root / "data-cross_fit"
             data.mkdir()
             (data / "train.jsonl").touch()
+            split = root / "eprime_split.json"
+            storage.write_json(split, {"split": {}})
             download_base = Mock()
-            for marker in (None, {"primary_vote": "veto"}):
+            for marker in (None, {**router.eprime_provenance(split.read_bytes()), "primary_vote": "veto"}):
                 with self.subTest(marker=marker):
                     if marker:
                         storage.write_json(data / "provenance.json", marker)
@@ -96,11 +97,39 @@ class RepairLabelsTest(unittest.TestCase):
                         Path=Path, device_control=SimpleNamespace(value="cpu"),
                         download_base=download_base, fixed_mode_control=SimpleNamespace(value="cross_fit"),
                         hf_cache_control=SimpleNamespace(value=root), json=json,
-                        mode_failures=failures, mode_router=Mock(), mo=mo, router_dir=root,
+                        mode_router=router, mo=mo, router_dir=root, shared=root,
                         train_button=SimpleNamespace(value=True), write_json=storage.write_json,
                     )
                     self.assertEqual(result["summary"], {})
             download_base.assert_not_called()
+
+    def test_training_rejects_majority_labels_from_another_eprime_split(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            data = root / "data-cross_fit"
+            data.mkdir()
+            (data / "train.jsonl").touch()
+            split = root / "eprime_split.json"
+            storage.write_json(split, {"split": {"old": {}}})
+            marker = data / "provenance.json"
+            storage.write_json(marker, router.eprime_provenance(split.read_bytes()))
+            storage.write_json(split, {"split": {"current": {}}})
+            download_base = Mock(side_effect=RuntimeError("reached training"))
+            values = {
+                **notebook.imports.run(__file__=notebook.__file__)[1],
+                "device_control": SimpleNamespace(value="cpu"),
+                "download_base": download_base,
+                "fixed_mode_control": SimpleNamespace(value="cross_fit"),
+                "hf_cache_control": SimpleNamespace(value=root),
+                "router_dir": root, "shared": root,
+                "train_button": SimpleNamespace(value=True),
+            }
+            kwargs = {name: values[name] for name in notebook.train_router_cell.refs if name in values}
+            self.assertEqual(notebook.train_router_cell.run(**kwargs)[1]["summary"], {})
+            download_base.assert_not_called()
+            storage.write_json(marker, router.eprime_provenance(split.read_bytes()))
+            with self.assertRaisesRegex(RuntimeError, "reached training"):
+                notebook.train_router_cell.run(**kwargs)
 
 
 class RouterAssignmentTest(unittest.TestCase):

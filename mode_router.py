@@ -43,7 +43,6 @@ def title(mo):
 
 @app.cell
 def imports():
-    import hashlib
     import json
     import os
     from pathlib import Path
@@ -88,7 +87,6 @@ def imports():
         Path,
         bundle_tune_rows,
         download_base,
-        hashlib,
         json,
         local_server,
         mo,
@@ -398,7 +396,6 @@ def updates_step(
     device_control,
     fixed_mode_control,
     ga_batch_control,
-    hashlib,
     json,
     local_server,
     mode_guardagent,
@@ -576,7 +573,7 @@ def updates_step(
                 router_dir / f"artifacts-{_mode}.json",
                 {
                     "mode": _mode, "artifacts": artifacts,
-                    "eprime_split_sha256": hashlib.sha256(_split_bytes).hexdigest(),
+                    "provenance": mode_router.eprime_provenance(_split_bytes),
                 },
             )
     return artifacts, pending
@@ -647,10 +644,8 @@ def label_rows(
     batch_control,
     device_control,
     fixed_mode_control,
-    hashlib,
     json,
     label_button,
-    mode_failures,
     mode_guardagent,
     mode_replay,
     mode_router,
@@ -675,9 +670,10 @@ def label_rows(
         _split_path = shared / "eprime_split.json"
         _manifest = json.loads(artifacts_path.read_bytes()) if artifacts_path.is_file() else None
         _split_bytes = _split_path.read_bytes() if _split_path.is_file() else None
+        _provenance = mode_router.eprime_provenance(_split_bytes) if _split_bytes is not None else None
         if _manifest is None or _split_bytes is None:
             _view = mo.callout("Run the S′₁ updates first.", kind="warn")
-        elif _manifest.get("eprime_split_sha256") != hashlib.sha256(_split_bytes).hexdigest():
+        elif _manifest.get("provenance") != _provenance:
             _view = mo.callout("Run the S′₁ updates for the current E′ split before labeling.", kind="warn")
         else:
             _artifacts = _manifest["artifacts"]
@@ -779,7 +775,7 @@ def label_rows(
             )
             write_json(
                 router_dir / f"data-{_mode}" / "provenance.json",
-                {"primary_vote": mode_failures.PRIMARY_VOTE},
+                _provenance,
             )
             counts["skipped"] = skipped
             counts["labeled"] = len(_rows)
@@ -801,10 +797,10 @@ def train_router_cell(
     fixed_mode_control,
     hf_cache_control,
     json,
-    mode_failures,
     mode_router,
     mo,
     router_dir,
+    shared,
     train_button,
     write_json,
 ):
@@ -812,12 +808,18 @@ def train_router_cell(
     if train_button.value:
         _mode = fixed_mode_control.value
         data_dir = router_dir / f"data-{_mode}"
+        _split_path = shared / "eprime_split.json"
+        _marker = data_dir / "provenance.json"
+        _provenance = (
+            mode_router.eprime_provenance(_split_path.read_bytes())
+            if _split_path.is_file() else None
+        )
         if not (data_dir / "train.jsonl").exists():
             _view = mo.callout("Run the labeling step first.", kind="warn")
-        elif not (data_dir / "provenance.json").is_file() or json.loads(
-            (data_dir / "provenance.json").read_text(encoding="utf-8")
-        ).get("primary_vote") != mode_failures.PRIMARY_VOTE:
-            _view = mo.callout("Rebuild the labels with majority voting before training.", kind="warn")
+        elif _provenance is None or not _marker.is_file() or json.loads(
+            _marker.read_bytes()
+        ) != _provenance:
+            _view = mo.callout("Rebuild the labels for the current majority-vote E′ split before training.", kind="warn")
         else:
             base_dir = download_base(Path(hf_cache_control.value).expanduser())
             summary = mode_router.train_router(
@@ -838,7 +840,7 @@ def train_router_cell(
                 router_dir / "done.json",
                 {
                     "mode": _mode, "checkpoint": str(canonical),
-                    "primary_vote": mode_failures.PRIMARY_VOTE,
+                    **_provenance,
                 },
             )
             _view = mo.callout(

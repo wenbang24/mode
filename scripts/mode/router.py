@@ -9,12 +9,14 @@ Heavy deps are imported lazily inside the functions that need them.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import shutil
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
+from scripts.mode.failures import PRIMARY_VOTE
 from scripts.mode.verdicts import GUARDRAILS
 from scripts.training_cases import normalize_prompt
 from scripts.mode.storage import append_jsonl, read_jsonl, write_json
@@ -214,6 +216,13 @@ def router_assignment(probabilities: dict[str, float]) -> list[str]:
     if selected:
         return selected
     return [max(GUARDRAILS, key=probabilities.__getitem__)]
+
+
+def eprime_provenance(split_bytes: bytes) -> dict[str, str]:
+    return {
+        "primary_vote": PRIMARY_VOTE,
+        "eprime_split_sha256": hashlib.sha256(split_bytes).hexdigest(),
+    }
 
 
 def labels_from_variants(
