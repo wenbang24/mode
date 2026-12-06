@@ -43,6 +43,7 @@ def title(mo):
 
 @app.cell
 def imports():
+    import hashlib
     import json
     import os
     from pathlib import Path
@@ -87,6 +88,7 @@ def imports():
         Path,
         bundle_tune_rows,
         download_base,
+        hashlib,
         json,
         local_server,
         mo,
@@ -396,6 +398,7 @@ def updates_step(
     device_control,
     fixed_mode_control,
     ga_batch_control,
+    hashlib,
     json,
     local_server,
     mode_guardagent,
@@ -444,7 +447,8 @@ def updates_step(
             _view = mo.callout("Run the E′ step first.", kind="warn")
             _split_path = None
         if _split_path is not None:
-            _split = json.loads(_split_path.read_text(encoding="utf-8"))["split"]
+            _split_bytes = _split_path.read_bytes()
+            _split = json.loads(_split_bytes)["split"]
             _fn_by_id = {
                 row["case_id"]: row
                 for row in splits["eprime"]
@@ -570,7 +574,10 @@ def updates_step(
                         pending.append(_artifact)
             write_json(
                 router_dir / f"artifacts-{_mode}.json",
-                {"mode": _mode, "artifacts": artifacts},
+                {
+                    "mode": _mode, "artifacts": artifacts,
+                    "eprime_split_sha256": hashlib.sha256(_split_bytes).hexdigest(),
+                },
             )
     return artifacts, pending
 
@@ -640,6 +647,7 @@ def label_rows(
     batch_control,
     device_control,
     fixed_mode_control,
+    hashlib,
     json,
     label_button,
     mode_failures,
@@ -665,13 +673,15 @@ def label_rows(
         _mode = fixed_mode_control.value
         artifacts_path = router_dir / f"artifacts-{_mode}.json"
         _split_path = shared / "eprime_split.json"
-        if not artifacts_path.exists() or not _split_path.exists():
+        _manifest = json.loads(artifacts_path.read_bytes()) if artifacts_path.is_file() else None
+        _split_bytes = _split_path.read_bytes() if _split_path.is_file() else None
+        if _manifest is None or _split_bytes is None:
             _view = mo.callout("Run the S′₁ updates first.", kind="warn")
+        elif _manifest.get("eprime_split_sha256") != hashlib.sha256(_split_bytes).hexdigest():
+            _view = mo.callout("Run the S′₁ updates for the current E′ split before labeling.", kind="warn")
         else:
-            _artifacts = json.loads(artifacts_path.read_text(encoding="utf-8"))[
-                "artifacts"
-            ]
-            _split = json.loads(_split_path.read_text(encoding="utf-8"))["split"]
+            _artifacts = _manifest["artifacts"]
+            _split = json.loads(_split_bytes)["split"]
             _fn_by_id = {
                 row["case_id"]: row
                 for row in splits["eprime"]

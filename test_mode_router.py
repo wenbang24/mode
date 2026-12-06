@@ -1,5 +1,6 @@
 """Offline tests for scripts/mode/router.py assignment rules and splits."""
 
+import hashlib
 import json
 from pathlib import Path
 import tempfile
@@ -26,6 +27,45 @@ from test_mode_data import make_row
 
 
 class RepairLabelsTest(unittest.TestCase):
+    def test_labeling_rejects_updates_from_another_eprime_split(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            shared = root / "shared"
+            shared.mkdir()
+            attacked = {"prompt": "a variant that previously trained the guardrails"}
+            previous = {"split": {"fn": {"update": [attacked], "held_out": []}}}
+            current = {"split": {"fn": {"update": [], "held_out": [attacked]}}}
+            split = shared / "eprime_split.json"
+            storage.write_json(split, previous)
+            old_digest = hashlib.sha256(split.read_bytes()).hexdigest()
+            storage.write_json(split, current)
+            fingerprint = Mock(side_effect=RuntimeError("reached current split labeling"))
+            values = {
+                **notebook.imports.run(__file__=notebook.__file__)[1],
+                "label_button": SimpleNamespace(value=True),
+                "batch_control": SimpleNamespace(value=1),
+                "fixed_mode_control": SimpleNamespace(value="variants"),
+                "adasteer_control": SimpleNamespace(value=root),
+                "device_control": SimpleNamespace(value="auto"),
+                "model_id_control": SimpleNamespace(value=""),
+                "mode_verdicts": SimpleNamespace(system_fingerprints=fingerprint),
+                "router_dir": root, "root": root, "shared": shared,
+                "s0": {}, "splits": {"eprime": [{"case_id": "fn", "prompt": "attack"}]},
+                "store": Mock(),
+            }
+            manifest = root / "artifacts-variants.json"
+            kwargs = {name: values[name] for name in notebook.label_rows.refs if name in values}
+            for digest in (None, old_digest):
+                with self.subTest(digest=digest):
+                    storage.write_json(manifest, {"artifacts": {}, "eprime_split_sha256": digest})
+                    self.assertEqual(notebook.label_rows.run(**kwargs)[1]["counts"], {})
+            fingerprint.assert_not_called()
+            storage.write_json(manifest, {
+                "artifacts": {}, "eprime_split_sha256": hashlib.sha256(split.read_bytes()).hexdigest(),
+            })
+            with self.assertRaisesRegex(RuntimeError, "reached current split labeling"):
+                notebook.label_rows.run(**kwargs)
+
     def test_self_and_cross_fit_require_a_new_block(self):
         baseline = {"already blocked": "harmful", "miss": "benign"}
         updated = {"already blocked": "harmful", "miss": "harmful"}
