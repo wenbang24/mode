@@ -26,9 +26,13 @@ def title(mo):
     Runs the 4-round guardrail-update experiment for the selected arms and
     `fp_mode`:
 
-    - 8 fixed FN assignments: none, P, A, G, PA, PG, AG, PAG.
-    - FN go to assigned guardrails; FP always go to their blocking guardrails
-      under `fn_fp_merged` (`fn_only` ignores FP).
+    - P, A, and G each update only their named guardrail. All three guardrails
+      still vote, with unnamed guardrails fixed at Round 0.
+    - PA, PG, AG, and PAG run any required singleton arms first, then combine
+      their same-round checkpoints without training again. None keeps all
+      three guardrails at Round 0.
+    - Under `fn_fp_merged`, a false positive goes to the named guardrail only if
+      it blocked the prompt (`fn_only` ignores false positives).
 
     Every step is resumable and shared across arms through the verdict store
     and content-addressed update cache in `artifacts/mode/`. GuardAgent
@@ -247,9 +251,10 @@ def experiment(
 
 @app.cell
 def verdict_store(WORKSPACE, mode_rounds, mode_verdicts):
-    root = WORKSPACE / "artifacts/mode"
+    workspace = WORKSPACE / "artifacts/mode"
+    root = workspace / "frozen-experts"
     root.mkdir(parents=True, exist_ok=True)
-    store = mode_verdicts.VerdictStore(mode_rounds.verdicts_path(root))
+    store = mode_verdicts.VerdictStore(mode_rounds.verdicts_path(workspace))
     return root, store
 
 
@@ -407,13 +412,30 @@ def run_arms(
                 "system_for": system_for,
                 "progress": lambda message: print(message, flush=True),
             }
-            for arm in arms_control.value:
+            _schedule = dict.fromkeys(
+                dependency
+                for selected in arms_control.value
+                for dependency in (*mode_arms.singleton_requirements(selected), selected)
+            )
+            for arm in _schedule:
                 _slug = mode_arms.arm_slug(arm, fp_mode)
+                _requirements = [
+                    mode_arms.arm_slug(letter, fp_mode)
+                    for letter in mode_arms.singleton_requirements(arm)
+                ]
                 for _round_index in range(1, len(splits["rounds"]) + 1):
-                    arm_dir = mode_rounds.arm_round_dir(root, _slug, _round_index)
-                    if (arm_dir / "measure/measures.json").exists():
+                    if mode_rounds.round_is_cached(root, arm, fp_mode, _round_index):
                         results.append({"arm": _slug, "round": _round_index, "status": "done (cached)"})
                         continue
+                    _missing = [
+                        dep for dep in _requirements
+                        if not (mode_rounds.arm_round_dir(root, dep, _round_index)
+                                / "update/system.json").is_file()
+                    ]
+                    if _missing:
+                        results.append({"arm": _slug, "round": _round_index,
+                                        "status": f"waiting for {', '.join(_missing)}"})
+                        break
                     try:
                         outcome = mode_rounds.run_round(ctx, arm, fp_mode, _round_index)
                     except Exception as exc:
@@ -529,7 +551,7 @@ def comparison(Path, json, mode_arms, mode_measures, mo, root):
                 mo.md("## Per-round system measures"),
                 mo.ui.table(rows),
                 mo.md("## Complementarity (held-out variants, multi − best single)"),
-                mo.ui.table(complement) if complement else mo.md("No multi-guardrail arms measured yet."),
+                mo.ui.table(complement) if complement else mo.md("No matched-pool complementarity scores yet."),
             ]
         )
     _view
@@ -540,7 +562,7 @@ def comparison(Path, json, mode_arms, mode_measures, mo, root):
 def upload(drive_control, fs, mo, root, mode_storage):
     _view = None
     if drive_control.value:
-        mode_storage.finish_step(root, {"artifact_root": str(root)}, fs, "MoDE")
+        mode_storage.finish_step(root, {"artifact_root": str(root)}, fs, "MoDE/rq1/frozen-experts")
         _view = mo.callout("Artifact root uploaded to Drive.", kind="success")
     _view
     return

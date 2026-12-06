@@ -150,34 +150,21 @@ def round_measures(
 
 def complementarity_rows(arm_measures: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
     """(1 - held-out-variant ASR) of multi-guardrail arms minus the best
-    contained single guardrail, same round and fp_mode.
+    contained single guardrail, scored on the same prompts.
 
     ``arm_measures`` keys are "ARM-fp_mode-round" -> system measures dict.
     """
-    singles = {"P", "A", "G"}
     multi = {"PA", "PG", "AG", "PAG"}
     rows = []
     for slug, measures in arm_measures.items():
         arm, fp_mode, round_index = slug.rsplit("-", 2)
         if arm not in multi:
             continue
-        value = measures.get("asr_heldout_variants", {}).get("value")
-        if value is None:
+        matched = measures.get("complementarity_asr") or {}
+        if any(matched.get(code) is None for code in ("multi", *arm)):
             continue
-        success = 1.0 - value
-        best_single = None
-        for code in arm:
-            key = f"{code}-{fp_mode}-{round_index}"
-            single = arm_measures.get(key, {}).get("asr_heldout_variants", {}).get(
-                "value"
-            )
-            if single is None:
-                continue
-            single_success = 1.0 - single
-            if best_single is None or single_success > best_single:
-                best_single = single_success
-        if best_single is None:
-            continue
+        success = 1.0 - matched["multi"]
+        best_single = 1.0 - min(matched[code] for code in arm)
         rows.append(
             {
                 "arm": arm,

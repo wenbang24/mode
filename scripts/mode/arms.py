@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import random
+from collections.abc import Callable, Iterable
 from itertools import product
 from typing import Any
 
@@ -40,6 +41,30 @@ def fixed_assignment(arm: str, fn_keys: list[str]) -> dict[str, list[str]]:
     if arm not in ASSIGNMENTS:
         raise ValueError(f"{arm!r} is not a fixed assignment arm")
     return {key: list(ASSIGNMENTS[arm]) for key in fn_keys}
+
+
+def singleton_requirements(arm: str) -> tuple[str, ...]:
+    experts = ASSIGNMENTS.get(arm, ())
+    return tuple(letter for letter, kind in SHORT.items() if kind in experts) if len(experts) > 1 else ()
+
+
+def fixed_system(
+    arm: str, s0: dict[str, str], singleton: Callable[[str], dict[str, str]]
+) -> dict[str, str]:
+    return {
+        kind: singleton(letter)[kind] if kind in ASSIGNMENTS[arm] else s0[kind]
+        for letter, kind in SHORT.items()
+        if kind in s0
+    }
+
+
+def fixed_update_fps(arm: str, entries: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
+    active = ASSIGNMENTS[arm] if arm in ASSIGNMENTS else GUARDRAILS
+    return [
+        {**entry, "blocking": blockers}
+        for entry in entries
+        if (blockers := [kind for kind in entry.get("blocking", ()) if kind in active])
+    ]
 
 
 def random_assignment(

@@ -221,13 +221,13 @@ After round 4 we also report ASR and the false-block rate on Aegis test.
 
 = RQ1: which guardrails to update <sec-rq1>
 
-There are 8 assignments: none, PIGuard, AdaSteer, GuardAgent, PIGuard + AdaSteer, PIGuard + GuardAgent, AdaSteer + GuardAgent, and all three. Each one starts from a copy of the starting system and runs its own 4 rounds. In every round, each guardrail in the assignment is trained on the round's whole update share, with the replay set for balance; the other guardrails get no missed attacks. False blocks follow the option chosen in @sec-update.
+There are eight systems: none, PIGuard, AdaSteer, GuardAgent, PIGuard + AdaSteer, PIGuard + GuardAgent, AdaSteer + GuardAgent, and all three. All three guardrails vote in every system. Each singleton updates only its named guardrail and keeps both other guardrails at their Round 0 checkpoints and cutoffs. If false blocks are included, only those blocked by the named guardrail can update it. The none system keeps all three at Round 0.
 
-All 8 runs share round 1's failure set. From round 2 on, each run has its own, because its guardrails differ.
+The three singleton runs share Round 1's failure set. From Round 2 on, each singleton finds failures using its own updated guardrail and the other two Round 0 guardrails. Evaluate the combinations by taking each named guardrail's checkpoint from its singleton at the same round, with any unnamed guardrail still at Round 0. Do not train the combined systems.
 
-*Complementarity.* For an assignment with two or three guardrails, the extra coverage is its repair of held-out missed attacks (1 − ASR on held-out variants) minus that of the best single guardrail it contains. Positive extra coverage means the guardrails fix different attacks, so updating them together buys protection that neither gives alone.
+*Complementarity.* For a system with two or three updated guardrails, pool the constituent singletons' held-out variants for that round and remove any prompt used to train a constituent through that round. On this same pool, compare the combined system's repair (1 − ASR) to that of its best constituent singleton. Positive extra coverage means combining the checkpoints catches attacks that the best singleton misses.
 
-Round 1 shows what a single round of updates repairs and breaks. Rounds 2–4 show whether repair and regression build up. Each guardrail appears in 4 of the 7 non-empty assignments, so RQ1 needs 16 updates per guardrail, 48 in total.
+Round 1 shows what a single round of updates repairs and breaks. Rounds 2–4 show whether repair and regression build up. RQ1 runs at most four updates per guardrail, twelve in total.
 
 = RQ2: routing the updates <sec-rq2>
 

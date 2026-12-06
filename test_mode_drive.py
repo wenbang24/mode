@@ -4,7 +4,12 @@ import importlib.util
 from pathlib import Path
 import tempfile
 import unittest
+from types import SimpleNamespace
 
+import marimo as mo
+import mode_rounds
+
+from scripts.mode import storage
 from scripts.mode.storage import drive_put_file, finish_step
 
 
@@ -96,6 +101,23 @@ class _FakeMemoryFS:
 
 
 class FinishStepTest(unittest.TestCase):
+    def test_rq1_notebook_upload_preserves_legacy_files(self):
+        fs = _FakeMemoryFS()
+        report = "arms/P-fn_only/round_1/measure/measures.json"
+        legacy = f"MoDE/{report}"
+        fs.files[legacy] = b"legacy"
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            path = root / report
+            path.parent.mkdir(parents=True)
+            path.write_bytes(b"frozen")
+            mode_rounds.upload.run(
+                drive_control=SimpleNamespace(value=True), fs=fs, mo=mo,
+                root=root, mode_storage=storage,
+            )
+        self.assertEqual(fs.files[legacy], b"legacy")
+        self.assertEqual(fs.files[f"MoDE/rq1/frozen-experts/{report}"], b"frozen")
+
     def test_finish_step_uploads_done_marker_last_and_skips_checkpoints(self):
         if importlib.util.find_spec("fsspec"):
             import fsspec

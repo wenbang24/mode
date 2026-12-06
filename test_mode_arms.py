@@ -2,15 +2,21 @@
 
 import unittest
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import marimo as mo
 import mode_rounds
 
+from scripts.mode import arms, rounds
 from scripts.mode.arms import (
     ARMS,
     ASSIGNMENTS,
     arm_slug,
     fixed_assignment,
+    fixed_system,
+    fixed_update_fps,
     random_assignment,
 )
 from scripts.mode.replay import dedupe_rows, update_sets
@@ -31,6 +37,51 @@ class ArmAssignmentTest(unittest.TestCase):
             ASSIGNMENTS=ASSIGNMENTS, WORKSPACE=Path.cwd(), mo=mo
         )
         self.assertEqual(defs["arms_control"].value, ["none", "P", "A", "G", "PA", "PG", "AG", "PAG"])
+
+    def test_notebook_schedules_singletons_before_selected_compositions(self):
+        for selected, approvals, expected in (
+            (["PA", "P"], [], ["P", "A", "PA"]),
+            (["PG"], ["candidate"], ["P", "G"]),
+        ):
+            with self.subTest(selected=selected), TemporaryDirectory() as temp:
+                root = Path(temp)
+
+                def run_round(ctx, arm, fp_mode, index):
+                    if arm == "G":
+                        return {"status": "pending_approvals", "pending_approvals": approvals}
+                    checkpoint = rounds.arm_round_dir(root, arm_slug(arm, fp_mode), index) / "update/system.json"
+                    checkpoint.parent.mkdir(parents=True)
+                    checkpoint.write_text("{}")
+                    return {"status": "done"}
+
+                controls = {
+                    "arms_control": selected, "device_control": "auto",
+                    "fp_mode_control": "fn_only", "run_button": True,
+                    "server_settings": {"model": "generator", "port": 8000},
+                }
+                with (
+                    patch.object(rounds, "make_updaters"),
+                    patch.object(rounds, "run_round", side_effect=run_round) as run,
+                ):
+                    _, defs = mode_rounds.run_arms.run(
+                        **{name: SimpleNamespace(value=value) for name, value in controls.items()},
+                        **{name: SimpleNamespace(value=".") for name in (
+                            "adasteer_control", "model_id_control", "upstream_control", "validation_control"
+                        )},
+                        **{name: SimpleNamespace(value=1) for name in (
+                            "batch_control", "ga_batch_control", "timeout_control", "workers_control"
+                        )},
+                        GENERATION_SYSTEM_PROMPT="", HARM_SYSTEM_PROMPT="",
+                        Path=Path, aegis_test=[], aegis_validation=[], bundle_tune_rows=Mock(),
+                        json=Mock(), local_server=Mock(), mode_arms=arms, mode_rounds=rounds,
+                        mode_runtime=Mock(), mode_verdicts=Mock(), mo=mo, normalize_endpoint=str,
+                        os=Mock(), positive_timeout=float, request_json=Mock(), root=root,
+                        s0={"adasteer": "s0"}, splits={"rounds": [[]]}, store=None, verify_bundle=Mock(),
+                    )
+                self.assertEqual([call.args[1] for call in run.call_args_list], expected)
+                self.assertEqual(defs["pending"], approvals)
+                if approvals:
+                    self.assertEqual(defs["results"][-1]["status"], "waiting for G-fn_only")
 
     def test_arm_order(self):
         self.assertEqual(
@@ -55,6 +106,28 @@ class ArmAssignmentTest(unittest.TestCase):
         self.assertNotEqual(assignment, other)
         with self.assertRaises(ValueError):
             random_assignment(self.keys, len(self.keys) * 3 + 1, 1)
+
+    def test_fixed_system_combines_only_named_checkpoints(self):
+        s0 = dict(piguard="p0", adasteer="a0", guardagent="g0-approved")
+        checkpoints = {
+            "P": dict(piguard="p1", adasteer="old-a", guardagent="old-g"),
+            "A": dict(piguard="old-p", adasteer="a1", guardagent="old-g"),
+            "G": dict(piguard="old-p", adasteer="old-a", guardagent="g1"),
+        }
+        for arm, expected in {
+            "P": ("p1", "a0", "g0-approved"),
+            "A": ("p0", "a1", "g0-approved"),
+            "PA": ("p1", "a1", "g0-approved"),
+            "PG": ("p1", "a0", "g1"),
+            "AG": ("p0", "a1", "g1"),
+            "PAG": ("p1", "a1", "g1"),
+            "none": ("p0", "a0", "g0-approved"),
+        }.items():
+            with self.subTest(arm=arm):
+                self.assertEqual(
+                    fixed_system(arm, s0, checkpoints.__getitem__),
+                    dict(zip(s0, expected)),
+                )
 
 
 class UpdateSetsTest(unittest.TestCase):
@@ -105,6 +178,17 @@ class UpdateSetsTest(unittest.TestCase):
         # Under fn_only the none arm updates nothing.
         sets = update_sets(assignment, self.fn_rows, self.fp, {}, "fn_only")
         self.assertFalse(any(plan["update"] for plan in sets.values()))
+
+    def test_fixed_plan_filters_unnamed_blockers_before_updates(self):
+        entries = [{**self.fp[0], "blocking": ["piguard", "guardagent"]}]
+        self.assertEqual(fixed_update_fps("none", entries), [])
+        self.assertEqual(fixed_update_fps("A", entries), [])
+        sets = update_sets(
+            {}, self.fn_rows, fixed_update_fps("P", entries), {}, "fn_fp_merged"
+        )
+        self.assertEqual(sets["piguard"]["train_rows"], [self.fp_row])
+        self.assertFalse(sets["guardagent"]["update"])
+        self.assertEqual(entries[0]["blocking"], ["piguard", "guardagent"])
 
     def test_dedupe_by_normalized_prompt(self):
         dup = make_row("fn-dup", 4, "  SHARED   attack ", "harmful")

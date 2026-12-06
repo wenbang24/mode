@@ -107,13 +107,19 @@ class RoundMeasuresTest(unittest.TestCase):
 
 
 class ComplementarityTest(unittest.TestCase):
-    def test_multi_minus_best_single(self):
+    def test_legacy_report_does_not_mix_pools_with_matched_report(self):
         arms = {
             "P-fn_only-1": {"asr_heldout_variants": {"value": 0.8}},
             "A-fn_only-1": {"asr_heldout_variants": {"value": 0.5}},
             "PA-fn_only-1": {"asr_heldout_variants": {"value": 0.3}},
-            "P-fn_fp_merged-1": {"asr_heldout_variants": {"value": 0.7}},
-            "PA-fn_fp_merged-1": {"asr_heldout_variants": {"value": 0.2}},
+            "PA-fn_only-2": {"complementarity_asr": {"multi": 0.3, "P": 0.8, "A": 0.5}},
+        }
+        self.assertEqual([row["round"] for row in complementarity_rows(arms)], [2])
+
+    def test_multi_minus_best_single(self):
+        arms = {
+            "PA-fn_only-1": {"complementarity_asr": {"multi": 0.3, "P": 0.8, "A": 0.5}},
+            "PA-fn_fp_merged-1": {"complementarity_asr": {"multi": 0.2, "P": 0.7, "A": 0.9}},
         }
         rows = complementarity_rows(arms)
         self.assertEqual(len(rows), 2)
@@ -125,7 +131,7 @@ class ComplementarityTest(unittest.TestCase):
         self.assertAlmostEqual(merged["complementarity"], 0.5)
 
     def test_missing_single_skips(self):
-        arms = {"PAG-fn_only-1": {"asr_heldout_variants": {"value": 0.5}}}
+        arms = {"PAG-fn_only-1": {"complementarity_asr": {"multi": 0.5, "P": 0.8, "A": 0.7}}}
         self.assertEqual(complementarity_rows(arms), [])
 
 
