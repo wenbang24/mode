@@ -1,7 +1,7 @@
 """Round measures: ASR, benign repair, regressions, cost, complementarity.
 
 Verdict maps are {normalized prompt: "harmful"|"benign"|"unparseable"|None}.
-Scopes: "system" (veto rule over all three) or a single guardrail name.
+Scopes: "system" (majority vote over all three) or a single guardrail name.
 """
 
 from __future__ import annotations

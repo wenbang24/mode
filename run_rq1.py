@@ -12,7 +12,7 @@ from scripts.mode.variants import GENERATION_SYSTEM_PROMPT, HARM_SYSTEM_PROMPT, 
 
 W = Path("/workspace/mode")
 workspace = W / "artifacts/mode"
-root = workspace / "frozen-experts"
+root = workspace / "frozen-experts" / "majority"
 FP_MODE = "fn_only"
 BATCH = int(os.environ.get("RQ1_BATCH", "8"))
 MAX_ROUND = int(os.environ.get("RQ1_MAX_ROUND", "4"))

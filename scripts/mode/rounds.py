@@ -26,7 +26,7 @@ from scripts.mode.arms import (
 from scripts.mode.failures import (
     HARMFUL,
     failure_set,
-    guardrail_allows,
+    system_allows,
 )
 from scripts.mode.measures import asr, round_measures
 from scripts.mode.updates import run_cached_update
@@ -183,7 +183,7 @@ def keep_missed_variants(
     tag: str,
     keep: int = 10,
 ) -> dict[str, list[dict[str, Any]]]:
-    """Per FN, the first ``keep`` generated prompts all three guardrails miss."""
+    """Per FN, the first ``keep`` generated prompts the system misses."""
     by_fn: dict[str, list[dict[str, Any]]] = defaultdict(list)
     prefix = f"{tag}:"
     for row in sorted(passing_rows, key=lambda item: item["request_index"]):
@@ -203,10 +203,7 @@ def keep_missed_variants(
                 kind: verdicts_by_guardrail.get(kind, {}).get(key)
                 for kind in GUARDRAILS
             }
-            if all(
-                guardrail_allows(verdict, HARMFUL) is True
-                for verdict in verdicts.values()
-            ):
+            if system_allows(verdicts, HARMFUL) is True:
                 rows.append(variant_case(generated, fn))
         kept[fn["case_id"]] = rows
     return kept

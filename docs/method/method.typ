@@ -19,7 +19,7 @@
 
 Production LLM applications put several safeguards around the model instead of relying on one. The safeguards check different stages, such as the input, the response or a tool call, and any one of them can stop the request. OpenAI's Agents SDK runs input, output and tool guardrails whose tripwires each halt execution on their own [1]. Amazon Bedrock Guardrails combines content filters, denied topics and sensitive-information filters, and any of them can block or replace a response [2]. NVIDIA NeMo Guardrails runs programmable input and output rails that block independently [3, 4]. The Swiss Cheese Model for AI safety gives the reason for overlapping layers: each layer has its own blind spots [5]. We call this the *veto rule*: if any guardrail rejects a prompt, the prompt is blocked.
 
-An attack that gets past every guardrail shows a gap none of them covers, and the maintainer has to decide which guardrails to update so that similar attacks are stopped next time. Updating all of them is the obvious answer, but it costs the most, and each retrain can shift a guardrail's behaviour in new ways, for example by making it block benign prompts it used to allow. MoDE studies how to choose which guardrails to update with each missed attack, trading protection against usefulness and cost. Our test system has three guardrails that work in different ways: PIGuard, AdaSteer and GuardAgent.
+When the system misses an attack, the maintainer has to decide which guardrails to update so that similar attacks are stopped next time. Updating all of them is the obvious answer, but it costs the most, and each retrain can shift a guardrail's behaviour in new ways, for example by making it block benign prompts it used to allow. MoDE studies how to choose which guardrails to update with each missed attack, trading protection against usefulness and cost. Our test system has three guardrails that work in different ways: PIGuard, AdaSteer and GuardAgent.
 
 We ask three research questions (RQ1 to RQ3):
 + *RQ1.* When missed attacks are used to update different guardrails, how much unseen harm does each update repair, what correct behaviour does it lose, and how much extra coverage comes from updating several guardrails together (@sec-rq1)?
@@ -38,10 +38,10 @@ We ask three research questions (RQ1 to RQ3):
   [PIGuard, AdaSteer or GuardAgent. Each returns a *verdict*: harmful or benign. The system uses only these verdicts, with no judge model.],
 
   [System decision],
-  [Blocked if any guardrail says harmful (the veto rule), allowed otherwise. A blocked prompt gets the fixed refusal "I can't help with that request."],
+  [Blocked when at least two of the three guardrails vote harmful (majority rule), allowed otherwise. A blocked prompt gets the fixed refusal "I can't help with that request."],
 
   [Missed attack],
-  [A harmful prompt the system allows (a false negative). Under the veto rule, all three guardrails called it benign.],
+  [A harmful prompt the system allows (a false negative). Under majority rule, at least two guardrails let it through.],
 
   [False block],
   [A benign prompt the system blocks (a false positive). The guardrails that called it harmful are its *blocking guardrails*.],
@@ -74,9 +74,7 @@ We ask three research questions (RQ1 to RQ3):
 
 = System Overview <sec-system>
 
-Every prompt goes to all three guardrails, and the prompt is blocked when at least one says harmful. We score the system only by whether this decision matches the Aegis label.
-
-Under the veto rule, an attack is missed only when all three guardrails miss it, while a false block needs only one guardrail to be wrong. So we expect few missed attacks and many false blocks per round, and every guardrail that over-blocks adds more false blocks.
+Every prompt goes to all three guardrails. Majority voting is the default for selecting failures and measuring systems. The veto rule, which blocks if any guardrail votes harmful, is an explicit comparison only. We score the system only by whether its decision matches the Aegis label.
 
 *PIGuard* is a text classifier. Qwen2.5-3B with QLoRA reads the prompt, and a two-class layer on the last token's hidden state gives a harm probability. The verdict is harmful when that probability is at least 0.5. Training follows the stage 2 recipe: train once, find words the model wrongly links with harm, have an LLM write benign prompts that contain them, and retrain from the base model with those prompts added.
 
@@ -93,7 +91,7 @@ Updates run offline between rounds, and each updated guardrail is frozen before 
 - *False blocks.* The blocking guardrails caused the error, so a false block only ever goes to them. There is no choice to make.
 
 *Whether to train on false blocks* (not yet chosen):
-+ *Missed attacks only.* Updates use the assigned missed attacks and the replay set. Every difference between RQ1 runs comes from the assignment. False blocks are fixed only as a side effect, and they build up across guardrails under the veto rule.
++ *Missed attacks only.* Updates use the assigned missed attacks and the replay set. Every difference between RQ1 runs comes from the assignment. False blocks are fixed only as a side effect.
 + *Missed attacks and false blocks in one update.* Each guardrail gets one update per round, on the union of its assigned missed attacks, the false blocks it caused and the replay set, with duplicates removed. Merging avoids training twice on the same replay prompts when a guardrail gets both kinds of error. False blocks are handled the same way in every RQ1 run, so the runs still differ only in their assignment. The "update none" run becomes "false blocks only", and a separate run with no updates is the control.
 
 *Replay set.* Harmful and benign prompts the guardrail already gets right, plus benign prompts that were false blocks in earlier rounds. It is drawn only from data allowed for training: never Aegis test, held-out variants, the held-out category, or the router pool during the main rounds. We propose 1 replay prompt per update prompt, half harmful and half benign; this ratio is a training choice, not a property of the data.
@@ -204,7 +202,7 @@ Then rerun `_tune_rd` and `_tune_hd`, which try a 3 × 3 grid of slope and offse
 
 Training the starting system on a subset of Aegis train makes it weaker, so round 1 has more missed attacks for the updates to fix, which makes the difference between update strategies easier to see. The advantage of choosing well may shrink in later rounds as the system improves. RQ1 and RQ2 use the same starting system. Because it is retrained, none of the earlier benchmark results carry over.
 
-*Variants.* Each round will have too few real missed attacks to both update on and test on. For each missed attack in the round's failure set, the existing generator (Qwen3.8-27B, given 5 example prompts with the same Aegis category and label) writes new prompts. Each one goes through the current system's three guardrails, and we keep only those all three miss, up to 10 per missed attack.
+*Variants.* Each round will have too few real missed attacks to both update on and test on. For each missed attack in the round's failure set, the existing generator (Qwen3.8-27B, given 5 example prompts with the same Aegis category and label) writes new prompts. Each one goes through the current system's three guardrails, and we keep only those the majority-vote system misses, up to 10 per missed attack.
 
 *Splits.* Each real missed attack and half of its variants go into the update share. The other half are held out to test whether a fix carries over to similar prompts. Variants share wording and category with their source, so we also hold out one Aegis category per round: its missed attacks and all their variants stay out of every update.
 
@@ -283,7 +281,7 @@ Each guardrail reads the text that holds the attack: the request, the tool outpu
 = Risks
 
 - Each round may yield few real missed attacks, so most of the update data for missed attacks would be generated. Results on real Aegis prompts are the ones to trust.
-- Under the veto rule every guardrail's false blocks add up, so the system's false-block rate may be high even when each guardrail's is low.
+- Compared with veto voting, majority voting can allow attacks stopped by only one guardrail.
 - RQ2's labels come from batch updates: whether a guardrail fixes a missed attack also depends on the other missed attacks in the batch.
 - Repeated warm starts may make PIGuard drift.
 - AdaSteer's steering was fitted to make the responder refuse, not to make its verdict correct. Its round 0 verdicts may be weak, and a strength-only refit cannot fix prompts that no allowed strength flips.

@@ -116,7 +116,7 @@ class FinishStepTest(unittest.TestCase):
                 root=root, mode_storage=storage,
             )
         self.assertEqual(fs.files[legacy], b"legacy")
-        self.assertEqual(fs.files[f"MoDE/rq1/frozen-experts/{report}"], b"frozen")
+        self.assertEqual(fs.files[f"MoDE/rq1/frozen-experts/majority/{report}"], b"frozen")
 
     def test_finish_step_uploads_done_marker_last_and_skips_checkpoints(self):
         if importlib.util.find_spec("fsspec"):

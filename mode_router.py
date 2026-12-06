@@ -35,7 +35,7 @@ def title(mo):
        (per-guardrail BCE on the option-letter logit; 10% label-pattern
        holdout for checkpoint selection; no calibration).
 
-    The trained checkpoint lands in `artifacts/mode/router/checkpoint` —
+    The trained checkpoint lands in `artifacts/mode/router/majority/checkpoint` —
     point mode_rounds' router control at it.
     """)
     return
@@ -177,7 +177,7 @@ def controls(FIXED_MODES, WORKSPACE, mo):
         full_width=True,
     )
     router_dir_control = mo.ui.text(
-        value=str(WORKSPACE / "artifacts/mode/router"),
+        value=str(WORKSPACE / "artifacts/mode/router/majority"),
         label="Router output directory",
         full_width=True,
     )
@@ -249,9 +249,10 @@ def experiment(Path, mode_data, mode_verdicts, read_cases, s0_control, splits_co
 
 @app.cell
 def router_paths(Path, WORKSPACE, mode_rounds, mode_verdicts, router_dir_control, s0):
-    root = WORKSPACE / "artifacts/mode"
+    workspace = WORKSPACE / "artifacts/mode"
+    root = workspace / "router/majority"
     root.mkdir(parents=True, exist_ok=True)
-    store = mode_verdicts.VerdictStore(mode_rounds.verdicts_path(root))
+    store = mode_verdicts.VerdictStore(mode_rounds.verdicts_path(workspace))
     shared = mode_rounds.shared_dir(root, s0, "eprime")
     router_dir = Path(router_dir_control.value).expanduser().resolve()
     router_dir.mkdir(parents=True, exist_ok=True)
@@ -835,7 +836,7 @@ def summary_table(mo, summary, counts):
 def upload(drive_control, fs, mo, router_dir, mode_storage):
     _view = None
     if drive_control.value and (router_dir / "done.json").exists():
-        mode_storage.finish_step(router_dir, {"artifact_root": str(router_dir)}, fs, "MoDE")
+        mode_storage.finish_step(router_dir, {"artifact_root": str(router_dir)}, fs, "MoDE/rq2/majority")
         _view = mo.callout("Router artifacts uploaded to Drive.", kind="success")
     _view
     return
