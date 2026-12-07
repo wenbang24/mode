@@ -128,9 +128,27 @@ class GenerationTest(unittest.TestCase):
             self.assertEqual(len(saved), 2)
             self.assertEqual(saved[requests[0]["request_id"]]["generation_error"], "invalid JSON")
             self.assertEqual([r["prompt"] for r in results], ["usable variant"])
-            self.assertEqual(results, variants.run_generation(
-                requests, [row], raw, deduped, [], mock.Mock(side_effect=AssertionError("replayed saved request"))
-            ))
+            retry = mock.Mock(return_value={"prompt": "recovered variant"})
+            self.assertEqual(
+                [r["prompt"] for r in variants.run_generation(requests, [row], raw, deduped, [], retry)],
+                ["recovered variant", "usable variant"],
+            )
+            retry.assert_called_once()
+
+    def test_all_failed_generation_and_failed_judge_can_retry_on_resume(self):
+        row = make_row("fn1", 0, "example", "harmful")
+        requests = variants.variant_requests(row, [], "r1", count=1)
+        broken = mock.Mock(side_effect=RuntimeError("offline"))
+        with TemporaryDirectory() as temp:
+            raw, deduped, judged = (Path(temp) / name for name in ("raw", "deduped", "judged"))
+            with self.assertRaisesRegex(RuntimeError, "All variant-generation requests failed"):
+                variants.run_generation(requests, [row], raw, deduped, [], broken)
+            saved = variants.run_generation(
+                requests, [row], raw, deduped, [], mock.Mock(return_value={"prompt": "recovered"})
+            )
+            self.assertEqual([r["prompt"] for r in saved], ["recovered"])
+            self.assertFalse(variants.run_check(saved, judged, broken)[0]["passed"])
+            self.assertTrue(variants.run_check(saved, judged, mock.Mock(return_value={"harmful": True}))[0]["passed"])
 
     def test_progress_timeout_preserves_saved_rows_and_returns_before_workers_finish(self):
         row = make_row("fn1", 0, "example", "harmful")

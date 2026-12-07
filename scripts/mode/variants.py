@@ -240,7 +240,10 @@ def _save_results(pending, work, done, output_path, workers, on_progress, progre
 
 def run_generation(requests, rows, output_path, deduped_path, frozen_rows, call_llm, workers=4,
                    on_progress=None, *, progress_timeout=PROGRESS_TIMEOUT_SECONDS):
-    done = completed_records(output_path, "request_id")
+    done = {
+        key: row for key, row in completed_records(output_path, "request_id").items()
+        if "generation_error" not in row
+    }
     pending = [request for request in requests if request["request_id"] not in done]
 
     def work(request):
@@ -272,7 +275,10 @@ def run_generation(requests, rows, output_path, deduped_path, frozen_rows, call_
 
 def run_check(rows, output_path, judge, workers=4, on_progress=None, *,
               progress_timeout=PROGRESS_TIMEOUT_SECONDS):
-    done = completed_records(output_path, "request_id")
+    done = {
+        key: row for key, row in completed_records(output_path, "request_id").items()
+        if "judge_error" not in row
+    }
     pending = [row for row in rows if row["request_id"] not in done]
 
     def work(row):
