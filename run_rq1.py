@@ -43,11 +43,16 @@ def system_for(slug, r):
         return s0
     return mode_verdicts.load_system(mode_rounds.arm_round_dir(root, slug, r - 1) / "update/system.json")
 
+def approve_guardagent(candidate):
+    mode_guardagent.auto_approve_update(candidate, splits["train_subset"], api_base=api,
+        model=model, timeout=timeout, progress=log)
+
 updaters = mode_rounds.make_updaters(upstream_dir=W / ".piguard/PIGuard", official_root=official_root,
     valid_rows=aegis_validation, tune_rows=tune_rows, ga_api_base=api, ga_model=model, ga_timeout=timeout,
     ga_batch_size=16, adasteer_model_id=model_id, hf_token=os.environ.get("HF_TOKEN"), progress=log)
 ctx = {"root": root, "store": store, "splits": splits, "seed": 42, "runners_for": runners_for,
     "call_llm": call_llm, "model_timeout": timeout, "judge": judge, "updaters": updaters,
+    "guardagent_approver": approve_guardagent,
     "updates_root": root / "updates",
     "frozen_rows": frozen_rows, "test_rows": aegis_test, "batch_size": BATCH, "workers": 4,
     "system_for": system_for, "progress": log}
