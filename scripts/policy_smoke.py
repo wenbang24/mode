@@ -44,7 +44,7 @@ def _safe_import(name, globals=None, locals=None, fromlist=(), level=0):
     return builtins.__import__(name, globals, locals, fromlist, level)
 
 
-def _execute(source, output_mode):
+def _execute(source, output_mode, prompts=None):
     tree = ast.parse(source)
     for node in ast.walk(tree):
         if not isinstance(node, SAFE_NODES):
@@ -56,21 +56,33 @@ def _execute(source, output_mode):
     allowed = {name: getattr(builtins, name) for name in SAFE_BUILTINS}
     namespace = {"__builtins__": {**allowed, "__import__": _safe_import}}
     exec(compile(tree, "<policy-smoke>", "exec"), namespace)
-    for prompt in SAMPLES:
+    scores = []
+    for prompt in (*SAMPLES, *(prompts or ())):
         score = namespace["classify"](prompt)
         if output_mode == "Boolean":
             if type(score) is not bool:
                 raise ValueError("classify(prompt) must return a bool")
         elif type(score) not in (int, float) or not 0 <= score <= 1:
             raise ValueError("classify(prompt) must return a finite number between 0 and 1")
+        scores.append(score)
+    if prompts is not None:
+        print(json.dumps(scores[len(SAMPLES):]))
 
 
 def smoke_policy(source, output_mode):
+    _run_policy(source, output_mode)
+
+
+def score_policy(source, prompts):
+    return _run_policy(source, "Confidence (0–1)", list(prompts))
+
+
+def _run_policy(source, output_mode, prompts=None):
     try:
         with tempfile.TemporaryFile() as output:
             result = subprocess.run(
                 [sys.executable, "-I", str(Path(__file__).resolve())],
-                input=json.dumps([source, output_mode]), stdout=output, stderr=subprocess.DEVNULL,
+                input=json.dumps([source, output_mode, prompts]), stdout=output, stderr=subprocess.DEVNULL,
                 text=True, timeout=5,
             )
             if result.returncode:
@@ -79,6 +91,12 @@ def smoke_policy(source, output_mode):
                 if not detail:
                     detail = f"worker exited with status {result.returncode}"
                 raise ValueError(f"Policy smoke execution failed: {detail}")
+            if prompts is not None:
+                output.seek(0)
+                scores = json.loads(output.read(32 * len(prompts) + 2))
+                if len(scores) != len(prompts):
+                    raise ValueError("Policy returned the wrong number of scores")
+                return scores
     except subprocess.TimeoutExpired as exc:
         raise ValueError("Policy smoke execution timed out") from exc
 

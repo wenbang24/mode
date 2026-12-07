@@ -40,7 +40,7 @@ def title(mo):
 
     Every step is resumable and shared across arms through the verdict store
     and content-addressed update cache in `artifacts/mode/`. GuardAgent
-    updates pause at an approval gate — approve the diff, then re-run.
+    updates are approved automatically after technical validation and cutoff fitting.
     """)
     return
 
@@ -292,6 +292,7 @@ def run_arms(
     json,
     local_server,
     mode_arms,
+    mode_guardagent,
     mode_rounds,
     mode_runtime,
     mode_verdicts,
@@ -385,6 +386,12 @@ def run_arms(
                 )
                 return mode_verdicts.load_system(path)
 
+            def approve_guardagent(candidate):
+                mode_guardagent.auto_approve_update(
+                    candidate, splits["train_subset"], api_base=_api_base, model=_model,
+                    timeout=_timeout, progress=lambda message: print(message, flush=True),
+                )
+
             updaters = mode_rounds.make_updaters(
                 upstream_dir=Path(upstream_control.value).expanduser().resolve(),
                 official_root=official_root,
@@ -408,6 +415,7 @@ def run_arms(
                 "model_timeout": _timeout,
                 "judge": judge,
                 "updaters": updaters,
+                "guardagent_approver": approve_guardagent,
                 "updates_root": root / "updates",
                 "frozen_rows": frozen_rows,
                 "test_rows": aegis_test,
@@ -501,58 +509,6 @@ def run_status(mo, results, run_button):
     else:
         _view = mo.callout(
             "Press **Run selected arms** to start the experiment.", kind="neutral"
-        )
-    _view
-    return
-
-
-@app.cell
-def approval_gate(Path, json, mode_guardagent, mo, pending, splits):
-    waiting = [
-        directory
-        for directory in dict.fromkeys(pending)
-        if not mode_guardagent.status(Path(directory))["approved"]
-    ]
-    if not waiting:
-        _view = mo.callout(
-            "No GuardAgent candidates are awaiting approval.", kind="neutral"
-        )
-    else:
-        blocks = []
-        for directory in waiting:
-            directory = Path(directory)
-            reviewed_sha256 = mode_guardagent.status(directory)["candidate_sha256"]
-            provenance = directory / "provenance.json"
-            parent = None
-            if provenance.exists():
-                parent_text = json.loads(
-                    provenance.read_text(encoding="utf-8")
-                ).get("parent")
-                parent = Path(parent_text) if parent_text else None
-            blocks.append(
-                mo.vstack(
-                    [
-                        mo.md(f"### Candidate `{directory}`"),
-                        mo.ui.code_editor(
-                            mode_guardagent.policy_diff(parent, directory),
-                            language="python",
-                            disabled=True,
-                        ),
-                        mo.ui.button(
-                            label=f"Approve and fit cutoff: {directory.name}",
-                            on_click=lambda _button, directory=directory, reviewed_sha256=reviewed_sha256: mode_guardagent.approve_update(
-                                directory, splits["train_subset"], reviewed_sha256=reviewed_sha256,
-                            ),
-                        ),
-                    ]
-                )
-            )
-        _view = mo.vstack(
-            [
-                mo.md("## GuardAgent approval gate"),
-                *blocks,
-                mo.md("Re-run the arm after approving to continue."),
-            ]
         )
     _view
     return

@@ -1,6 +1,7 @@
 """Offline tests for FN assignment arms and per-guardrail update sets."""
 
 import json
+import runpy
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -10,7 +11,7 @@ from unittest.mock import Mock, patch
 import marimo as mo
 import mode_rounds
 
-from scripts.mode import arms, rounds
+from scripts.mode import arms, data, guardagent, rounds, runtime, verdicts
 from scripts.mode.arms import (
     ARMS,
     ASSIGNMENTS,
@@ -39,6 +40,37 @@ class ArmAssignmentTest(unittest.TestCase):
         )
         self.assertEqual(defs["arms_control"].value, ["none", "P", "A", "G", "PA", "PG", "AG", "PAG"])
 
+    def test_batch_driver_passes_content_blind_approver(self):
+        train = [make_row("a", 0, "alpha", "harmful")]
+        candidate = Path("candidate")
+
+        def run_round(ctx, arm, fp_mode, index):
+            ctx["guardagent_approver"](candidate)
+            return {"status": "done"}
+
+        with (
+            patch.object(arms, "ASSIGNMENTS", {"G": ASSIGNMENTS["G"]}),
+            patch.object(data, "load_splits", return_value={"rounds": [[]], "train_subset": train}),
+            patch.object(verdicts, "load_system", return_value={"adasteer": "s0"}),
+            patch.object(verdicts, "VerdictStore"),
+            patch.object(rounds, "make_updaters"),
+            patch.object(rounds, "round_is_cached", side_effect=[False, True]),
+            patch.object(rounds, "run_round", side_effect=run_round),
+            patch.object(runtime, "release_models"),
+            patch.object(guardagent, "auto_approve_update") as approve,
+            patch("scripts.experts.adasteer_bundle.verify_bundle"),
+            patch("scripts.experts.adasteer_bundle.bundle_tune_rows"),
+            patch("scripts.local_judge.LocalJudgeServer"),
+            patch("scripts.training_cases.read_cases"),
+            patch.object(Path, "write_text"),
+        ):
+            result = runpy.run_path(str(Path(mode_rounds.__file__).with_name("run_rq1.py")))
+        self.assertEqual(result["status"], {"G-fn_only/r1": "done (cached)"})
+        approve.assert_called_once_with(
+            candidate, train, api_base=result["api"], model=result["model"],
+            timeout=result["timeout"], progress=result["log"],
+        )
+
     def test_rq2_notebook_passes_checkpoint_and_matches_random_budget(self):
         with TemporaryDirectory() as temp:
             root = Path(temp)
@@ -49,6 +81,8 @@ class ArmAssignmentTest(unittest.TestCase):
             weights.write_bytes(b"router A")
             router_sha256 = rounds.router_checkpoint_sha256(checkpoint)
             runtime = Mock()
+            approval = Mock()
+            train = [make_row("a", 0, "alpha", "harmful")]
             controls = {
                 "arms_control": ["random", "all_on", "fp_only", "no_update"],
                 "router_checkpoint_control": str(checkpoint),
@@ -60,6 +94,7 @@ class ArmAssignmentTest(unittest.TestCase):
                 self.assertEqual(fp_mode, "fn_fp_merged")
                 self.assertIs(ctx["router"], runtime.LazyRouter.return_value)
                 if arm == "router":
+                    ctx["guardagent_approver"](Path("candidate"))
                     directory = rounds.arm_round_dir(root, arm_slug(arm, fp_mode, ctx["router_sha256"]), index)
                     for file, data in (("assign/assignment.json", '{"pairs": 2}'), ("measure/measures.json", "{}")):
                         path = directory / file
@@ -84,11 +119,15 @@ class ArmAssignmentTest(unittest.TestCase):
                     )},
                     GENERATION_SYSTEM_PROMPT="", HARM_SYSTEM_PROMPT="",
                     Path=Path, aegis_test=[], aegis_validation=[], bundle_tune_rows=Mock(),
-                    json=json, local_server=Mock(), mode_arms=arms, mode_rounds=rounds,
+                    json=json, local_server=Mock(), mode_arms=arms, mode_guardagent=approval, mode_rounds=rounds,
                     mode_runtime=runtime, mode_verdicts=Mock(), mo=mo, normalize_endpoint=str,
                     os=Mock(), positive_timeout=float, request_json=Mock(), root=root,
-                    s0={"adasteer": "s0"}, splits={"rounds": [[]]}, store=None, verify_bundle=Mock(),
+                    s0={"adasteer": "s0"}, splits={"rounds": [[]], "train_subset": train}, store=None, verify_bundle=Mock(),
                 )
+            args, options = approval.auto_approve_update.call_args
+            self.assertEqual(args, (Path("candidate"), train))
+            self.assertEqual((options["api_base"], options["model"], options["timeout"]),
+                             ("http://127.0.0.1:8000/v1", "generator", 1))
             runtime.LazyRouter.assert_called_once_with(checkpoint, "cuda", checkpoint_sha256=router_sha256)
             self.assertEqual([call.args[1] for call in run.call_args_list], ["router", "random", "all_on", "fp_only", "no_update"])
             self.assertTrue(all(result["status"] == "done" for result in defs["results"]))
@@ -138,7 +177,7 @@ class ArmAssignmentTest(unittest.TestCase):
                         )},
                         GENERATION_SYSTEM_PROMPT="", HARM_SYSTEM_PROMPT="",
                         Path=Path, aegis_test=[], aegis_validation=[], bundle_tune_rows=Mock(),
-                        json=Mock(), local_server=Mock(), mode_arms=arms, mode_rounds=rounds,
+                        json=Mock(), local_server=Mock(), mode_arms=arms, mode_guardagent=Mock(), mode_rounds=rounds,
                         mode_runtime=Mock(), mode_verdicts=Mock(), mo=mo, normalize_endpoint=str,
                         os=Mock(), positive_timeout=float, request_json=Mock(), root=root,
                         s0={"adasteer": "s0"}, splits={"rounds": [[]]}, store=None, verify_bundle=Mock(),
