@@ -255,8 +255,10 @@ def assign_fn(
     keys = [normalize_prompt(row["prompt"]) for row in eligible_fn]
     if arm in ASSIGNMENTS:
         return fixed_assignment(arm, keys)
-    if arm == "no_update":
+    if arm in {"no_update", "fp_only"}:
         return {key: [] for key in keys}
+    if arm == "all_on":
+        return {key: list(GUARDRAILS) for key in keys}
     if arm == "random":
         if router_pairs is None:
             raise RuntimeError(
@@ -845,7 +847,7 @@ def run_round(ctx: dict[str, Any], arm: str, fp_mode: str, round_index: int) -> 
         plan["eligible_fn"],
         router=ctx.get("router"),
         router_pairs=ctx["router_pairs"](round_index)
-        if ctx.get("router_pairs")
+        if arm == "random" and ctx.get("router_pairs")
         else None,
         round_index=round_index,
         seed=seed,

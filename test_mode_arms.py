@@ -1,5 +1,6 @@
 """Offline tests for FN assignment arms and per-guardrail update sets."""
 
+import json
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -34,9 +35,59 @@ class ArmAssignmentTest(unittest.TestCase):
 
     def test_rq1_notebook_selects_only_fixed_arms(self):
         _, defs = mode_rounds.controls.run(
-            ASSIGNMENTS=ASSIGNMENTS, WORKSPACE=Path.cwd(), mo=mo
+            ASSIGNMENTS=ASSIGNMENTS, WORKSPACE=Path.cwd(), mo=mo, mode_arms=arms
         )
         self.assertEqual(defs["arms_control"].value, ["none", "P", "A", "G", "PA", "PG", "AG", "PAG"])
+
+    def test_rq2_notebook_passes_checkpoint_and_matches_random_budget(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            checkpoint = root / "checkpoint"
+            checkpoint.mkdir()
+            (checkpoint / "config.json").write_text("{}")
+            runtime = Mock()
+            controls = {
+                "arms_control": ["random", "all_on", "fp_only", "no_update"],
+                "router_checkpoint_control": str(checkpoint),
+                "device_control": "cuda", "fp_mode_control": "fn_fp_merged",
+                "run_button": True, "server_settings": {"model": "generator", "port": 8000},
+            }
+
+            def run_round(ctx, arm, fp_mode, index):
+                self.assertEqual(fp_mode, "fn_fp_merged")
+                self.assertIs(ctx["router"], runtime.LazyRouter.return_value)
+                if arm == "router":
+                    directory = rounds.arm_round_dir(root, arm_slug(arm, fp_mode), index)
+                    for file, data in (("assign/assignment.json", '{"pairs": 2}'), ("measure/measures.json", "{}")):
+                        path = directory / file
+                        path.parent.mkdir(parents=True)
+                        path.write_text(data)
+                elif arm == "random":
+                    self.assertEqual(ctx["router_pairs"](index), 2)
+                return {"status": "done"}
+
+            with patch.object(rounds, "make_updaters"), patch.object(rounds, "run_round", side_effect=run_round) as run:
+                _, defs = mode_rounds.run_arms.run(
+                    **{name: SimpleNamespace(value=value) for name, value in controls.items()},
+                    **{name: SimpleNamespace(value=".") for name in (
+                        "adasteer_control", "model_id_control", "upstream_control", "validation_control"
+                    )},
+                    **{name: SimpleNamespace(value=1) for name in (
+                        "batch_control", "ga_batch_control", "timeout_control", "workers_control"
+                    )},
+                    GENERATION_SYSTEM_PROMPT="", HARM_SYSTEM_PROMPT="",
+                    Path=Path, aegis_test=[], aegis_validation=[], bundle_tune_rows=Mock(),
+                    json=json, local_server=Mock(), mode_arms=arms, mode_rounds=rounds,
+                    mode_runtime=runtime, mode_verdicts=Mock(), mo=mo, normalize_endpoint=str,
+                    os=Mock(), positive_timeout=float, request_json=Mock(), root=root,
+                    s0={"adasteer": "s0"}, splits={"rounds": [[]]}, store=None, verify_bundle=Mock(),
+                )
+            runtime.LazyRouter.assert_called_once_with(checkpoint, "cuda")
+            self.assertEqual([call.args[1] for call in run.call_args_list], ["router", "random", "all_on", "fp_only", "no_update"])
+            self.assertTrue(all(result["status"] == "done" for result in defs["results"]))
+            self.assertEqual(rounds.assign_fn("all_on", [make_row("a", 0, "alpha", "harmful")], round_index=1),
+                             {"alpha": ["piguard", "adasteer", "guardagent"]})
+            self.assertEqual(arms.singleton_requirements("all_on"), ())
 
     def test_notebook_schedules_singletons_before_selected_compositions(self):
         for selected, approvals, expected in (
@@ -56,6 +107,7 @@ class ArmAssignmentTest(unittest.TestCase):
 
                 controls = {
                     "arms_control": selected, "device_control": "auto",
+                    "router_checkpoint_control": "",
                     "fp_mode_control": "fn_only", "run_button": True,
                     "server_settings": {"model": "generator", "port": 8000},
                 }
@@ -86,7 +138,7 @@ class ArmAssignmentTest(unittest.TestCase):
     def test_arm_order(self):
         self.assertEqual(
             ARMS,
-            ("none", "P", "A", "G", "PA", "PG", "AG", "PAG", "no_update", "router", "random"),
+            ("none", "P", "A", "G", "PA", "PG", "AG", "PAG", "no_update", "router", "random", "all_on", "fp_only"),
         )
 
     def test_fixed_assignment(self):

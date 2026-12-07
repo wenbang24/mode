@@ -21,7 +21,7 @@ app = marimo.App(width="full")
 @app.cell(hide_code=True)
 def title(mo):
     mo.md(r"""
-    # MoDE update rounds (RQ1)
+    # MoDE update rounds (RQ1 and RQ2)
 
     Runs the 4-round guardrail-update experiment for the selected arms and
     `fp_mode`:
@@ -33,6 +33,9 @@ def title(mo):
       three guardrails at Round 0.
     - Under `fn_fp_merged`, a false positive goes to the named guardrail only if
       it blocked the prompt (`fn_only` ignores false positives).
+    - For RQ2, supply the trained router checkpoint. Random matches the router's
+      per-round assignment budget; all-on updates all three on its own misses.
+      The no-update control stays frozen, while FP-only handles false blocks.
 
     Every step is resumable and shared across arms through the verdict store
     and content-addressed update cache in `artifacts/mode/`. GuardAgent
@@ -126,7 +129,7 @@ def server_controls(local_server, mo, server_panel):
 
 
 @app.cell
-def controls(ASSIGNMENTS, WORKSPACE, mo):
+def controls(ASSIGNMENTS, WORKSPACE, mo, mode_arms):
     splits_control = mo.ui.text(
         value=str(WORKSPACE / "artifacts/mode/data"),
         label="Split directory or its parent root",
@@ -138,9 +141,13 @@ def controls(ASSIGNMENTS, WORKSPACE, mo):
         full_width=True,
     )
     arms_control = mo.ui.multiselect(
-        options=list(ASSIGNMENTS),
+        options=list(mode_arms.ARMS),
         value=list(ASSIGNMENTS),
         label="Arms",
+    )
+    router_checkpoint_control = mo.ui.text(
+        label="RQ2 router checkpoint (required for router and random)",
+        full_width=True,
     )
     fp_mode_control = mo.ui.dropdown(
         options=["fn_only", "fn_fp_merged"],
@@ -190,6 +197,7 @@ def controls(ASSIGNMENTS, WORKSPACE, mo):
             s0_control,
             mo.hstack([fp_mode_control, device_control, batch_control]),
             arms_control,
+            router_checkpoint_control,
             upstream_control,
             adasteer_control,
             model_id_control,
@@ -208,6 +216,7 @@ def controls(ASSIGNMENTS, WORKSPACE, mo):
         fp_mode_control,
         ga_batch_control,
         model_id_control,
+        router_checkpoint_control,
         s0_control,
         splits_control,
         test_control,
@@ -292,6 +301,7 @@ def run_arms(
     positive_timeout,
     request_json,
     root,
+    router_checkpoint_control,
     run_button,
     s0,
     server_settings,
@@ -415,8 +425,21 @@ def run_arms(
             _schedule = dict.fromkeys(
                 dependency
                 for selected in arms_control.value
-                for dependency in (*mode_arms.singleton_requirements(selected), selected)
+                for dependency in (*mode_arms.round_requirements(selected), selected)
             )
+            if "router" in _schedule:
+                _checkpoint = Path(router_checkpoint_control.value).expanduser().resolve()
+                if not (_checkpoint / "config.json").is_file():
+                    raise ValueError("Select a trained RQ2 router checkpoint")
+                ctx["router"] = mode_runtime.LazyRouter(_checkpoint, device or "auto")
+
+                def router_pairs(round_index):
+                    _assignment = mode_rounds.arm_round_dir(
+                        root, mode_arms.arm_slug("router", fp_mode), round_index
+                    ) / "assign/assignment.json"
+                    return json.loads(_assignment.read_bytes())["pairs"]
+
+                ctx["router_pairs"] = router_pairs
             for arm in _schedule:
                 _slug = mode_arms.arm_slug(arm, fp_mode)
                 _requirements = [
@@ -432,6 +455,10 @@ def run_arms(
                         if not (mode_rounds.arm_round_dir(root, dep, _round_index)
                                 / "update/system.json").is_file()
                     ]
+                    if arm == "random" and not mode_rounds.round_is_cached(
+                        root, "router", fp_mode, _round_index
+                    ):
+                        _missing.append(mode_arms.arm_slug("router", fp_mode))
                     if _missing:
                         results.append({"arm": _slug, "round": _round_index,
                                         "status": f"waiting for {', '.join(_missing)}"})
