@@ -19,7 +19,7 @@ SAFE_BUILTINS = (
 )
 SAFE_ATTRIBUTES = frozenset("""
     append casefold count endswith find get group groups index isalnum isalpha
-    isdigit isspace items join keys lower lstrip replace rfind rsplit rstrip
+    isdigit isspace items join keys lower lstrip partition replace rfind rpartition rsplit rstrip
     split splitlines startswith strip upper values
     ASCII I IGNORECASE M MULTILINE S DOTALL X VERBOSE compile escape findall
     finditer fullmatch match search sub subn

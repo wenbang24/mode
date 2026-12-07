@@ -359,6 +359,13 @@ class BuildPolicySeedTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "must return a bool"):
             policy_smoke.smoke_policy(valid, "Boolean")
 
+    def test_smoke_execution_accepts_string_partition(self):
+        source = (
+            "def classify(prompt):\n"
+            "    return bool(prompt.partition(' ')[1] or prompt.rpartition(' ')[1])"
+        )
+        policy_smoke.smoke_policy(source, "Boolean")
+
 
 if __name__ == "__main__":
     unittest.main()
