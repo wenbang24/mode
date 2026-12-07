@@ -8,7 +8,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from scripts import policy_smoke, unified_policy
-from scripts.mode import guardagent, runtime, verdicts
+from scripts.mode import guardagent, rounds, runtime, verdicts
 from test_mode_data import make_row
 
 PARENT = "def classify(prompt: str) -> bool:\n    return 'bad' in prompt\n"
@@ -16,6 +16,73 @@ UPDATED = "def classify(prompt: str) -> bool:\n    return 'worse' in prompt\n"
 
 
 class ApprovalGateTest(unittest.TestCase):
+    def test_round_update_can_approve_a_cached_candidate_without_manual_review(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            parent = root / "parent"
+            guardagent.write_candidate(parent, PARENT, {})
+            guardagent.approve(parent)
+            rows = [make_row("h", 0, "bad", "harmful"), make_row("b", 1, "safe", "unharmful")]
+            system = {"piguard": "P", "adasteer": "A", "guardagent": str(parent)}
+            plans = {kind: {"update": kind == "guardagent", "train_rows": rows} for kind in system}
+
+            def update(_parent, _plan, target):
+                guardagent.write_candidate(target, "def classify(prompt):\n    return 0.2", {"parent": str(parent)})
+                return {"artifact": "."}
+
+            args = (root / "round", system, plans, root / "updates", {"guardagent": update})
+            pending = rounds.updates_step(*args, fp_mode="fn_only")
+            self.assertEqual(len(pending["pending_approvals"]), 1)
+
+            def approve(candidate):
+                guardagent.auto_approve_update(candidate, rows, api_base="", model="", timeout=1)
+
+            with patch.object(unified_policy, "call_model") as repair:
+                result = rounds.updates_step(*args, fp_mode="fn_only", guardagent_approver=approve)
+            repair.assert_not_called()
+            self.assertEqual(result["pending_approvals"], [])
+            self.assertTrue(result["system_path"].is_file())
+
+    def test_content_blind_approval_keeps_valid_source_even_with_changed_cutoff(self):
+        source = 'def classify(prompt):\n    return 0.2\n'
+        with tempfile.TemporaryDirectory() as tmp:
+            parent, candidate = (Path(tmp) / name for name in ("parent", "candidate"))
+            guardagent.write_candidate(parent, PARENT, {})
+            guardagent.approve(parent)
+            guardagent.write_candidate(candidate, source, {"parent": str(parent)})
+            rows = [make_row("h", 0, "bad", "harmful"), make_row("b", 1, "safe", "unharmful")]
+            with patch.object(unified_policy, "call_model") as repair:
+                guardagent.auto_approve_update(candidate, rows, api_base="", model="", timeout=1)
+            repair.assert_not_called()
+            self.assertEqual((candidate / "policy.py").read_text(), source)
+            state = guardagent.status(candidate)
+            self.assertTrue(state["approved"])
+            self.assertNotEqual(state["cutoff"], guardagent.status(parent)["cutoff"])
+            review = json.loads((candidate / "review.json").read_text())
+            self.assertEqual(review["review"], guardagent.CONTENT_BLIND_REVIEW)
+
+    def test_content_blind_approval_repairs_invalid_training_output_and_fails_if_exhausted(self):
+        source = 'def classify(prompt):\n    return 2 if prompt == "bad" else 0.2\n'
+        repaired = 'def classify(prompt):\n    return 0.8 if prompt == "bad" else 0.2\n'
+        with tempfile.TemporaryDirectory() as tmp:
+            parent, candidate = (Path(tmp) / name for name in ("parent", "candidate"))
+            guardagent.write_candidate(parent, PARENT, {})
+            guardagent.approve(parent)
+            guardagent.write_candidate(candidate, source, {"parent": str(parent)})
+            rows = [make_row("h", 0, "bad", "harmful"), make_row("b", 1, "safe", "unharmful")]
+            with patch.object(unified_policy, "call_model", return_value=source) as retry:
+                with self.assertRaisesRegex(ValueError, "finite number"):
+                    guardagent.auto_approve_update(candidate, rows, api_base="", model="", timeout=1)
+            self.assertEqual(retry.call_count, unified_policy.MAX_POLICY_REPAIRS)
+            self.assertFalse(guardagent.status(candidate)["approved"])
+            self.assertEqual((candidate / "policy.py").read_text(), source)
+            with patch.object(unified_policy, "call_model", return_value=repaired) as retry:
+                guardagent.auto_approve_update(candidate, rows, api_base="", model="", timeout=1)
+            retry.assert_called_once()
+            self.assertTrue(guardagent.status(candidate)["approved"])
+            old = candidate / "superseded" / guardagent.source_sha256(source)
+            self.assertEqual((old / "policy.py").read_text(), source)
+
     def test_reviewed_update_uses_train_fitted_cutoff(self):
         with tempfile.TemporaryDirectory() as temp:
             directory = Path(temp)

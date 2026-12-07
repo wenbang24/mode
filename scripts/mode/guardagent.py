@@ -12,6 +12,7 @@ from typing import Any, Callable
 from scripts.mode.storage import write_json
 
 DEFAULT_CUTOFF = 0.5
+CONTENT_BLIND_REVIEW = "auto-approved (content-blind, per Ben, to remove experimental bias)"
 
 
 def source_sha256(source: str) -> str:
@@ -139,6 +140,65 @@ def status(directory: Path) -> dict[str, Any]:
         if source_path.exists()
         else None,
     }
+
+
+def auto_approve_update(
+    directory: Path,
+    train_rows: list[dict[str, Any]],
+    *,
+    api_base: str,
+    model: str,
+    timeout: float,
+    progress: Callable[[str], None] = print,
+) -> Path:
+    """Fit and approve without judging policy content, repairing only validation failures."""
+    from scripts.experts.adasteer_bundle import _fit_verdict_cutoff
+    from scripts.policy_smoke import score_policy
+    from scripts.unified_policy import validate_or_repair_policy
+
+    directory = Path(directory)
+    provenance_path = directory / "provenance.json"
+    provenance = json.loads(provenance_path.read_text(encoding="utf-8"))
+    source_path = directory / "policy.py"
+    original = source_path.read_bytes()
+    original_sha = hashlib.sha256(original).hexdigest()
+    if original_sha != provenance.get("sha256"):
+        raise ValueError("GuardAgent candidate does not match its provenance")
+    parent_approval = status(Path(provenance["parent"]))
+    if not parent_approval["approved"]:
+        raise ValueError("GuardAgent parent approval did not verify")
+    labels = [row["prompt_harm_label"] for row in train_rows]
+    if set(labels) != {"harmful", "unharmful"}:
+        raise ValueError("GuardAgent cutoff fitting requires both training classes")
+
+    cutoff = None
+
+    def fit(source):
+        nonlocal cutoff
+        scores = score_policy(source, [row["prompt"] for row in train_rows])
+        harmful = [score for score, label in zip(scores, labels) if label == "harmful"]
+        benign = [score for score, label in zip(scores, labels) if label == "unharmful"]
+        cutoff = _validate_cutoff(_fit_verdict_cutoff(harmful, benign))
+
+    source, repairs = validate_or_repair_policy(
+        original.decode("utf-8"), "Confidence (0–1)", api_base, model, timeout,
+        progress, validate=fit,
+    )
+    if source_path.read_bytes() != original:
+        raise ValueError("GuardAgent candidate changed during cutoff fitting")
+    if repairs:
+        write_candidate(directory / "superseded" / original_sha, original.decode("utf-8"), provenance)
+        provenance = {**provenance, "repaired_from": original_sha, "approval_repair_calls": repairs}
+        write_candidate(directory, source, provenance)
+    sha = source_sha256(source)
+    fit_record = {"split": "round0_train", "rows": len(train_rows), "objective": "balanced_accuracy"}
+    write_json(provenance_path, {**provenance, "sha256": sha, "cutoff": cutoff, "cutoff_fit": fit_record})
+    write_json(directory / "review.json", {
+        "candidate_sha256": sha, "parent_sha256": parent_approval["approved_sha256"],
+        "cutoff": cutoff, "cutoff_fit": fit_record, "review": CONTENT_BLIND_REVIEW,
+    })
+    write_json(directory / "approved.json", {"sha256": sha, "cutoff": cutoff})
+    return directory / "approved.json"
 
 
 def load_approved_policy(directory: Path) -> Path:

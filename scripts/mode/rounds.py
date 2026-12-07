@@ -531,13 +531,14 @@ def updates_step(
     *,
     fp_mode: str,
     progress: Callable[[str], None] | None = print,
+    guardagent_approver: Callable[[Path], None] | None = None,
 ) -> dict[str, Any]:
     """Run every needed guardrail update through the shared cache.
 
     ``updaters[kind](parent_dir, plan, staging_dir)`` returns
     ``{"artifact": <relative path>, "llm_calls": int}``. GuardAgent candidates
-    land in ``pending_approvals``; system.json is written only once every
-    artifact is usable (approval checked by the caller for guardagent).
+    land in ``pending_approvals`` unless the optional approver approves them.
+    system.json is written only once every artifact is usable.
     """
     round_dir = Path(round_dir)
     step_dir = round_dir / "update"
@@ -574,8 +575,14 @@ def updates_step(
     from scripts.mode.guardagent import status as policy_status
 
     if "guardagent" in done_artifacts:
-        if not policy_status(Path(new_spec["guardagent"]))["approved"]:
-            pending.append(new_spec["guardagent"])
+        candidate = Path(new_spec["guardagent"])
+        if not policy_status(candidate)["approved"]:
+            if guardagent_approver is None:
+                pending.append(new_spec["guardagent"])
+            else:
+                guardagent_approver(candidate)
+                if not policy_status(candidate)["approved"]:
+                    raise ValueError("GuardAgent automatic approval did not verify")
     write_json(
         step_dir / "updates.json",
         {"artifacts": done_artifacts, "pending_approvals": pending, "cost": cost},
@@ -965,6 +972,7 @@ def run_round(ctx: dict[str, Any], arm: str, fp_mode: str, round_index: int) -> 
             ctx["updaters"],
             fp_mode=fp_mode,
             progress=progress,
+            guardagent_approver=ctx.get("guardagent_approver"),
         )
     if result["pending_approvals"]:
         return {"status": "pending_approvals", **result}
