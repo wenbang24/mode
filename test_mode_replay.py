@@ -142,6 +142,33 @@ class RoundReplayTest(unittest.TestCase):
             self.assertEqual(score.call_args.args[3], [train, previous, current])
             self.assertEqual(update.call_args.args[2]["piguard"]["replay_rows"], [train])
 
+    def test_random_round_records_insufficient_eligible_pairs(self):
+        current = harmful(1)
+        splits = {
+            "train_subset": [], "rounds": [[], [current]],
+            "validation_pool": [], "eprime": [],
+        }
+        failure = {"fn": [{"row": current, "verdicts": {}}], "fp": [], "excluded": []}
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            ctx = {
+                "root": root, "updates_root": root, "updaters": {}, "store": None,
+                "splits": splits, "progress": None, "router_pairs": lambda _: 4,
+                "system_for": lambda *_: {}, "runners_for": lambda _: {},
+                "frozen_rows": lambda _: [], "call_llm": None, "judge": None,
+            }
+            with (
+                patch("scripts.mode.rounds.shared_dir", return_value=root),
+                patch("scripts.mode.rounds.evaluate_system", return_value=({}, {})),
+                patch("scripts.mode.rounds.failures_step", return_value=failure),
+                patch("scripts.mode.rounds.generate_variants", return_value=[]),
+                patch("scripts.mode.rounds.updates_step", return_value={"pending_approvals": ["fixture"]}),
+            ):
+                self.assertEqual(run_round(ctx, "random", "fn_fp_merged", 2)["status"], "pending_approvals")
+            path = arm_round_dir(root, "random-fn_fp_merged", 2) / "assign/assignment.json"
+            result = json.loads(path.read_text())
+            self.assertEqual((result["pairs"], result["requested_pairs"], result["pair_shortfall"]), (3, 4, 1))
+
 
 class BuildReplayTest(unittest.TestCase):
     def test_only_correctly_handled_prompts(self):

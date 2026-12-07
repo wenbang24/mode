@@ -354,6 +354,7 @@ def eprime_step(
                     judge,
                     tag="eprime",
                     workers=int(workers_control.value),
+                    model_timeout=_timeout,
                 )
                 passing_verdicts, _ = mode_rounds.evaluate_system(
                     store, s0, _runners,

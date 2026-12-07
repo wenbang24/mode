@@ -37,9 +37,12 @@ def release_models() -> None:
 class LazyRouter:
     """Defers loading the router checkpoint until the first prediction."""
 
-    def __init__(self, checkpoint_dir: Path, device: str = "auto") -> None:
+    def __init__(
+        self, checkpoint_dir: Path, device: str = "auto", *, checkpoint_sha256: str | None = None
+    ) -> None:
         self.checkpoint_dir = Path(checkpoint_dir)
         self.device = device
+        self.checkpoint_sha256 = checkpoint_sha256
 
     def predict(self, prompt: str) -> Any:
         checkpoint_dir = self.checkpoint_dir
@@ -51,7 +54,7 @@ class LazyRouter:
             return ModeRouter(checkpoint_dir, device)
 
         return _lazy_model(
-            "router", f"{checkpoint_dir}@{device}", load
+            "router", f"{checkpoint_dir}@{device}@{self.checkpoint_sha256}", load
         ).predict(prompt)
 
 

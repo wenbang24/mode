@@ -7,7 +7,9 @@ through the verdict store (guardrail-fingerprint keys) and the update cache
 
 from __future__ import annotations
 
+import hashlib
 import json
+import time
 from collections import defaultdict
 from pathlib import Path
 from typing import Any, Callable, Iterable
@@ -39,11 +41,13 @@ from scripts.mode.variants import (
     select_heldout_category,
     split_fn_variants,
     variant_case,
+    variant_progress_timeout,
     variant_requests,
 )
 from scripts.mode.verdicts import (
     GUARDRAILS,
     VerdictStore,
+    file_sha256,
     guardrail_fingerprint,
     load_system,
     system_fingerprint,
@@ -52,7 +56,7 @@ from scripts.mode.verdicts import (
     write_system,
 )
 from scripts.training_cases import normalize_prompt
-from scripts.mode.storage import write_json
+from scripts.mode.storage import read_jsonl, write_json
 
 DEFAULT_ROOT = Path("artifacts") / "mode"
 VERDICTS_FILE = "verdicts.jsonl"
@@ -140,6 +144,7 @@ def generate_variants(
     keep: int = 10,
     workers: int = 4,
     on_progress: Callable[[Path], None] | None = None,
+    model_timeout: float = 180,
 ) -> list[dict[str, Any]]:
     """2x generations per FN -> dedupe vs all known prompts -> harm check.
 
@@ -153,6 +158,7 @@ def generate_variants(
             variant_requests(fn, examples, tag, start_index=len(requests))
         )
     example_rows = {row["case_id"]: row for row in [*train_subset, *fn_rows]}
+    progress_timeout = variant_progress_timeout(model_timeout)
     selected = run_generation(
         requests,
         list(example_rows.values()),
@@ -162,6 +168,7 @@ def generate_variants(
         call_llm,
         workers=workers,
         on_progress=on_progress,
+        progress_timeout=progress_timeout,
     )
     checked = run_check(
         selected,
@@ -169,10 +176,23 @@ def generate_variants(
         judge,
         workers=workers,
         on_progress=on_progress,
+        progress_timeout=progress_timeout,
     )
     return [
         row for row in checked if row.get("passed") and row.get("prompt", "").strip()
     ]
+
+
+def variant_progress(progress):
+    last = {}
+
+    def report(path):
+        now = time.monotonic()
+        if path not in last or now - last[path] >= 30:
+            last[path] = now
+            progress(f"Saving variant progress: {path.name}")
+
+    return report
 
 
 def keep_missed_variants(
@@ -255,14 +275,18 @@ def assign_fn(
     keys = [normalize_prompt(row["prompt"]) for row in eligible_fn]
     if arm in ASSIGNMENTS:
         return fixed_assignment(arm, keys)
-    if arm == "no_update":
+    if arm in {"no_update", "fp_only"}:
         return {key: [] for key in keys}
+    if arm == "all_on":
+        return {key: list(GUARDRAILS) for key in keys}
     if arm == "random":
         if router_pairs is None:
             raise RuntimeError(
                 "the router arm must complete this round before the random arm"
             )
-        return random_assignment(keys, router_pairs, round_index, seed)
+        keys = list(dict.fromkeys(keys))
+        pairs = min(router_pairs, len(keys) * len(GUARDRAILS))
+        return random_assignment(keys, pairs, round_index, seed)
     if arm == "router":
         if router is None:
             raise RuntimeError("router arm needs a loaded ModeRouter")
@@ -339,8 +363,18 @@ def split_provenance_path(arm_dir: Path) -> Path:
     return arm_dir / "split" / "provenance.json"
 
 
-def round_is_cached(root: Path, arm: str, fp_mode: str, round_index: int) -> bool:
-    arm_dir = arm_round_dir(root, arm_slug(arm, fp_mode), round_index)
+def router_checkpoint_sha256(checkpoint: Path) -> str:
+    files = [
+        (path.relative_to(checkpoint).as_posix(), file_sha256(path))
+        for path in sorted(checkpoint.rglob("*")) if path.is_file()
+    ]
+    return hashlib.sha256(json.dumps(files).encode()).hexdigest()
+
+
+def round_is_cached(
+    root: Path, arm: str, fp_mode: str, round_index: int, router_sha256: str | None = None
+) -> bool:
+    arm_dir = arm_round_dir(root, arm_slug(arm, fp_mode, router_sha256), round_index)
     return (arm_dir / "measure/measures.json").is_file() and (
         arm not in ASSIGNMENTS or arm == "none" or split_provenance_path(arm_dir).is_file()
     )
@@ -657,6 +691,18 @@ def known_frozen_rows(
     return rows
 
 
+def other_variant_rows(root: Path, current: Path) -> Iterable[dict[str, Any]]:
+    for path in (root / "shared").glob("*/*/variants*"):
+        if path.parent == current:
+            continue
+        if path.suffix == ".jsonl" and path.name.startswith("variants_"):
+            yield from read_jsonl(path)
+        elif path.name == "variants.json":
+            kept = json.loads(path.read_text(encoding="utf-8")).get("kept", {})
+            for rows in kept.values():
+                yield from rows
+
+
 def make_updaters(
     *,
     upstream_dir: Path,
@@ -746,7 +792,7 @@ def run_round(ctx: dict[str, Any], arm: str, fp_mode: str, round_index: int) -> 
     test_rows, batch_size, progress.
     """
     root = Path(ctx["root"])
-    slug = arm_slug(arm, fp_mode)
+    slug = arm_slug(arm, fp_mode, ctx.get("router_sha256"))
     seed = ctx.get("seed", 42)
     progress = ctx.get("progress", print)
     batch_size = ctx.get("batch_size", 32)
@@ -808,11 +854,14 @@ def run_round(ctx: dict[str, Any], arm: str, fp_mode: str, round_index: int) -> 
                 shared,
                 fn_rows,
                 ctx["splits"]["train_subset"],
-                [*ctx["frozen_rows"](round_index), *ctx.get("test_rows", ())],
+                [*ctx["frozen_rows"](round_index), *ctx.get("test_rows", ()),
+                 *other_variant_rows(root, shared)],
                 ctx["call_llm"],
                 ctx["judge"],
                 tag=f"r{round_index}",
                 workers=ctx.get("workers", 4),
+                on_progress=variant_progress(progress) if progress is not None else None,
+                model_timeout=ctx.get("model_timeout", 180),
             )
             passing_verdicts, _seconds = evaluate_system(
                 ctx["store"], prev_system, runners,
@@ -840,20 +889,23 @@ def run_round(ctx: dict[str, Any], arm: str, fp_mode: str, round_index: int) -> 
     write_heldout_keys(
         arm_dir, plan["heldout_variants"], plan["heldout_category"]
     )
+    router_pairs = ctx["router_pairs"](round_index) if arm == "random" and ctx.get("router_pairs") else None
     assignment = {} if composition else assign_fn(
         arm,
         plan["eligible_fn"],
         router=ctx.get("router"),
-        router_pairs=ctx["router_pairs"](round_index)
-        if ctx.get("router_pairs")
-        else None,
+        router_pairs=router_pairs,
         round_index=round_index,
         seed=seed,
     )
+    pairs = assignment_pair_count(assignment)
+    budget = {} if router_pairs is None else {
+        "requested_pairs": router_pairs, "pair_shortfall": router_pairs - pairs,
+    }
     write_json(
         arm_dir / "assign" / "assignment.json",
         {"arm": arm, "fp_mode": fp_mode, "round": round_index,
-         "pairs": assignment_pair_count(assignment),
+         "pairs": pairs, **budget,
          "assignments": assignment},
     )
 

@@ -92,6 +92,15 @@ class LazyRouterTest(unittest.TestCase):
             self.assertEqual(closed, [1])
             self.assertEqual(runtime._loaded, {})
 
+    def test_replacing_checkpoint_at_same_path_reloads_model(self):
+        path = Path("/tmp/ckpt")
+        with mock.patch("scripts.mode.router.ModeRouter") as model:
+            first = runtime.LazyRouter(path, "cpu", checkpoint_sha256="a")
+            second = runtime.LazyRouter(path, "cpu", checkpoint_sha256="b")
+            first.predict("x")
+            second.predict("x")
+        self.assertEqual(model.call_args_list, [mock.call(path, "cpu"), mock.call(path, "cpu")])
+
 
 class ReleaseBeforeUpdateTest(unittest.TestCase):
     def test_piguard_and_adasteer_updaters_release_models_first(self):

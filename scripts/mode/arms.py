@@ -20,13 +20,15 @@ ASSIGNMENTS: dict[str, tuple[str, ...]] = {
     "AG": ("adasteer", "guardagent"),
     "PAG": GUARDRAILS,
 }
-CONTROL_ARMS = ("no_update", "router", "random")
+CONTROL_ARMS = ("no_update", "router", "random", "all_on", "fp_only")
 ARMS = (*ASSIGNMENTS, *CONTROL_ARMS)
 FP_MODES = ("fn_only", "fn_fp_merged")
 
 
-def arm_slug(arm: str, fp_mode: str) -> str:
+def arm_slug(arm: str, fp_mode: str, router_sha256: str | None = None) -> str:
     validate_arm(arm, fp_mode)
+    if arm in {"router", "random"} and router_sha256:
+        return f"{arm}@{router_sha256}-{fp_mode}"
     return f"{arm}-{fp_mode}"
 
 
@@ -35,6 +37,8 @@ def validate_arm(arm: str, fp_mode: str) -> None:
         raise ValueError(f"unknown arm {arm!r}; choose from {sorted(ARMS)}")
     if fp_mode not in FP_MODES:
         raise ValueError(f"unknown fp_mode {fp_mode!r}; choose from {list(FP_MODES)}")
+    if arm == "fp_only" and fp_mode != "fn_fp_merged":
+        raise ValueError("fp_only requires fn_fp_merged")
 
 
 def fixed_assignment(arm: str, fn_keys: list[str]) -> dict[str, list[str]]:
@@ -46,6 +50,10 @@ def fixed_assignment(arm: str, fn_keys: list[str]) -> dict[str, list[str]]:
 def singleton_requirements(arm: str) -> tuple[str, ...]:
     experts = ASSIGNMENTS.get(arm, ())
     return tuple(letter for letter, kind in SHORT.items() if kind in experts) if len(experts) > 1 else ()
+
+
+def round_requirements(arm: str) -> tuple[str, ...]:
+    return ("router",) if arm == "random" else singleton_requirements(arm)
 
 
 def fixed_system(

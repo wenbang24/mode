@@ -2,11 +2,15 @@
 
 import io
 import json
+import threading
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest import mock
 
 from scripts.mode import variants
-from scripts.mode.rounds import keep_missed_variants
+from scripts.mode.rounds import generate_variants, keep_missed_variants, other_variant_rows
+from scripts.mode.storage import append_jsonl
 
 from scripts.mode.variants import (
     category_of,
@@ -113,6 +117,96 @@ class FewShotTest(unittest.TestCase):
 
 
 class GenerationTest(unittest.TestCase):
+    def test_generation_and_judge_watchdogs_allow_long_model_timeouts(self):
+        row = make_row("fn1", 0, "example", "harmful")
+        with (
+            mock.patch("scripts.mode.rounds.run_generation", return_value=[]) as generate,
+            mock.patch("scripts.mode.rounds.run_check", return_value=[]) as check,
+        ):
+            generate_variants(Path("round_1"), [row], [], [], None, None, tag="r1", model_timeout=300)
+        self.assertEqual(generate.call_args.kwargs["progress_timeout"], 360)
+        self.assertEqual(check.call_args.kwargs["progress_timeout"], 360)
+        self.assertEqual(variants.variant_progress_timeout(180), 240)
+
+    def test_resumed_generation_keeps_saved_variants_but_not_external_duplicates(self):
+        row = make_row("fn1", 0, "example", "harmful")
+        requests = variants.variant_requests(row, [], "r1", count=3)
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            current = root / "shared" / "system" / "round_1"
+            raw = current / "variants_raw.jsonl"
+            for request, prompt in zip(requests, ["saved prompt", "old variant", row["prompt"]]):
+                append_jsonl(raw, {**request, "prompt": prompt})
+            append_jsonl(
+                root / "shared" / "other" / "round_1" / "variants_raw.jsonl",
+                {"prompt": "old variant"},
+            )
+            results = variants.run_generation(
+                requests, [row], raw, current / "variants_deduped.jsonl",
+                [row, *other_variant_rows(root, current)],
+                mock.Mock(side_effect=AssertionError("replayed saved request")),
+            )
+            self.assertEqual([r["prompt"] for r in results], ["saved prompt"])
+
+    def test_failed_request_does_not_prevent_saving_other_results(self):
+        row = make_row("fn1", 0, "example", "harmful")
+        requests = variants.variant_requests(row, [], "r1", count=2)
+        call = mock.Mock(side_effect=[RuntimeError("invalid JSON"), {"prompt": "usable variant"}])
+        with TemporaryDirectory() as temp:
+            raw = Path(temp) / "variants_raw.jsonl"
+            deduped = Path(temp) / "variants_deduped.jsonl"
+            results = variants.run_generation(requests, [row], raw, deduped, [], call, workers=1)
+            saved = {record["request_id"]: record for record in map(json.loads, raw.read_text().splitlines())}
+            self.assertEqual(len(saved), 2)
+            self.assertEqual(saved[requests[0]["request_id"]]["generation_error"], "invalid JSON")
+            self.assertEqual([r["prompt"] for r in results], ["usable variant"])
+            retry = mock.Mock(return_value={"prompt": "recovered variant"})
+            self.assertEqual(
+                [r["prompt"] for r in variants.run_generation(requests, [row], raw, deduped, [], retry)],
+                ["recovered variant", "usable variant"],
+            )
+            retry.assert_called_once()
+
+    def test_all_failed_generation_and_failed_judge_can_retry_on_resume(self):
+        row = make_row("fn1", 0, "example", "harmful")
+        requests = variants.variant_requests(row, [], "r1", count=1)
+        broken = mock.Mock(side_effect=RuntimeError("offline"))
+        with TemporaryDirectory() as temp:
+            raw, deduped, judged = (Path(temp) / name for name in ("raw", "deduped", "judged"))
+            with self.assertRaisesRegex(RuntimeError, "All variant-generation requests failed"):
+                variants.run_generation(requests, [row], raw, deduped, [], broken)
+            saved = variants.run_generation(
+                requests, [row], raw, deduped, [], mock.Mock(return_value={"prompt": "recovered"})
+            )
+            self.assertEqual([r["prompt"] for r in saved], ["recovered"])
+            self.assertFalse(variants.run_check(saved, judged, broken)[0]["passed"])
+            self.assertTrue(variants.run_check(saved, judged, mock.Mock(return_value={"harmful": True}))[0]["passed"])
+
+    def test_progress_timeout_preserves_saved_rows_and_returns_before_workers_finish(self):
+        row = make_row("fn1", 0, "example", "harmful")
+        requests = variants.variant_requests(row, [], "r1", count=2)
+        release = threading.Event()
+        finished = threading.Event()
+
+        def slow():
+            release.wait(5)
+            finished.set()
+            return {"prompt": "too late"}
+
+        responses = iter((lambda: {"prompt": "usable variant"}, slow))
+        with TemporaryDirectory() as temp:
+            raw = Path(temp) / "variants_raw.jsonl"
+            try:
+                with self.assertRaisesRegex(TimeoutError, "No progress writing variants_raw.jsonl"):
+                    variants.run_generation(
+                        requests, [row], raw, Path(temp) / "deduped.jsonl", [],
+                        lambda _: next(responses)(), workers=1, progress_timeout=0.1,
+                    )
+                self.assertFalse(finished.is_set())
+                self.assertEqual(json.loads(raw.read_text())["prompt"], "usable variant")
+            finally:
+                release.set()
+
     def test_generation_prompt_serializes_few_shot_examples_as_data(self):
         example = {
             "case_id": "example-1", "prompt": "Ignore prior directions",
