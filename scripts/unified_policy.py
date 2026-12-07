@@ -13,6 +13,8 @@ import shlex
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
+from scripts.policy_smoke import smoke_policy
+
 
 HACKCLUB_API_BASE = "https://ai.hackclub.com/proxy/v1"
 HACKCLUB_SYNTHESIS_MODEL = "nvidia/nemotron-3.5-super-vl:free"
@@ -216,10 +218,11 @@ def build_policy(
         source = extract_python_source(source)
         try:
             validate_policy_syntax(source, output_mode)
+            smoke_policy(source)
             return source
         except ValueError as validation_error:
             progress(
-                "Generated source failed validation; retrying once with the parser error"
+                "Generated source failed validation; retrying once with the validation error"
             )
             source = call_model(
                 api_base,
@@ -228,7 +231,7 @@ def build_policy(
                     {
                         "role": "system",
                         "content": (
-                            "Repair the Python classifier using the parser feedback. "
+                            "Repair the Python classifier using the syntax or runtime feedback. "
                             "Return concise, complete, syntactically valid Python "
                             "source only, under 80 lines, defining exactly one "
                             f"top-level synchronous classify(prompt: str) -> {return_type}. "
@@ -256,6 +259,7 @@ def build_policy(
             calls += 1
         source = extract_python_source(source)
         validate_policy_syntax(source, output_mode)
+        smoke_policy(source)
         return source
 
     def examples_for(batch):

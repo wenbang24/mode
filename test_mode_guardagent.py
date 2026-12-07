@@ -301,6 +301,34 @@ class BuildPolicySeedTest(unittest.TestCase):
                 unified_policy.build_policy(*options, initial_source=PARENT)
         self.assertEqual(urlopen.call_count, 2)
 
+    def test_iterative_repairs_runtime_regex_error_once(self):
+        invalid = (
+            "import re\ndef classify(prompt):\n"
+            "    if not prompt:\n        return False\n"
+            "    return bool(re.search('example)', prompt))"
+        )
+        options = (
+            self._rows(2), "Iterative policy update", "Boolean", 2,
+            "http://unused", "model", 1.0, lambda _: None,
+        )
+        with patch.object(unified_policy, "call_model", side_effect=[invalid, UPDATED]) as model:
+            source, stats = unified_policy.build_policy(*options, initial_source=PARENT)
+        self.assertEqual(source, UPDATED.strip())
+        self.assertEqual(stats["model_calls"], 2)
+        repair = json.loads(model.call_args.args[2][-1]["content"])
+        regex_error = r"re\.(error|PatternError): unbalanced parenthesis"
+        self.assertRegex(repair["parser_feedback"], regex_error)
+
+        with patch.object(unified_policy, "call_model", return_value=invalid) as model:
+            with self.assertRaisesRegex(ValueError, regex_error):
+                unified_policy.build_policy(*options, initial_source=PARENT)
+        self.assertEqual(model.call_count, 2)
+
+    def test_smoke_execution_rejects_nonclassifier_import(self):
+        source = "import os\ndef classify(prompt):\n    return False"
+        with self.assertRaisesRegex(ValueError, "permits only public math and re helpers"):
+            unified_policy.smoke_policy(source)
+
 
 if __name__ == "__main__":
     unittest.main()
