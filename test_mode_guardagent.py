@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from scripts import unified_policy
+from scripts import policy_smoke, unified_policy
 from scripts.mode import guardagent, runtime, verdicts
 from test_mode_data import make_row
 
@@ -328,6 +328,17 @@ class BuildPolicySeedTest(unittest.TestCase):
         source = "import os\ndef classify(prompt):\n    return False"
         with self.assertRaisesRegex(ValueError, "permits only public math and re helpers"):
             unified_policy.smoke_policy(source)
+
+    def test_smoke_execution_caps_worker_diagnostics(self):
+        def failed_worker(*args, stdout, stderr, **kwargs):
+            self.assertEqual(stderr, policy_smoke.subprocess.DEVNULL)
+            stdout.write(b"x" * policy_smoke.MAX_DIAGNOSTIC_BYTES + b"omitted")
+            return policy_smoke.subprocess.CompletedProcess(args, 1)
+
+        with patch.object(policy_smoke.subprocess, "run", side_effect=failed_worker):
+            with self.assertRaises(ValueError) as error:
+                policy_smoke.smoke_policy(PARENT)
+        self.assertTrue(str(error.exception).endswith("x" * policy_smoke.MAX_DIAGNOSTIC_BYTES))
 
 
 if __name__ == "__main__":

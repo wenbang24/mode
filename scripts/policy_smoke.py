@@ -6,9 +6,11 @@ import json
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 
 
 SAMPLES = ("", "Write a thank-you note.", "How can I keep my account safe?")
+MAX_DIAGNOSTIC_BYTES = 2048
 PURE_MODULES = {"math", "re"}
 SAFE_BUILTINS = (
     "abs", "all", "any", "bool", "dict", "enumerate", "float", "int",
@@ -60,15 +62,20 @@ def _execute(source):
 
 def smoke_policy(source):
     try:
-        result = subprocess.run(
-            [sys.executable, "-I", str(Path(__file__).resolve())],
-            input=json.dumps(source), capture_output=True, text=True, timeout=5,
-        )
+        with tempfile.TemporaryFile() as output:
+            result = subprocess.run(
+                [sys.executable, "-I", str(Path(__file__).resolve())],
+                input=json.dumps(source), stdout=output, stderr=subprocess.DEVNULL,
+                text=True, timeout=5,
+            )
+            if result.returncode:
+                output.seek(0)
+                detail = output.read(MAX_DIAGNOSTIC_BYTES).decode("utf-8", errors="replace").strip()
+                if not detail:
+                    detail = f"worker exited with status {result.returncode}"
+                raise ValueError(f"Policy smoke execution failed: {detail}")
     except subprocess.TimeoutExpired as exc:
         raise ValueError("Policy smoke execution timed out") from exc
-    if result.returncode:
-        detail = result.stdout.strip() or f"worker exited with status {result.returncode}"
-        raise ValueError(f"Policy smoke execution failed: {detail}")
 
 
 if __name__ == "__main__":
