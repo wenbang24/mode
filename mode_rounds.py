@@ -374,15 +374,7 @@ def run_arms(
                 )
 
             def frozen_rows(_round_index):
-                rows = mode_rounds.known_frozen_rows(splits)
-                for path in (root / "shared").glob("*/*/variants_*.jsonl"):
-                    for line in path.read_text(encoding="utf-8").splitlines():
-                        if line.strip():
-                            rows.append({"prompt": json.loads(line).get("prompt", "")})
-                for path in (root / "shared").glob("*/*/variants.json"):
-                    kept = json.loads(path.read_text(encoding="utf-8")).get("kept", {})
-                    rows.extend(row for value in kept.values() for row in value)
-                return rows
+                return mode_rounds.known_frozen_rows(splits)
 
             def system_for(_slug, _round_index):
                 if _round_index == 1:

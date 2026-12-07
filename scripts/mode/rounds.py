@@ -55,7 +55,7 @@ from scripts.mode.verdicts import (
     write_system,
 )
 from scripts.training_cases import normalize_prompt
-from scripts.mode.storage import write_json
+from scripts.mode.storage import read_jsonl, write_json
 
 DEFAULT_ROOT = Path("artifacts") / "mode"
 VERDICTS_FILE = "verdicts.jsonl"
@@ -686,6 +686,18 @@ def known_frozen_rows(
     return rows
 
 
+def other_variant_rows(root: Path, current: Path) -> Iterable[dict[str, Any]]:
+    for path in (root / "shared").glob("*/*/variants*"):
+        if path.parent == current:
+            continue
+        if path.suffix == ".jsonl" and path.name.startswith("variants_"):
+            yield from read_jsonl(path)
+        elif path.name == "variants.json":
+            kept = json.loads(path.read_text(encoding="utf-8")).get("kept", {})
+            for rows in kept.values():
+                yield from rows
+
+
 def make_updaters(
     *,
     upstream_dir: Path,
@@ -837,7 +849,8 @@ def run_round(ctx: dict[str, Any], arm: str, fp_mode: str, round_index: int) -> 
                 shared,
                 fn_rows,
                 ctx["splits"]["train_subset"],
-                [*ctx["frozen_rows"](round_index), *ctx.get("test_rows", ())],
+                [*ctx["frozen_rows"](round_index), *ctx.get("test_rows", ()),
+                 *other_variant_rows(root, shared)],
                 ctx["call_llm"],
                 ctx["judge"],
                 tag=f"r{round_index}",

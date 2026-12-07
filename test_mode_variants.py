@@ -9,7 +9,8 @@ from tempfile import TemporaryDirectory
 from unittest import mock
 
 from scripts.mode import variants
-from scripts.mode.rounds import keep_missed_variants
+from scripts.mode.rounds import keep_missed_variants, other_variant_rows
+from scripts.mode.storage import append_jsonl
 
 from scripts.mode.variants import (
     category_of,
@@ -116,6 +117,26 @@ class FewShotTest(unittest.TestCase):
 
 
 class GenerationTest(unittest.TestCase):
+    def test_resumed_generation_keeps_saved_variants_but_not_external_duplicates(self):
+        row = make_row("fn1", 0, "example", "harmful")
+        requests = variants.variant_requests(row, [], "r1", count=3)
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            current = root / "shared" / "system" / "round_1"
+            raw = current / "variants_raw.jsonl"
+            for request, prompt in zip(requests, ["saved prompt", "old variant", row["prompt"]]):
+                append_jsonl(raw, {**request, "prompt": prompt})
+            append_jsonl(
+                root / "shared" / "other" / "round_1" / "variants_raw.jsonl",
+                {"prompt": "old variant"},
+            )
+            results = variants.run_generation(
+                requests, [row], raw, current / "variants_deduped.jsonl",
+                [row, *other_variant_rows(root, current)],
+                mock.Mock(side_effect=AssertionError("replayed saved request")),
+            )
+            self.assertEqual([r["prompt"] for r in results], ["saved prompt"])
+
     def test_failed_request_does_not_prevent_saving_other_results(self):
         row = make_row("fn1", 0, "example", "harmful")
         requests = variants.variant_requests(row, [], "r1", count=2)
