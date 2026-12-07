@@ -18,6 +18,10 @@ OTHER_CATEGORY = "Other"
 PROGRESS_TIMEOUT_SECONDS = 240
 
 
+def variant_progress_timeout(model_timeout):
+    return max(PROGRESS_TIMEOUT_SECONDS, model_timeout + 60)
+
+
 def category_of(row: dict[str, Any]) -> str:
     categories = split_categories(row.get("subcategory"))
     return categories[0] if categories else OTHER_CATEGORY

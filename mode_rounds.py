@@ -405,6 +405,7 @@ def run_arms(
                 "seed": 42,
                 "runners_for": runners_for,
                 "call_llm": call_llm,
+                "model_timeout": _timeout,
                 "judge": judge,
                 "updaters": updaters,
                 "updates_root": root / "updates",

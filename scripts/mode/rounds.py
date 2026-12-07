@@ -41,6 +41,7 @@ from scripts.mode.variants import (
     select_heldout_category,
     split_fn_variants,
     variant_case,
+    variant_progress_timeout,
     variant_requests,
 )
 from scripts.mode.verdicts import (
@@ -143,6 +144,7 @@ def generate_variants(
     keep: int = 10,
     workers: int = 4,
     on_progress: Callable[[Path], None] | None = None,
+    model_timeout: float = 180,
 ) -> list[dict[str, Any]]:
     """2x generations per FN -> dedupe vs all known prompts -> harm check.
 
@@ -156,6 +158,7 @@ def generate_variants(
             variant_requests(fn, examples, tag, start_index=len(requests))
         )
     example_rows = {row["case_id"]: row for row in [*train_subset, *fn_rows]}
+    progress_timeout = variant_progress_timeout(model_timeout)
     selected = run_generation(
         requests,
         list(example_rows.values()),
@@ -165,6 +168,7 @@ def generate_variants(
         call_llm,
         workers=workers,
         on_progress=on_progress,
+        progress_timeout=progress_timeout,
     )
     checked = run_check(
         selected,
@@ -172,6 +176,7 @@ def generate_variants(
         judge,
         workers=workers,
         on_progress=on_progress,
+        progress_timeout=progress_timeout,
     )
     return [
         row for row in checked if row.get("passed") and row.get("prompt", "").strip()
@@ -856,6 +861,7 @@ def run_round(ctx: dict[str, Any], arm: str, fp_mode: str, round_index: int) -> 
                 tag=f"r{round_index}",
                 workers=ctx.get("workers", 4),
                 on_progress=variant_progress(progress) if progress is not None else None,
+                model_timeout=ctx.get("model_timeout", 180),
             )
             passing_verdicts, _seconds = evaluate_system(
                 ctx["store"], prev_system, runners,

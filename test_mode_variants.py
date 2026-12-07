@@ -9,7 +9,7 @@ from tempfile import TemporaryDirectory
 from unittest import mock
 
 from scripts.mode import variants
-from scripts.mode.rounds import keep_missed_variants, other_variant_rows
+from scripts.mode.rounds import generate_variants, keep_missed_variants, other_variant_rows
 from scripts.mode.storage import append_jsonl
 
 from scripts.mode.variants import (
@@ -117,6 +117,17 @@ class FewShotTest(unittest.TestCase):
 
 
 class GenerationTest(unittest.TestCase):
+    def test_generation_and_judge_watchdogs_allow_long_model_timeouts(self):
+        row = make_row("fn1", 0, "example", "harmful")
+        with (
+            mock.patch("scripts.mode.rounds.run_generation", return_value=[]) as generate,
+            mock.patch("scripts.mode.rounds.run_check", return_value=[]) as check,
+        ):
+            generate_variants(Path("round_1"), [row], [], [], None, None, tag="r1", model_timeout=300)
+        self.assertEqual(generate.call_args.kwargs["progress_timeout"], 360)
+        self.assertEqual(check.call_args.kwargs["progress_timeout"], 360)
+        self.assertEqual(variants.variant_progress_timeout(180), 240)
+
     def test_resumed_generation_keeps_saved_variants_but_not_external_duplicates(self):
         row = make_row("fn1", 0, "example", "harmful")
         requests = variants.variant_requests(row, [], "r1", count=3)
