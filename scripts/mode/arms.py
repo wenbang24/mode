@@ -37,6 +37,8 @@ def validate_arm(arm: str, fp_mode: str) -> None:
         raise ValueError(f"unknown arm {arm!r}; choose from {sorted(ARMS)}")
     if fp_mode not in FP_MODES:
         raise ValueError(f"unknown fp_mode {fp_mode!r}; choose from {list(FP_MODES)}")
+    if arm == "fp_only" and fp_mode != "fn_fp_merged":
+        raise ValueError("fp_only requires fn_fp_merged")
 
 
 def fixed_assignment(arm: str, fn_keys: list[str]) -> dict[str, list[str]]:

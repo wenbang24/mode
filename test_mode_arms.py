@@ -161,6 +161,11 @@ class ArmAssignmentTest(unittest.TestCase):
         none = fixed_assignment("none", self.keys)
         self.assertTrue(all(value == [] for value in none.values()))
 
+    def test_fp_only_requires_false_block_training(self):
+        with self.assertRaisesRegex(ValueError, "fp_only requires fn_fp_merged"):
+            arm_slug("fp_only", "fn_only")
+        self.assertEqual(arm_slug("fp_only", "fn_fp_merged"), "fp_only-fn_fp_merged")
+
     def test_random_assignment_samples_pairs(self):
         assignment = random_assignment(self.keys, 4, round_index=1, seed=42)
         pairs = sum(len(value) for value in assignment.values())

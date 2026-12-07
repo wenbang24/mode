@@ -35,7 +35,8 @@ def title(mo):
       it blocked the prompt (`fn_only` ignores false positives).
     - For RQ2, supply the trained router checkpoint. Random matches the router's
       per-round assignment budget; all-on updates all three on its own misses.
-      The no-update control stays frozen, while FP-only handles false blocks.
+      The no-update control stays frozen, while FP-only handles false blocks
+      and requires `fn_fp_merged`.
 
     Every step is resumable and shared across arms through the verdict store
     and content-addressed update cache in `artifacts/mode/`. GuardAgent
@@ -427,6 +428,8 @@ def run_arms(
                 for selected in arms_control.value
                 for dependency in (*mode_arms.round_requirements(selected), selected)
             )
+            for arm in _schedule:
+                mode_arms.validate_arm(arm, fp_mode)
             _router_sha256 = None
             if "router" in _schedule:
                 _checkpoint = Path(router_checkpoint_control.value).expanduser().resolve()
