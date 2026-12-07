@@ -473,6 +473,8 @@ def run_arms(
                         break
                     try:
                         outcome = mode_rounds.run_round(ctx, arm, fp_mode, _round_index)
+                    except TimeoutError:
+                        raise
                     except Exception as exc:
                         results.append(
                             {"arm": _slug, "round": _round_index, "status": f"failed: {exc}"}

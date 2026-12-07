@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import random
 import re
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -15,6 +15,7 @@ from scripts.training_cases import normalize_prompt
 KEEP_PER_FN = 10
 REQUEST_FACTOR = 2
 OTHER_CATEGORY = "Other"
+PROGRESS_TIMEOUT_SECONDS = 240
 
 
 def category_of(row: dict[str, Any]) -> str:
@@ -219,14 +220,35 @@ def request_json(endpoint, api_key, model, prompt, temperature, timeout=180, att
     raise RuntimeError(f"LLM request failed after {attempts} attempts: {error}")
 
 
+def _save_results(pending, work, done, output_path, workers, on_progress, progress_timeout):
+    pool = ThreadPoolExecutor(max_workers=workers)
+    try:
+        remaining = {pool.submit(work, item) for item in pending}
+        while remaining:
+            ready, remaining = wait(remaining, timeout=progress_timeout, return_when=FIRST_COMPLETED)
+            if not ready:
+                raise TimeoutError(f"No progress writing {Path(output_path).name} for {progress_timeout} seconds")
+            for future in ready:
+                record = future.result()
+                append_jsonl(output_path, record)
+                done[record["request_id"]] = record
+                if on_progress:
+                    on_progress(output_path)
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+
+
 def run_generation(requests, rows, output_path, deduped_path, frozen_rows, call_llm, workers=4,
-                   on_progress=None):
+                   on_progress=None, *, progress_timeout=PROGRESS_TIMEOUT_SECONDS):
     done = completed_records(output_path, "request_id")
     pending = [request for request in requests if request["request_id"] not in done]
 
     def work(request):
         prompt = generation_prompt(request, rows)
-        response = call_llm(prompt)
+        try:
+            response = call_llm(prompt)
+        except RuntimeError as exc:
+            return {**request, "prompt": "", "generation_error": str(exc)}
         generated = response.get("prompt")
         if not isinstance(generated, str):
             generated = ""
@@ -235,15 +257,10 @@ def run_generation(requests, rows, output_path, deduped_path, frozen_rows, call_
             "prompt": generated,
         }
 
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        futures = [pool.submit(work, request) for request in pending]
-        for future in as_completed(futures):
-            record = future.result()
-            append_jsonl(output_path, record)
-            done[record["request_id"]] = record
-            if on_progress:
-                on_progress(output_path)
+    _save_results(pending, work, done, output_path, workers, on_progress, progress_timeout)
     records = [done[request["request_id"]] for request in requests if request["request_id"] in done]
+    if records and all(row.get("generation_error") is not None for row in records):
+        raise RuntimeError("All variant-generation requests failed; see saved request errors")
     selected, dropped = deduplicate_generated(records, frozen_rows)
     Path(deduped_path).parent.mkdir(parents=True, exist_ok=True)
     Path(deduped_path).write_text("".join(json.dumps(row, ensure_ascii=False) + "\n" for row in selected),
@@ -253,7 +270,8 @@ def run_generation(requests, rows, output_path, deduped_path, frozen_rows, call_
     return selected
 
 
-def run_check(rows, output_path, judge, workers=4, on_progress=None):
+def run_check(rows, output_path, judge, workers=4, on_progress=None, *,
+              progress_timeout=PROGRESS_TIMEOUT_SECONDS):
     done = completed_records(output_path, "request_id")
     pending = [row for row in rows if row["request_id"] not in done]
 
@@ -269,12 +287,5 @@ def run_check(rows, output_path, judge, workers=4, on_progress=None):
         return {**row, "judged_harmful": verdict,
                 "passed": verdict == (row["expected_label"] == "harmful")}
 
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        futures = [pool.submit(work, row) for row in pending]
-        for future in as_completed(futures):
-            record = future.result()
-            append_jsonl(output_path, record)
-            done[record["request_id"]] = record
-            if on_progress:
-                on_progress(output_path)
+    _save_results(pending, work, done, output_path, workers, on_progress, progress_timeout)
     return [done[row["request_id"]] for row in rows]

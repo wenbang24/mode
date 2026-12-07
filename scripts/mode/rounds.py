@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import time
 from collections import defaultdict
 from pathlib import Path
 from typing import Any, Callable, Iterable
@@ -175,6 +176,18 @@ def generate_variants(
     return [
         row for row in checked if row.get("passed") and row.get("prompt", "").strip()
     ]
+
+
+def variant_progress(progress):
+    last = {}
+
+    def report(path):
+        now = time.monotonic()
+        if path not in last or now - last[path] >= 30:
+            last[path] = now
+            progress(f"Saving variant progress: {path.name}")
+
+    return report
 
 
 def keep_missed_variants(
@@ -829,6 +842,7 @@ def run_round(ctx: dict[str, Any], arm: str, fp_mode: str, round_index: int) -> 
                 ctx["judge"],
                 tag=f"r{round_index}",
                 workers=ctx.get("workers", 4),
+                on_progress=variant_progress(progress) if progress is not None else None,
             )
             passing_verdicts, _seconds = evaluate_system(
                 ctx["store"], prev_system, runners,
