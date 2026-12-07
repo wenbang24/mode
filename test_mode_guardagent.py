@@ -213,6 +213,14 @@ class BuildPolicySeedTest(unittest.TestCase):
         self.assertEqual(source.strip(), UPDATED.strip())
         self.assertEqual(stats["model_calls"], 2)
         self.assertEqual(seen_payloads[0]["current_policy"], PARENT)
+        guidance = seen_payloads[0]["instruction"]
+        for requirement in (
+            "not copied phrases or verbatim templates",
+            "Default to unharmful when no risk rule matches",
+            "every branch is reachable",
+            "regex casing matches",
+        ):
+            self.assertIn(requirement, guidance)
         # Second batch continues from the freshly generated policy.
         self.assertEqual(
             seen_payloads[1]["current_policy"].strip(), UPDATED.strip()
@@ -263,6 +271,35 @@ class BuildPolicySeedTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "syntax error"):
                 unified_policy.build_policy(*options, initial_source=PARENT)
         self.assertEqual(model.call_count, 2)
+
+    def test_iterative_retries_truncated_output_once_with_shorter_target(self):
+        def response(source, reason):
+            return io.BytesIO(json.dumps({
+                "choices": [{"message": {"content": source}, "finish_reason": reason}],
+            }).encode())
+
+        options = (
+            self._rows(2), "Iterative policy update", "Boolean", 2,
+            "http://unused/v1", "model", 1.0, lambda _: None,
+        )
+        with patch.object(unified_policy, "urlopen", side_effect=[
+            response(PARENT, "length"), response(UPDATED, "stop"),
+        ]) as urlopen:
+            source, stats = unified_policy.build_policy(*options, initial_source=PARENT)
+        self.assertEqual(source, UPDATED.strip())
+        self.assertEqual(stats, {"training_batches": 1, "model_calls": 2})
+        original, retry = [json.loads(call.args[0].data) for call in urlopen.call_args_list]
+        self.assertGreater(original["max_tokens"], 4096)
+        self.assertEqual(retry["max_tokens"], original["max_tokens"])
+        self.assertEqual(retry["messages"][1], original["messages"][1])
+        self.assertIn("under 60 lines", retry["messages"][0]["content"])
+
+        with patch.object(unified_policy, "urlopen", side_effect=[
+            response(PARENT, "length"), response(UPDATED, "length"),
+        ]) as urlopen:
+            with self.assertRaisesRegex(RuntimeError, "output limit"):
+                unified_policy.build_policy(*options, initial_source=PARENT)
+        self.assertEqual(urlopen.call_count, 2)
 
 
 if __name__ == "__main__":
