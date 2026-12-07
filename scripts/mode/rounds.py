@@ -7,6 +7,7 @@ through the verdict store (guardrail-fingerprint keys) and the update cache
 
 from __future__ import annotations
 
+import hashlib
 import json
 from collections import defaultdict
 from pathlib import Path
@@ -44,6 +45,7 @@ from scripts.mode.variants import (
 from scripts.mode.verdicts import (
     GUARDRAILS,
     VerdictStore,
+    file_sha256,
     guardrail_fingerprint,
     load_system,
     system_fingerprint,
@@ -341,8 +343,18 @@ def split_provenance_path(arm_dir: Path) -> Path:
     return arm_dir / "split" / "provenance.json"
 
 
-def round_is_cached(root: Path, arm: str, fp_mode: str, round_index: int) -> bool:
-    arm_dir = arm_round_dir(root, arm_slug(arm, fp_mode), round_index)
+def router_checkpoint_sha256(checkpoint: Path) -> str:
+    files = [
+        (path.relative_to(checkpoint).as_posix(), file_sha256(path))
+        for path in sorted(checkpoint.rglob("*")) if path.is_file()
+    ]
+    return hashlib.sha256(json.dumps(files).encode()).hexdigest()
+
+
+def round_is_cached(
+    root: Path, arm: str, fp_mode: str, round_index: int, router_sha256: str | None = None
+) -> bool:
+    arm_dir = arm_round_dir(root, arm_slug(arm, fp_mode, router_sha256), round_index)
     return (arm_dir / "measure/measures.json").is_file() and (
         arm not in ASSIGNMENTS or arm == "none" or split_provenance_path(arm_dir).is_file()
     )
@@ -748,7 +760,7 @@ def run_round(ctx: dict[str, Any], arm: str, fp_mode: str, round_index: int) -> 
     test_rows, batch_size, progress.
     """
     root = Path(ctx["root"])
-    slug = arm_slug(arm, fp_mode)
+    slug = arm_slug(arm, fp_mode, ctx.get("router_sha256"))
     seed = ctx.get("seed", 42)
     progress = ctx.get("progress", print)
     batch_size = ctx.get("batch_size", 32)

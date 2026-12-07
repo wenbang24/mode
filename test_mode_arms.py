@@ -45,6 +45,9 @@ class ArmAssignmentTest(unittest.TestCase):
             checkpoint = root / "checkpoint"
             checkpoint.mkdir()
             (checkpoint / "config.json").write_text("{}")
+            weights = checkpoint / "model.safetensors"
+            weights.write_bytes(b"router A")
+            router_sha256 = rounds.router_checkpoint_sha256(checkpoint)
             runtime = Mock()
             controls = {
                 "arms_control": ["random", "all_on", "fp_only", "no_update"],
@@ -57,13 +60,17 @@ class ArmAssignmentTest(unittest.TestCase):
                 self.assertEqual(fp_mode, "fn_fp_merged")
                 self.assertIs(ctx["router"], runtime.LazyRouter.return_value)
                 if arm == "router":
-                    directory = rounds.arm_round_dir(root, arm_slug(arm, fp_mode), index)
+                    directory = rounds.arm_round_dir(root, arm_slug(arm, fp_mode, ctx["router_sha256"]), index)
                     for file, data in (("assign/assignment.json", '{"pairs": 2}'), ("measure/measures.json", "{}")):
                         path = directory / file
                         path.parent.mkdir(parents=True)
                         path.write_text(data)
                 elif arm == "random":
                     self.assertEqual(ctx["router_pairs"](index), 2)
+                    directory = rounds.arm_round_dir(root, arm_slug(arm, fp_mode, ctx["router_sha256"]), index)
+                    path = directory / "measure/measures.json"
+                    path.parent.mkdir(parents=True)
+                    path.write_text("{}")
                 return {"status": "done"}
 
             with patch.object(rounds, "make_updaters"), patch.object(rounds, "run_round", side_effect=run_round) as run:
@@ -82,9 +89,15 @@ class ArmAssignmentTest(unittest.TestCase):
                     os=Mock(), positive_timeout=float, request_json=Mock(), root=root,
                     s0={"adasteer": "s0"}, splits={"rounds": [[]]}, store=None, verify_bundle=Mock(),
                 )
-            runtime.LazyRouter.assert_called_once_with(checkpoint, "cuda")
+            runtime.LazyRouter.assert_called_once_with(checkpoint, "cuda", checkpoint_sha256=router_sha256)
             self.assertEqual([call.args[1] for call in run.call_args_list], ["router", "random", "all_on", "fp_only", "no_update"])
             self.assertTrue(all(result["status"] == "done" for result in defs["results"]))
+            weights.write_bytes(b"router B")
+            new_sha = rounds.router_checkpoint_sha256(checkpoint)
+            self.assertNotEqual(new_sha, router_sha256)
+            for arm in ("router", "random"):
+                self.assertTrue(rounds.round_is_cached(root, arm, "fn_fp_merged", 1, router_sha256))
+                self.assertFalse(rounds.round_is_cached(root, arm, "fn_fp_merged", 1, new_sha))
             self.assertEqual(rounds.assign_fn("all_on", [make_row("a", 0, "alpha", "harmful")], round_index=1),
                              {"alpha": ["piguard", "adasteer", "guardagent"]})
             self.assertEqual(arms.singleton_requirements("all_on"), ())

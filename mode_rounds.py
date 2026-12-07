@@ -427,27 +427,32 @@ def run_arms(
                 for selected in arms_control.value
                 for dependency in (*mode_arms.round_requirements(selected), selected)
             )
+            _router_sha256 = None
             if "router" in _schedule:
                 _checkpoint = Path(router_checkpoint_control.value).expanduser().resolve()
                 if not (_checkpoint / "config.json").is_file():
                     raise ValueError("Select a trained RQ2 router checkpoint")
-                ctx["router"] = mode_runtime.LazyRouter(_checkpoint, device or "auto")
+                _router_sha256 = mode_rounds.router_checkpoint_sha256(_checkpoint)
+                ctx["router_sha256"] = _router_sha256
+                ctx["router"] = mode_runtime.LazyRouter(
+                    _checkpoint, device or "auto", checkpoint_sha256=_router_sha256
+                )
 
                 def router_pairs(round_index):
                     _assignment = mode_rounds.arm_round_dir(
-                        root, mode_arms.arm_slug("router", fp_mode), round_index
+                        root, mode_arms.arm_slug("router", fp_mode, _router_sha256), round_index
                     ) / "assign/assignment.json"
                     return json.loads(_assignment.read_bytes())["pairs"]
 
                 ctx["router_pairs"] = router_pairs
             for arm in _schedule:
-                _slug = mode_arms.arm_slug(arm, fp_mode)
+                _slug = mode_arms.arm_slug(arm, fp_mode, _router_sha256)
                 _requirements = [
                     mode_arms.arm_slug(letter, fp_mode)
                     for letter in mode_arms.singleton_requirements(arm)
                 ]
                 for _round_index in range(1, len(splits["rounds"]) + 1):
-                    if mode_rounds.round_is_cached(root, arm, fp_mode, _round_index):
+                    if mode_rounds.round_is_cached(root, arm, fp_mode, _round_index, _router_sha256):
                         results.append({"arm": _slug, "round": _round_index, "status": "done (cached)"})
                         continue
                     _missing = [
@@ -456,9 +461,9 @@ def run_arms(
                                 / "update/system.json").is_file()
                     ]
                     if arm == "random" and not mode_rounds.round_is_cached(
-                        root, "router", fp_mode, _round_index
+                        root, "router", fp_mode, _round_index, _router_sha256
                     ):
-                        _missing.append(mode_arms.arm_slug("router", fp_mode))
+                        _missing.append(mode_arms.arm_slug("router", fp_mode, _router_sha256))
                     if _missing:
                         results.append({"arm": _slug, "round": _round_index,
                                         "status": f"waiting for {', '.join(_missing)}"})
