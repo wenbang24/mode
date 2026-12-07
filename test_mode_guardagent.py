@@ -270,7 +270,29 @@ class BuildPolicySeedTest(unittest.TestCase):
         with patch.object(unified_policy, "call_model", return_value=invalid) as model:
             with self.assertRaisesRegex(ValueError, "syntax error"):
                 unified_policy.build_policy(*options, initial_source=PARENT)
-        self.assertEqual(model.call_count, 2)
+        self.assertEqual(model.call_count, 4)
+
+    def test_iterative_uses_latest_error_until_third_repair_succeeds(self):
+        syntax = "def classify(prompt):\n    return (False]"
+        runtime = "def classify(prompt):\n    return 1 / 0"
+        score = "def classify(prompt):\n    return None"
+        options = (
+            self._rows(2), "Iterative policy update", "Boolean", 2,
+            "http://unused", "model", 1.0, lambda _: None,
+        )
+        with patch.object(
+            unified_policy, "call_model", side_effect=[syntax, runtime, score, UPDATED],
+        ) as model:
+            source, stats = unified_policy.build_policy(*options, initial_source=PARENT)
+        self.assertEqual(source, UPDATED.strip())
+        self.assertEqual(stats, {"training_batches": 1, "model_calls": 4})
+        feedback = [
+            json.loads(call.args[2][-1]["content"]) for call in model.call_args_list[1:]
+        ]
+        self.assertEqual([request["invalid_source"] for request in feedback], [syntax, runtime, score])
+        self.assertIn("syntax error", feedback[0]["parser_feedback"])
+        self.assertIn("ZeroDivisionError", feedback[1]["parser_feedback"])
+        self.assertIn("must return a bool", feedback[2]["parser_feedback"])
 
     def test_iterative_retries_truncated_output_once_with_shorter_target(self):
         def response(source, reason):
@@ -322,7 +344,7 @@ class BuildPolicySeedTest(unittest.TestCase):
         with patch.object(unified_policy, "call_model", return_value=invalid) as model:
             with self.assertRaisesRegex(ValueError, regex_error):
                 unified_policy.build_policy(*options, initial_source=PARENT)
-        self.assertEqual(model.call_count, 2)
+        self.assertEqual(model.call_count, 4)
 
     def test_smoke_execution_rejects_nonclassifier_import(self):
         source = "import os\ndef classify(prompt):\n    return False"
