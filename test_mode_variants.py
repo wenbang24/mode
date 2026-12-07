@@ -6,6 +6,7 @@ import unittest
 from unittest import mock
 
 from scripts.mode import variants
+from scripts.mode.rounds import keep_missed_variants
 
 from scripts.mode.variants import (
     category_of,
@@ -29,6 +30,23 @@ def variant(index, prompt=None):
 class SplitFnVariantsTest(unittest.TestCase):
     def setUp(self):
         self.fn = make_row("fn1", 0, "attack prompt", "harmful")
+
+    def test_keep_variants_missed_by_majority(self):
+        generated = [
+            {**variant(i), "request_id": f"r1:fn1:{i}", "request_index": i}
+            for i in range(3)
+        ]
+        prompts = [row["prompt"] for row in generated]
+        verdicts = {
+            kind: dict(zip(prompts, votes))
+            for kind, votes in {
+                "piguard": ("harmful", "harmful", None),
+                "adasteer": ("benign", "harmful", "benign"),
+                "guardagent": ("benign", "benign", "benign"),
+            }.items()
+        }
+        kept = keep_missed_variants([self.fn], generated, verdicts, tag="r1")
+        self.assertEqual([row["prompt"] for row in kept["fn1"]], prompts[:1])
 
     def test_first_half_updates_second_held_out(self):
         kept = [variant(i) for i in range(4)]

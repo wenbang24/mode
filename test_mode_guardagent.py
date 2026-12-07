@@ -240,6 +240,30 @@ class BuildPolicySeedTest(unittest.TestCase):
             )
         self.assertIsNone(seen_payloads[0]["current_policy"])
 
+    def test_iterative_repairs_the_failed_batch_once(self):
+        invalid = "def classify(prompt):\n    return (False]"
+        options = (
+            self._rows(), "Iterative policy update", "Boolean", 2,
+            "http://unused", "model", 1.0, lambda _: None,
+        )
+        with patch.object(unified_policy, "call_model", side_effect=[invalid, UPDATED, PARENT]) as model:
+            source, stats = unified_policy.build_policy(*options, initial_source=PARENT)
+        self.assertEqual(source, PARENT.strip())
+        self.assertEqual(stats, {"training_batches": 2, "model_calls": 3})
+        first, repair, next_batch = [
+            json.loads(call.args[2][-1]["content"]) for call in model.call_args_list
+        ]
+        self.assertEqual(repair["new_labeled_examples"], first["new_labeled_examples"])
+        self.assertEqual(repair["current_policy"], PARENT)
+        self.assertEqual(repair["invalid_source"], invalid)
+        self.assertIn("syntax error", repair["parser_feedback"])
+        self.assertEqual(next_batch["current_policy"], UPDATED.strip())
+
+        with patch.object(unified_policy, "call_model", return_value=invalid) as model:
+            with self.assertRaisesRegex(ValueError, "syntax error"):
+                unified_policy.build_policy(*options, initial_source=PARENT)
+        self.assertEqual(model.call_count, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

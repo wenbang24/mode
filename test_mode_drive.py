@@ -1,15 +1,17 @@
 """Offline tests for the Drive create-or-overwrite upload path."""
 
 import importlib.util
+import json
 from pathlib import Path
 import tempfile
 import unittest
 from types import SimpleNamespace
 
 import marimo as mo
+import mode_router
 import mode_rounds
 
-from scripts.mode import storage
+from scripts.mode import failures, storage
 from scripts.mode.storage import drive_put_file, finish_step
 
 
@@ -101,6 +103,56 @@ class _FakeMemoryFS:
 
 
 class FinishStepTest(unittest.TestCase):
+    def test_rq2_default_upload_excludes_working_files(self):
+        fs = _FakeMemoryFS()
+        with tempfile.TemporaryDirectory() as temporary:
+            workspace = Path(temporary)
+            _, paths = mode_router.router_paths.run(
+                Path=Path, WORKSPACE=workspace,
+                mode_rounds=SimpleNamespace(
+                    verdicts_path=lambda workspace: workspace / "verdicts.jsonl",
+                    shared_dir=lambda root, *_: root / "shared",
+                ),
+                mode_verdicts=SimpleNamespace(VerdictStore=lambda path: path),
+                router_dir_control=SimpleNamespace(value=workspace / "artifacts/mode/router/majority"),
+                s0={},
+            )
+            root, output = paths["root"], paths["router_dir"]
+            for name in ("piguard_cache/bundle.json", "updates/piguard/fold/version/best_model.pth"):
+                artifact = root / name
+                artifact.parent.mkdir(parents=True, exist_ok=True)
+                artifact.write_bytes(b"working file")
+            storage.write_json(output / "done.json", {"primary_vote": "majority"})
+            (output / "rows-cross_fit.jsonl").write_bytes(b"labels")
+            mode_router.upload.run(
+                drive_control=SimpleNamespace(value=True), fs=fs, mo=mo,
+                router_dir=output, mode_storage=storage, json=json,
+                mode_failures=failures,
+            )
+            self.assertEqual(set(fs.files), {
+                "MoDE/rq2/majority/done.json", "MoDE/rq2/majority/rows-cross_fit.jsonl",
+            })
+
+    def test_rq2_upload_rejects_legacy_or_veto_completion(self):
+        fs = _FakeMemoryFS()
+        destination = "MoDE/rq2/majority/rows-cross_fit.jsonl"
+        fs.files[destination] = b"existing majority labels"
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "rows-cross_fit.jsonl").write_bytes(b"selected output")
+            for done in ({}, {"primary_vote": "veto"}, {"primary_vote": "majority"}):
+                with self.subTest(done=done):
+                    storage.write_json(root / "done.json", done)
+                    mode_router.upload.run(
+                        drive_control=SimpleNamespace(value=True), fs=fs, mo=mo,
+                        router_dir=root, mode_storage=storage, json=json,
+                        mode_failures=failures,
+                    )
+                    expected = (b"selected output" if done.get("primary_vote") == "majority"
+                                else b"existing majority labels")
+                    self.assertEqual(fs.files[destination], expected)
+                    self.assertEqual(json.loads((root / "done.json").read_bytes()), done)
+
     def test_rq1_notebook_upload_preserves_legacy_files(self):
         fs = _FakeMemoryFS()
         report = "arms/P-fn_only/round_1/measure/measures.json"
@@ -116,7 +168,7 @@ class FinishStepTest(unittest.TestCase):
                 root=root, mode_storage=storage,
             )
         self.assertEqual(fs.files[legacy], b"legacy")
-        self.assertEqual(fs.files[f"MoDE/rq1/frozen-experts/{report}"], b"frozen")
+        self.assertEqual(fs.files[f"MoDE/rq1/frozen-experts/majority/{report}"], b"frozen")
 
     def test_finish_step_uploads_done_marker_last_and_skips_checkpoints(self):
         if importlib.util.find_spec("fsspec"):

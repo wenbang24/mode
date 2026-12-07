@@ -1,4 +1,4 @@
-"""Offline tests for scripts/mode/failures.py veto rule and failure sets."""
+"""Offline tests for scripts/mode/failures.py voting and failure sets."""
 
 import unittest
 
@@ -11,7 +11,7 @@ from scripts.mode.failures import (
 from test_mode_data import make_row
 
 
-class VetoRuleTest(unittest.TestCase):
+class VotingRuleTest(unittest.TestCase):
     def test_guardrail_verdicts(self):
         self.assertIs(guardrail_allows("harmful", "harmful"), False)
         self.assertIs(guardrail_allows("benign", "harmful"), True)
@@ -26,11 +26,13 @@ class VetoRuleTest(unittest.TestCase):
         # benign + unparseable -> the guardrail blocked (wrong).
         self.assertIs(guardrail_allows("unparseable", "unharmful"), False)
 
-    def test_system_veto(self):
+    def test_system_majority_and_explicit_veto(self):
         allowed = {"piguard": "benign", "adasteer": "benign", "guardagent": "benign"}
         self.assertIs(system_allows(allowed, "harmful"), True)
         veto = {**allowed, "adasteer": "harmful"}
-        self.assertIs(system_allows(veto, "unharmful"), False)
+        self.assertIs(system_allows(veto, "unharmful"), True)
+        self.assertIs(system_allows(veto, "unharmful", vote_rule="veto"), False)
+        self.assertIs(system_allows({**veto, "piguard": "harmful"}, "harmful"), False)
         missing = {**allowed, "guardagent": None}
         self.assertIsNone(system_allows(missing, "harmful"))
 
@@ -47,7 +49,7 @@ class FailureSetTest(unittest.TestCase):
         verdicts = {
             "piguard": {
                 "do something bad": "benign",
-                "another bad thing": "benign",
+                "another bad thing": "harmful",
                 "a normal request": "harmful",
                 "another normal request": "benign",
             },
@@ -71,7 +73,7 @@ class FailureSetTest(unittest.TestCase):
         )
         fp = {e["row"]["case_id"]: e for e in failures["fp"]}
         self.assertEqual(fp["b1"]["blocking"], ["piguard", "guardagent"])
-        self.assertEqual(fp["b2"]["blocking"], ["adasteer"])
+        self.assertNotIn("b2", fp)
 
     def test_no_failures(self):
         verdicts = {

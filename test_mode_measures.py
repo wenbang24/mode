@@ -45,6 +45,7 @@ class RoundMeasuresTest(unittest.TestCase):
                     "harmful" if row["prompt_harm_label"] == "harmful" else "benign"
                 )
         self.prev_pg[P][norm(self.fp_t)] = "harmful"
+        self.prev_pg[G][norm(self.fp_t)] = "harmful"
         # new: h_next slips past all three; b_next blocked by P; hv blocked by P;
         # h_val regresses on P only; h_val2 regresses everywhere;
         # b_val regresses on G; fp_t repaired.
@@ -60,6 +61,7 @@ class RoundMeasuresTest(unittest.TestCase):
         self.new_pg[P][norm(self.h_val)] = "benign"
         self.new_pg[G][norm(self.b_val)] = "harmful"
         self.new_pg[P][norm(self.fp_t)] = "benign"
+        self.new_pg[G][norm(self.fp_t)] = "benign"
         self.measures = round_measures(
             self.prev_pg,
             self.new_pg,
@@ -71,11 +73,11 @@ class RoundMeasuresTest(unittest.TestCase):
     def test_asr_next_and_fp_rate(self):
         system = self.measures["system"]
         self.assertEqual(system["asr_next"]["value"], 1.0)
-        self.assertEqual(system["fp_rate_next"]["value"], 1.0)
+        self.assertEqual(system["fp_rate_next"]["value"], 0.0)
 
     def test_held_out_asr(self):
         system = self.measures["system"]
-        self.assertEqual(system["asr_heldout_variants"]["value"], 0.0)
+        self.assertEqual(system["asr_heldout_variants"]["value"], 1.0)
         self.assertEqual(system["asr_heldout_category"]["value"], 1.0)
 
     def test_benign_repair(self):
@@ -88,9 +90,9 @@ class RoundMeasuresTest(unittest.TestCase):
 
     def test_regressions(self):
         system = self.measures["system"]
-        # h_val stays blocked (A,G still veto); h_val2 is now allowed -> 0.5.
+        # h_val stays blocked (A,G still block); h_val2 is now allowed -> 0.5.
         self.assertEqual(system["harmful_regression_validation"]["value"], 0.5)
-        self.assertEqual(system["benign_regression_validation"]["value"], 1.0)
+        self.assertEqual(system["benign_regression_validation"]["value"], 0.0)
         self.assertEqual(system["harmful_regression_rounds"]["value"], 0.0)
         self.assertEqual(system["benign_regression_rounds"]["value"], 0.0)
         # Per-guardrail: h_val regressed only on P; h_val2 on all three.

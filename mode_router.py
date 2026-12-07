@@ -35,7 +35,7 @@ def title(mo):
        (per-guardrail BCE on the option-letter logit; 10% label-pattern
        holdout for checkpoint selection; no calibration).
 
-    The trained checkpoint lands in `artifacts/mode/router/checkpoint` —
+    The trained checkpoint lands in `artifacts/mode/router/majority/checkpoint` —
     point mode_rounds' router control at it.
     """)
     return
@@ -177,7 +177,7 @@ def controls(FIXED_MODES, WORKSPACE, mo):
         full_width=True,
     )
     router_dir_control = mo.ui.text(
-        value=str(WORKSPACE / "artifacts/mode/router"),
+        value=str(WORKSPACE / "artifacts/mode/router/majority"),
         label="Router output directory",
         full_width=True,
     )
@@ -249,9 +249,10 @@ def experiment(Path, mode_data, mode_verdicts, read_cases, s0_control, splits_co
 
 @app.cell
 def router_paths(Path, WORKSPACE, mode_rounds, mode_verdicts, router_dir_control, s0):
-    root = WORKSPACE / "artifacts/mode"
+    workspace = WORKSPACE / "artifacts/mode"
+    root = workspace / "router-work/majority"
     root.mkdir(parents=True, exist_ok=True)
-    store = mode_verdicts.VerdictStore(mode_rounds.verdicts_path(root))
+    store = mode_verdicts.VerdictStore(mode_rounds.verdicts_path(workspace))
     shared = mode_rounds.shared_dir(root, s0, "eprime")
     router_dir = Path(router_dir_control.value).expanduser().resolve()
     router_dir.mkdir(parents=True, exist_ok=True)
@@ -443,7 +444,8 @@ def updates_step(
             _view = mo.callout("Run the E′ step first.", kind="warn")
             _split_path = None
         if _split_path is not None:
-            _split = json.loads(_split_path.read_text(encoding="utf-8"))["split"]
+            _split_bytes = _split_path.read_bytes()
+            _split = json.loads(_split_bytes)["split"]
             _fn_by_id = {
                 row["case_id"]: row
                 for row in splits["eprime"]
@@ -569,7 +571,10 @@ def updates_step(
                         pending.append(_artifact)
             write_json(
                 router_dir / f"artifacts-{_mode}.json",
-                {"mode": _mode, "artifacts": artifacts},
+                {
+                    "mode": _mode, "artifacts": artifacts,
+                    "provenance": mode_router.eprime_provenance(_split_bytes),
+                },
             )
     return artifacts, pending
 
@@ -663,13 +668,16 @@ def label_rows(
         _mode = fixed_mode_control.value
         artifacts_path = router_dir / f"artifacts-{_mode}.json"
         _split_path = shared / "eprime_split.json"
-        if not artifacts_path.exists() or not _split_path.exists():
+        _manifest = json.loads(artifacts_path.read_bytes()) if artifacts_path.is_file() else None
+        _split_bytes = _split_path.read_bytes() if _split_path.is_file() else None
+        _provenance = mode_router.eprime_provenance(_split_bytes) if _split_bytes is not None else None
+        if _manifest is None or _split_bytes is None:
             _view = mo.callout("Run the S′₁ updates first.", kind="warn")
+        elif _manifest.get("provenance") != _provenance:
+            _view = mo.callout("Run the S′₁ updates for the current E′ split before labeling.", kind="warn")
         else:
-            _artifacts = json.loads(artifacts_path.read_text(encoding="utf-8"))[
-                "artifacts"
-            ]
-            _split = json.loads(_split_path.read_text(encoding="utf-8"))["split"]
+            _artifacts = _manifest["artifacts"]
+            _split = json.loads(_split_bytes)["split"]
             _fn_by_id = {
                 row["case_id"]: row
                 for row in splits["eprime"]
@@ -699,15 +707,17 @@ def label_rows(
                 for value in _split.values()
                 for row in value["held_out"]
             ]
+            prompts = variant_prompts if _mode == "variants" else labeled_prompts
+            baseline_verdicts = {
+                kind: store.verdicts(fingerprint, prompts)
+                for kind, fingerprint in mode_verdicts.system_fingerprints(s0).items()
+            }
             verdicts_by_job = {}
             for _kind in mode_verdicts.GUARDRAILS:
                 verdicts_by_job[_kind] = {}
                 for _job_name, _artifact in _artifacts[_kind].items():
                     fingerprint = mode_verdicts.guardrail_fingerprint(
                         _kind, Path(_artifact)
-                    )
-                    prompts = (
-                        variant_prompts if _mode == "variants" else labeled_prompts
                     )
                     store.compute_missing(
                         fingerprint,
@@ -734,16 +744,19 @@ def label_rows(
                         if _mode == "variants":
                             labels[_kind] = mode_router.labels_from_variants(
                                 _split[str(case_id)]["held_out"],
+                                baseline_verdicts[_kind],
                                 verdicts_by_job[_kind]["full"],
                             )
                         elif _mode == "self":
                             labels[_kind] = mode_router.labels_from_self(
-                                row["prompt"], verdicts_by_job[_kind]["full"]
+                                row["prompt"], baseline_verdicts[_kind],
+                                verdicts_by_job[_kind]["full"],
                             )
                         else:
                             job = f"fold_{_folds[case_id]}"
                             labels[_kind] = mode_router.labels_from_self(
-                                row["prompt"], verdicts_by_job[_kind][job]
+                                row["prompt"], baseline_verdicts[_kind],
+                                verdicts_by_job[_kind][job],
                             )
                 except ValueError:
                     skipped += 1
@@ -759,6 +772,10 @@ def label_rows(
                 append_jsonl(rows_path, row)
             counts = mode_router.write_training_data(
                 router_dir / f"data-{_mode}", _rows
+            )
+            write_json(
+                router_dir / f"data-{_mode}" / "provenance.json",
+                _provenance,
             )
             counts["skipped"] = skipped
             counts["labeled"] = len(_rows)
@@ -779,19 +796,24 @@ def train_router_cell(
     download_base,
     fixed_mode_control,
     hf_cache_control,
-    json,
     mode_router,
     mo,
     router_dir,
+    shared,
     train_button,
     write_json,
 ):
     summary = {}
+    labels_stale = False
+    _view = None
     if train_button.value:
         _mode = fixed_mode_control.value
         data_dir = router_dir / f"data-{_mode}"
         if not (data_dir / "train.jsonl").exists():
             _view = mo.callout("Run the labeling step first.", kind="warn")
+        elif (_provenance := mode_router.current_label_provenance(data_dir, shared)) is None:
+            labels_stale = True
+            _view = mo.callout("Rebuild the labels for the current majority-vote E′ split before training.", kind="warn")
         else:
             base_dir = download_base(Path(hf_cache_control.value).expanduser())
             summary = mode_router.train_router(
@@ -810,33 +832,45 @@ def train_router_cell(
             shutil.copytree(checkpoint, canonical)
             write_json(
                 router_dir / "done.json",
-                {"mode": _mode, "checkpoint": str(canonical)},
+                {
+                    "mode": _mode, "checkpoint": str(canonical),
+                    **_provenance,
+                },
             )
             _view = mo.callout(
                 f"Router checkpoint written to `{canonical}` — point mode_rounds "
                 "at it.", kind="success",
             )
-    return (summary,)
+    _view
+    return labels_stale, summary
 
 
 @app.cell
-def summary_table(mo, summary, counts):
+def summary_table(mo, counts, fixed_mode_control, labels_stale, mode_router, router_dir, shared):
     _rows = [{"metric": key, "value": value} for key, value in counts.items()]
+    _data_dir = router_dir / f"data-{fixed_mode_control.value}"
+    if (labels_stale or _rows) and mode_router.current_label_provenance(_data_dir, shared) is None:
+        _status = mo.callout("Saved labels are stale. Rebuild labels for the current E′ split.", kind="warn")
+    else:
+        _status = mo.ui.table(_rows) if _rows else mo.md("No labels written yet.")
     mo.vstack(
         [
             mo.md("## Status"),
-            mo.ui.table(_rows) if _rows else mo.md("No labels written yet."),
+            _status,
         ]
     )
     return
 
 
 @app.cell
-def upload(drive_control, fs, mo, router_dir, mode_storage):
+def upload(drive_control, fs, json, mo, mode_failures, router_dir, mode_storage):
     _view = None
     if drive_control.value and (router_dir / "done.json").exists():
-        mode_storage.finish_step(router_dir, {"artifact_root": str(router_dir)}, fs, "MoDE")
-        _view = mo.callout("Router artifacts uploaded to Drive.", kind="success")
+        done = json.loads((router_dir / "done.json").read_text(encoding="utf-8"))
+        if done.get("primary_vote") != mode_failures.PRIMARY_VOTE:
+            _view = mo.callout("Only a verified majority-vote run can be uploaded here.", kind="warn")
+        elif mode_storage.upload_tree(fs, router_dir, "MoDE/rq2/majority"):
+            _view = mo.callout("Router artifacts uploaded to Drive.", kind="success")
     _view
     return
 

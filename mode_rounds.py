@@ -252,7 +252,7 @@ def experiment(
 @app.cell
 def verdict_store(WORKSPACE, mode_rounds, mode_verdicts):
     workspace = WORKSPACE / "artifacts/mode"
-    root = workspace / "frozen-experts"
+    root = workspace / "frozen-experts" / "majority"
     root.mkdir(parents=True, exist_ok=True)
     store = mode_verdicts.VerdictStore(mode_rounds.verdicts_path(workspace))
     return root, store
@@ -562,7 +562,7 @@ def comparison(Path, json, mode_arms, mode_measures, mo, root):
 def upload(drive_control, fs, mo, root, mode_storage):
     _view = None
     if drive_control.value:
-        mode_storage.finish_step(root, {"artifact_root": str(root)}, fs, "MoDE/rq1/frozen-experts")
+        mode_storage.finish_step(root, {"artifact_root": str(root)}, fs, "MoDE/rq1/frozen-experts/majority")
         _view = mo.callout("Artifact root uploaded to Drive.", kind="success")
     _view
     return

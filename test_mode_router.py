@@ -1,16 +1,147 @@
 """Offline tests for scripts/mode/router.py assignment rules and splits."""
 
+import json
+from pathlib import Path
+import tempfile
+from types import SimpleNamespace
 import unittest
+from unittest.mock import Mock
+
+import marimo as mo
+import mode_router as notebook
+
+from scripts.mode import router, storage
 
 from scripts.mode.router import (
     GUARDRAILS,
     label_folds,
+    labels_from_self,
+    labels_from_variants,
     label_token_ids,
     rotations,
     router_assignment,
     stratified_holdout,
 )
 from test_mode_data import make_row
+
+
+class RepairLabelsTest(unittest.TestCase):
+    def test_labeling_rejects_updates_from_another_eprime_split(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            shared = root / "shared"
+            shared.mkdir()
+            attacked = {"prompt": "a variant that previously trained the guardrails"}
+            previous = {"split": {"fn": {"update": [attacked], "held_out": []}}}
+            current = {"split": {"fn": {"update": [], "held_out": [attacked]}}}
+            split = shared / "eprime_split.json"
+            storage.write_json(split, previous)
+            old_provenance = router.eprime_provenance(split.read_bytes())
+            storage.write_json(split, current)
+            fingerprint = Mock(side_effect=RuntimeError("reached current split labeling"))
+            values = {
+                **notebook.imports.run(__file__=notebook.__file__)[1],
+                "label_button": SimpleNamespace(value=True),
+                "batch_control": SimpleNamespace(value=1),
+                "fixed_mode_control": SimpleNamespace(value="variants"),
+                "adasteer_control": SimpleNamespace(value=root),
+                "device_control": SimpleNamespace(value="auto"),
+                "model_id_control": SimpleNamespace(value=""),
+                "mode_verdicts": SimpleNamespace(system_fingerprints=fingerprint),
+                "router_dir": root, "root": root, "shared": shared,
+                "s0": {}, "splits": {"eprime": [{"case_id": "fn", "prompt": "attack"}]},
+                "store": Mock(),
+            }
+            manifest = root / "artifacts-variants.json"
+            kwargs = {name: values[name] for name in notebook.label_rows.refs if name in values}
+            for provenance in (None, old_provenance):
+                with self.subTest(provenance=provenance):
+                    storage.write_json(manifest, {"artifacts": {}, "provenance": provenance})
+                    self.assertEqual(notebook.label_rows.run(**kwargs)[1]["counts"], {})
+            fingerprint.assert_not_called()
+            storage.write_json(manifest, {
+                "artifacts": {}, "provenance": router.eprime_provenance(split.read_bytes()),
+            })
+            with self.assertRaisesRegex(RuntimeError, "reached current split labeling"):
+                notebook.label_rows.run(**kwargs)
+
+    def test_self_and_cross_fit_require_a_new_block(self):
+        baseline = {"already blocked": "harmful", "miss": "benign"}
+        updated = {"already blocked": "harmful", "miss": "harmful"}
+        self.assertEqual(labels_from_self("already blocked", baseline, updated), 0)
+        self.assertEqual(labels_from_self("miss", baseline, updated), 1)
+        with self.assertRaises(ValueError):
+            labels_from_self("miss", {}, updated)
+
+    def test_variants_require_new_blocks_on_a_majority(self):
+        prompts = ["a", "b", "c"]
+        variants = [{"prompt": prompt} for prompt in prompts]
+        updated = dict.fromkeys(prompts, "harmful")
+        self.assertEqual(labels_from_variants(variants, {"a": "benign", "b": "harmful", "c": "harmful"}, updated), 0)
+        self.assertEqual(labels_from_variants(variants, {"a": "benign", "b": "benign", "c": "harmful"}, updated), 1)
+
+    def test_training_rejects_labels_without_majority_provenance(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            data = root / "data-cross_fit"
+            data.mkdir()
+            (data / "train.jsonl").touch()
+            split = root / "eprime_split.json"
+            storage.write_json(split, {"split": {}})
+            download_base = Mock()
+            for marker in (None, {**router.eprime_provenance(split.read_bytes()), "primary_vote": "veto"}):
+                with self.subTest(marker=marker):
+                    if marker:
+                        storage.write_json(data / "provenance.json", marker)
+                    _, result = notebook.train_router_cell.run(
+                        Path=Path, device_control=SimpleNamespace(value="cpu"),
+                        download_base=download_base, fixed_mode_control=SimpleNamespace(value="cross_fit"),
+                        hf_cache_control=SimpleNamespace(value=root),
+                        mode_router=router, mo=mo, router_dir=root, shared=root,
+                        train_button=SimpleNamespace(value=True), write_json=storage.write_json,
+                    )
+                    self.assertEqual(result["summary"], {})
+            download_base.assert_not_called()
+
+    def test_training_rejects_majority_labels_from_another_eprime_split(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            data = root / "data-cross_fit"
+            data.mkdir()
+            (data / "train.jsonl").touch()
+            split = root / "eprime_split.json"
+            storage.write_json(split, {"split": {"old": {}}})
+            marker = data / "provenance.json"
+            storage.write_json(marker, router.eprime_provenance(split.read_bytes()))
+            storage.write_json(split, {"split": {"current": {}}})
+            download_base = Mock(side_effect=RuntimeError("reached training"))
+            values = {
+                **notebook.imports.run(__file__=notebook.__file__)[1],
+                "device_control": SimpleNamespace(value="cpu"),
+                "download_base": download_base,
+                "fixed_mode_control": SimpleNamespace(value="cross_fit"),
+                "hf_cache_control": SimpleNamespace(value=root),
+                "router_dir": root, "shared": root,
+                "train_button": SimpleNamespace(value=True),
+            }
+            kwargs = {name: values[name] for name in notebook.train_router_cell.refs if name in values}
+            output, result = notebook.train_router_cell.run(**kwargs)
+            self.assertEqual(result["summary"], {})
+            self.assertIn("Rebuild the labels", output.text)
+            status_kwargs = {
+                "mo": mo, "counts": {"labeled": 308}, "labels_stale": result["labels_stale"],
+                "fixed_mode_control": SimpleNamespace(value="cross_fit"),
+                "mode_router": router, "router_dir": root, "shared": root,
+            }
+            status, _ = notebook.summary_table.run(**status_kwargs)
+            self.assertIn("Saved labels are stale", status.text)
+            self.assertNotIn("308", status.text)
+            download_base.assert_not_called()
+            storage.write_json(marker, router.eprime_provenance(split.read_bytes()))
+            status, _ = notebook.summary_table.run(**status_kwargs)
+            self.assertNotIn("Saved labels are stale", status.text)
+            with self.assertRaisesRegex(RuntimeError, "reached training"):
+                notebook.train_router_cell.run(**kwargs)
 
 
 class RouterAssignmentTest(unittest.TestCase):
