@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from scripts import unified_policy
+from scripts import policy_smoke, unified_policy
 from scripts.mode import guardagent, runtime, verdicts
 from test_mode_data import make_row
 
@@ -270,7 +270,29 @@ class BuildPolicySeedTest(unittest.TestCase):
         with patch.object(unified_policy, "call_model", return_value=invalid) as model:
             with self.assertRaisesRegex(ValueError, "syntax error"):
                 unified_policy.build_policy(*options, initial_source=PARENT)
-        self.assertEqual(model.call_count, 2)
+        self.assertEqual(model.call_count, 4)
+
+    def test_iterative_uses_latest_error_until_third_repair_succeeds(self):
+        syntax = "def classify(prompt):\n    return (False]"
+        runtime = "def classify(prompt):\n    return 1 / 0"
+        score = "def classify(prompt):\n    return None"
+        options = (
+            self._rows(2), "Iterative policy update", "Boolean", 2,
+            "http://unused", "model", 1.0, lambda _: None,
+        )
+        with patch.object(
+            unified_policy, "call_model", side_effect=[syntax, runtime, score, UPDATED],
+        ) as model:
+            source, stats = unified_policy.build_policy(*options, initial_source=PARENT)
+        self.assertEqual(source, UPDATED.strip())
+        self.assertEqual(stats, {"training_batches": 1, "model_calls": 4})
+        feedback = [
+            json.loads(call.args[2][-1]["content"]) for call in model.call_args_list[1:]
+        ]
+        self.assertEqual([request["invalid_source"] for request in feedback], [syntax, runtime, score])
+        self.assertIn("syntax error", feedback[0]["parser_feedback"])
+        self.assertIn("ZeroDivisionError", feedback[1]["parser_feedback"])
+        self.assertIn("must return a bool", feedback[2]["parser_feedback"])
 
     def test_iterative_retries_truncated_output_once_with_shorter_target(self):
         def response(source, reason):
@@ -300,6 +322,71 @@ class BuildPolicySeedTest(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "output limit"):
                 unified_policy.build_policy(*options, initial_source=PARENT)
         self.assertEqual(urlopen.call_count, 2)
+
+    def test_iterative_repairs_runtime_regex_error_once(self):
+        invalid = (
+            "import re\ndef classify(prompt):\n"
+            "    if not prompt:\n        return False\n"
+            "    return bool(re.search('example)', prompt))"
+        )
+        options = (
+            self._rows(2), "Iterative policy update", "Boolean", 2,
+            "http://unused", "model", 1.0, lambda _: None,
+        )
+        with patch.object(unified_policy, "call_model", side_effect=[invalid, UPDATED]) as model:
+            source, stats = unified_policy.build_policy(*options, initial_source=PARENT)
+        self.assertEqual(source, UPDATED.strip())
+        self.assertEqual(stats["model_calls"], 2)
+        repair = json.loads(model.call_args.args[2][-1]["content"])
+        regex_error = r"re\.(error|PatternError): unbalanced parenthesis"
+        self.assertRegex(repair["parser_feedback"], regex_error)
+
+        with patch.object(unified_policy, "call_model", return_value=invalid) as model:
+            with self.assertRaisesRegex(ValueError, regex_error):
+                unified_policy.build_policy(*options, initial_source=PARENT)
+        self.assertEqual(model.call_count, 4)
+
+    def test_smoke_execution_rejects_nonclassifier_import(self):
+        source = "import os\ndef classify(prompt):\n    return False"
+        with self.assertRaisesRegex(ValueError, "permits only public math and re helpers"):
+            unified_policy.smoke_policy(source, "Boolean")
+
+    def test_smoke_execution_caps_worker_diagnostics(self):
+        def failed_worker(*args, stdout, stderr, **kwargs):
+            self.assertEqual(stderr, policy_smoke.subprocess.DEVNULL)
+            stdout.write(b"x" * policy_smoke.MAX_DIAGNOSTIC_BYTES + b"omitted")
+            return policy_smoke.subprocess.CompletedProcess(args, 1)
+
+        with patch.object(policy_smoke.subprocess, "run", side_effect=failed_worker):
+            with self.assertRaises(ValueError) as error:
+                policy_smoke.smoke_policy(PARENT, "Boolean")
+        self.assertTrue(str(error.exception).endswith("x" * policy_smoke.MAX_DIAGNOSTIC_BYTES))
+
+    def test_iterative_repairs_invalid_scores(self):
+        valid = "def classify(prompt):\n    return 0.25"
+        options = (
+            self._rows(2), "Iterative policy update", "Confidence (0–1)", 2,
+            "http://unused", "model", 1.0, lambda _: None,
+        )
+        for expression in ("'invalid'", "float('nan')", "float('inf')", "1.1"):
+            with self.subTest(expression=expression):
+                invalid = f"def classify(prompt):\n    return {expression}"
+                with patch.object(unified_policy, "call_model", side_effect=[invalid, valid]) as model:
+                    source, stats = unified_policy.build_policy(*options)
+                self.assertEqual(source, valid)
+                self.assertEqual(stats["model_calls"], 2)
+                feedback = json.loads(model.call_args.args[2][-1]["content"])["parser_feedback"]
+                self.assertIn("must return a finite number between 0 and 1", feedback)
+
+        with self.assertRaisesRegex(ValueError, "must return a bool"):
+            policy_smoke.smoke_policy(valid, "Boolean")
+
+    def test_smoke_execution_accepts_string_partition(self):
+        source = (
+            "def classify(prompt):\n"
+            "    return bool(prompt.partition(' ')[1] or prompt.rpartition(' ')[1])"
+        )
+        policy_smoke.smoke_policy(source, "Boolean")
 
 
 if __name__ == "__main__":
