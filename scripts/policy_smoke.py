@@ -44,7 +44,7 @@ def _safe_import(name, globals=None, locals=None, fromlist=(), level=0):
     return builtins.__import__(name, globals, locals, fromlist, level)
 
 
-def _execute(source):
+def _execute(source, output_mode):
     tree = ast.parse(source)
     for node in ast.walk(tree):
         if not isinstance(node, SAFE_NODES):
@@ -57,15 +57,20 @@ def _execute(source):
     namespace = {"__builtins__": {**allowed, "__import__": _safe_import}}
     exec(compile(tree, "<policy-smoke>", "exec"), namespace)
     for prompt in SAMPLES:
-        namespace["classify"](prompt)
+        score = namespace["classify"](prompt)
+        if output_mode == "Boolean":
+            if type(score) is not bool:
+                raise ValueError("classify(prompt) must return a bool")
+        elif type(score) not in (int, float) or not 0 <= score <= 1:
+            raise ValueError("classify(prompt) must return a finite number between 0 and 1")
 
 
-def smoke_policy(source):
+def smoke_policy(source, output_mode):
     try:
         with tempfile.TemporaryFile() as output:
             result = subprocess.run(
                 [sys.executable, "-I", str(Path(__file__).resolve())],
-                input=json.dumps(source), stdout=output, stderr=subprocess.DEVNULL,
+                input=json.dumps([source, output_mode]), stdout=output, stderr=subprocess.DEVNULL,
                 text=True, timeout=5,
             )
             if result.returncode:
@@ -85,7 +90,7 @@ if __name__ == "__main__":
         memory = 256 * 1024 * 1024
         resource.setrlimit(resource.RLIMIT_AS, (memory, memory))
     try:
-        _execute(json.load(sys.stdin))
+        _execute(*json.load(sys.stdin))
     except Exception as error:
         print(f"{type(error).__module__}.{type(error).__name__}: {str(error)[:300]}")
         sys.exit(1)

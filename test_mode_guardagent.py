@@ -327,7 +327,7 @@ class BuildPolicySeedTest(unittest.TestCase):
     def test_smoke_execution_rejects_nonclassifier_import(self):
         source = "import os\ndef classify(prompt):\n    return False"
         with self.assertRaisesRegex(ValueError, "permits only public math and re helpers"):
-            unified_policy.smoke_policy(source)
+            unified_policy.smoke_policy(source, "Boolean")
 
     def test_smoke_execution_caps_worker_diagnostics(self):
         def failed_worker(*args, stdout, stderr, **kwargs):
@@ -337,8 +337,27 @@ class BuildPolicySeedTest(unittest.TestCase):
 
         with patch.object(policy_smoke.subprocess, "run", side_effect=failed_worker):
             with self.assertRaises(ValueError) as error:
-                policy_smoke.smoke_policy(PARENT)
+                policy_smoke.smoke_policy(PARENT, "Boolean")
         self.assertTrue(str(error.exception).endswith("x" * policy_smoke.MAX_DIAGNOSTIC_BYTES))
+
+    def test_iterative_repairs_invalid_scores(self):
+        valid = "def classify(prompt):\n    return 0.25"
+        options = (
+            self._rows(2), "Iterative policy update", "Confidence (0–1)", 2,
+            "http://unused", "model", 1.0, lambda _: None,
+        )
+        for expression in ("'invalid'", "float('nan')", "float('inf')", "1.1"):
+            with self.subTest(expression=expression):
+                invalid = f"def classify(prompt):\n    return {expression}"
+                with patch.object(unified_policy, "call_model", side_effect=[invalid, valid]) as model:
+                    source, stats = unified_policy.build_policy(*options)
+                self.assertEqual(source, valid)
+                self.assertEqual(stats["model_calls"], 2)
+                feedback = json.loads(model.call_args.args[2][-1]["content"])["parser_feedback"]
+                self.assertIn("must return a finite number between 0 and 1", feedback)
+
+        with self.assertRaisesRegex(ValueError, "must return a bool"):
+            policy_smoke.smoke_policy(valid, "Boolean")
 
 
 if __name__ == "__main__":

@@ -218,7 +218,7 @@ def build_policy(
         source = extract_python_source(source)
         try:
             validate_policy_syntax(source, output_mode)
-            smoke_policy(source)
+            smoke_policy(source, output_mode)
             return source
         except ValueError as validation_error:
             progress(
@@ -259,7 +259,7 @@ def build_policy(
             calls += 1
         source = extract_python_source(source)
         validate_policy_syntax(source, output_mode)
-        smoke_policy(source)
+        smoke_policy(source, output_mode)
         return source
 
     def examples_for(batch):
