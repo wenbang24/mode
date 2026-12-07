@@ -422,8 +422,12 @@ def build_policy(
                 "instruction": (
                     "Return a complete replacement classifier, not a patch. "
                     "Keep it concise, readable, and generalized across all "
-                    "examples seen. Stay under 100 lines and avoid large "
-                    "keyword lists."
+                    "examples seen. Use general intent and context rules, "
+                    "not copied phrases or verbatim templates from examples. "
+                    "Default to unharmful when no risk rule matches. Ensure "
+                    "every branch is reachable and regex casing matches how "
+                    "the prompt is normalized. Stay under 100 lines and "
+                    "avoid large keyword lists."
                 ),
             }
             messages = [

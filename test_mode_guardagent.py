@@ -213,6 +213,14 @@ class BuildPolicySeedTest(unittest.TestCase):
         self.assertEqual(source.strip(), UPDATED.strip())
         self.assertEqual(stats["model_calls"], 2)
         self.assertEqual(seen_payloads[0]["current_policy"], PARENT)
+        guidance = seen_payloads[0]["instruction"]
+        for requirement in (
+            "not copied phrases or verbatim templates",
+            "Default to unharmful when no risk rule matches",
+            "every branch is reachable",
+            "regex casing matches",
+        ):
+            self.assertIn(requirement, guidance)
         # Second batch continues from the freshly generated policy.
         self.assertEqual(
             seen_payloads[1]["current_policy"].strip(), UPDATED.strip()
