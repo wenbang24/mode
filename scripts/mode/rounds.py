@@ -266,7 +266,9 @@ def assign_fn(
             raise RuntimeError(
                 "the router arm must complete this round before the random arm"
             )
-        return random_assignment(keys, router_pairs, round_index, seed)
+        keys = list(dict.fromkeys(keys))
+        pairs = min(router_pairs, len(keys) * len(GUARDRAILS))
+        return random_assignment(keys, pairs, round_index, seed)
     if arm == "router":
         if router is None:
             raise RuntimeError("router arm needs a loaded ModeRouter")
@@ -854,20 +856,23 @@ def run_round(ctx: dict[str, Any], arm: str, fp_mode: str, round_index: int) -> 
     write_heldout_keys(
         arm_dir, plan["heldout_variants"], plan["heldout_category"]
     )
+    router_pairs = ctx["router_pairs"](round_index) if arm == "random" and ctx.get("router_pairs") else None
     assignment = {} if composition else assign_fn(
         arm,
         plan["eligible_fn"],
         router=ctx.get("router"),
-        router_pairs=ctx["router_pairs"](round_index)
-        if arm == "random" and ctx.get("router_pairs")
-        else None,
+        router_pairs=router_pairs,
         round_index=round_index,
         seed=seed,
     )
+    pairs = assignment_pair_count(assignment)
+    budget = {} if router_pairs is None else {
+        "requested_pairs": router_pairs, "pair_shortfall": router_pairs - pairs,
+    }
     write_json(
         arm_dir / "assign" / "assignment.json",
         {"arm": arm, "fp_mode": fp_mode, "round": round_index,
-         "pairs": assignment_pair_count(assignment),
+         "pairs": pairs, **budget,
          "assignments": assignment},
     )
 
