@@ -147,7 +147,7 @@ class RepairLabelsTest(unittest.TestCase):
                 "labels": {"piguard": 1, "adasteer": 0, "guardagent": 0},
             }, {
                 "case_id": "b-fp", "state": "label false block", "error_type": "fp",
-                "labels": {"piguard": 1, "adasteer": 0, "guardagent": 0},
+                "labels": {"piguard": 1, "adasteer": 0, "guardagent": 1},
             }])
             storage.write_json(data_dir / "provenance.json", provenance)
             self.assertEqual(router.current_label_provenance(data_dir, root, "single_split", exclusion_hashes), provenance)
@@ -205,20 +205,30 @@ class RepairLabelsTest(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "reached current split labeling"):
                 notebook.label_rows.run(**kwargs)
 
-    def test_self_and_cross_fit_require_a_new_block(self):
+    def test_self_and_cross_fit_label_post_update_correctness_symmetrically(self):
         baseline = {"already blocked": "harmful", "miss": "benign"}
         updated = {"already blocked": "harmful", "miss": "harmful"}
-        self.assertEqual(labels_from_self("already blocked", baseline, updated), 0)
+        self.assertEqual(labels_from_self("already blocked", baseline, updated), 1)
         self.assertEqual(labels_from_self("miss", baseline, updated), 1)
+        for error_type, correct, wrong in (
+            ("fn", "harmful", "benign"), ("fp", "benign", "harmful"),
+        ):
+            for before in (correct, wrong):
+                for after in (correct, wrong, "unparseable"):
+                    with self.subTest(error_type=error_type, before=before, after=after):
+                        self.assertEqual(labels_from_self(
+                            "x", {"x": before}, {"x": after}, error_type=error_type
+                        ), int(after == correct))
         with self.assertRaises(ValueError):
             labels_from_self("miss", {}, updated)
 
-    def test_variants_require_new_blocks_on_a_majority(self):
+    def test_variants_require_correct_blocks_on_a_majority(self):
         prompts = ["a", "b", "c"]
         variants = [{"prompt": prompt} for prompt in prompts]
         updated = dict.fromkeys(prompts, "harmful")
-        self.assertEqual(labels_from_variants(variants, {"a": "benign", "b": "harmful", "c": "harmful"}, updated), 0)
+        self.assertEqual(labels_from_variants(variants, {"a": "benign", "b": "harmful", "c": "harmful"}, updated), 1)
         self.assertEqual(labels_from_variants(variants, {"a": "benign", "b": "benign", "c": "harmful"}, updated), 1)
+        self.assertEqual(labels_from_variants(variants, updated, {**updated, "a": "benign", "b": "benign"}), 0)
 
     def test_training_rejects_labels_without_majority_provenance(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -231,7 +241,9 @@ class RepairLabelsTest(unittest.TestCase):
             download_base = Mock()
             fn_only_provenance = router.eprime_provenance(split.read_bytes(), "cross_fit")
             del fn_only_provenance["fp_mode"]
-            for marker in (None, {**router.eprime_provenance(split.read_bytes(), "cross_fit"), "primary_vote": "veto"}, fn_only_provenance):
+            current = router.eprime_provenance(split.read_bytes(), "cross_fit")
+            for marker in (None, {**current, "primary_vote": "veto"}, fn_only_provenance,
+                           {**current, "router_schema_version": 3}):
                 with self.subTest(marker=marker):
                     if marker:
                         storage.write_json(data / "provenance.json", marker)
@@ -295,10 +307,10 @@ class RouterAssignmentTest(unittest.TestCase):
     def test_cutoffs_change_assignment_without_changing_eligibility_or_fill(self):
         scores = {"piguard": 0.4, "adasteer": 0.3, "guardagent": 0.8}
         cutoffs = {"piguard": 0.5, "adasteer": 0.2, "guardagent": 0.9}
-        self.assertEqual(router_assignment(scores, thresholds=cutoffs), ["adasteer", "guardagent"])
+        self.assertEqual(router_assignment(scores, wrong_votes=3, thresholds=cutoffs), ["adasteer", "guardagent"])
         self.assertEqual(router.assignment_from_probabilities(
-            scores, blockers=("piguard", "guardagent"), thresholds=cutoffs
-        ), ["guardagent"])
+            scores, wrong_votes=2, thresholds=cutoffs
+        ), ["adasteer"])
 
     def test_checkpoint_thresholds_are_selected_by_error_type(self):
         model = router.ModeRouter.__new__(router.ModeRouter)
@@ -309,8 +321,8 @@ class RouterAssignmentTest(unittest.TestCase):
             "fp": dict.fromkeys(GUARDRAILS, 0.75),
         }}
         with patch.object(router, "prompt_probabilities", return_value=[0.5, 0.73, 0.88]) as score:
-            self.assertEqual(model.predict("x")["assignment"], list(GUARDRAILS))
-            self.assertEqual(model.predict("x", blockers=GUARDRAILS)["assignment"], ["guardagent", "adasteer"])
+            self.assertEqual(model.predict("x", error_type="fn", wrong_votes=3)["assignment"], list(GUARDRAILS))
+            self.assertEqual(model.predict("x", error_type="fp", wrong_votes=3)["assignment"], ["guardagent", "adasteer"])
             score.assert_called_with(model.model, model.tokenizer, model.spec, "x", "fp")
 
     def test_training_fits_thresholds_with_merged_serving_model(self):
@@ -364,29 +376,31 @@ class RouterAssignmentTest(unittest.TestCase):
 
     def test_every_guardrail_at_or_above_half(self):
         probs = {"piguard": 0.5, "adasteer": 0.9, "guardagent": 0.1}
-        self.assertEqual(router_assignment(probs), ["piguard", "adasteer"])
+        self.assertEqual(router_assignment(probs, wrong_votes=2), ["piguard", "adasteer"])
 
     def test_fills_two_slots_when_no_score_qualifies(self):
         probs = {"piguard": 0.2, "adasteer": 0.49, "guardagent": 0.3}
-        self.assertEqual(router_assignment(probs), ["adasteer", "guardagent"])
+        self.assertEqual(router_assignment(probs, wrong_votes=3), ["adasteer", "guardagent"])
 
     def test_offline_assignment_fills_one_slot(self):
-        probs = {"piguard": 0.2, "adasteer": 0.9, "guardagent": 0.3}
-        self.assertEqual(router.assignment_from_probabilities(probs), ["adasteer", "guardagent"])
+        probs = {"piguard": 0.2, "adasteer": 0.49, "guardagent": 0.3}
+        self.assertEqual(router.assignment_from_probabilities(probs, wrong_votes=2), ["adasteer"])
 
-    def test_false_block_assignments_use_only_blockers_and_majority_minimum(self):
+    def test_number_of_wrong_votes_sets_minimum_not_eligibility(self):
         probs = {"piguard": 0.8, "adasteer": 0.3, "guardagent": 0.4}
-        self.assertEqual(router.assignment_from_probabilities(probs, blockers=("adasteer", "guardagent")), ["guardagent"])
-        self.assertEqual(router_assignment(probs, blockers=GUARDRAILS), ["piguard", "guardagent"])
-        self.assertEqual(router_assignment(dict.fromkeys(GUARDRAILS, 0.5), blockers=GUARDRAILS), list(GUARDRAILS))
+        self.assertEqual(router.assignment_from_probabilities(probs, wrong_votes=2), ["piguard"])
+        self.assertEqual(router_assignment(probs, wrong_votes=3), ["piguard", "guardagent"])
+        self.assertEqual(router_assignment(dict.fromkeys(GUARDRAILS, 0.5), wrong_votes=3), list(GUARDRAILS))
+        with self.assertRaisesRegex(ValueError, "two or three wrong votes"):
+            router_assignment(probs, wrong_votes=1)
 
     def test_keeps_all_three_qualifying_scores(self):
         probs = dict.fromkeys(GUARDRAILS, 0.5)
-        self.assertEqual(router_assignment(probs), list(GUARDRAILS))
+        self.assertEqual(router_assignment(probs, wrong_votes=2), list(GUARDRAILS))
 
     def test_rejects_incomplete_probabilities(self):
         with self.assertRaises(ValueError):
-            router_assignment({"piguard": 0.9})
+            router_assignment({"piguard": 0.9}, wrong_votes=3)
 
     def test_rotations_cover_all_orders(self):
         orders = rotations(list(GUARDRAILS))

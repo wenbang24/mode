@@ -4,7 +4,9 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
+from scripts.mode.rounds import plan_updates, updates_step
 from scripts.mode.updates import run_cached_update, update_key
 from test_mode_data import make_row
 
@@ -38,6 +40,42 @@ class UpdateKeyTest(unittest.TestCase):
 
 
 class RunCachedUpdateTest(unittest.TestCase):
+    def test_adasteer_cache_distinguishes_false_block_from_replay(self):
+        miss, benign = rows()
+        misses = {miss["prompt"]: ["adasteer"]}
+        split = {"fn_update_rows": {miss["prompt"]: [miss]}}
+        verdicts = {"adasteer": {benign["prompt"]: "benign"}}
+        mode = "fn_fp_merged"
+        fixed = plan_updates(misses, split, [], verdicts, [benign], [], [], mode)
+        routed = plan_updates(
+            misses, split, [{"row": benign, "blocking": ["adasteer"]}],
+            verdicts, [benign], [], [], mode,
+        )
+        self.assertEqual(fixed["adasteer"]["train_rows"], routed["adasteer"]["train_rows"])
+        self.assertEqual(fixed["adasteer"]["replay_rows"], [benign])
+        self.assertEqual(routed["adasteer"]["fp_rows"], [benign])
+
+        def update(_parent, plan, staging):
+            name = "with-benign-fit" if plan["fp_rows"] else "without-benign-fit"
+            (staging / name).touch()
+            return {"artifact": name}
+
+        with tempfile.TemporaryDirectory() as temp, patch(
+            "scripts.mode.rounds.guardrail_fingerprint", return_value="same-parent"
+        ):
+            root = Path(temp)
+            system = {"piguard": "P", "adasteer": "A", "guardagent": "G"}
+            results = [
+                updates_step(
+                    root / arm, system, plan, root / "updates", {"adasteer": update},
+                    fp_mode=mode, progress=None,
+                )["system"]["adasteer"]
+                for arm, plan in (("fixed", fixed), ("routed", routed), ("routed-again", routed))
+            ]
+        self.assertEqual([Path(result).name for result in results],
+                         ["without-benign-fit", "with-benign-fit", "with-benign-fit"])
+        self.assertEqual(results[1], results[2])
+
     def test_runs_once_and_records_cost(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

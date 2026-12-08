@@ -9,7 +9,7 @@ from tempfile import TemporaryDirectory
 from unittest import mock
 
 from scripts.mode import variants
-from scripts.mode.rounds import generate_variants, keep_missed_variants, other_variant_rows
+from scripts.mode.rounds import ROUND_RECIPE, generate_variants, keep_missed_variants, other_variant_rows
 from scripts.mode.storage import append_jsonl
 
 from scripts.mode.variants import (
@@ -117,6 +117,31 @@ class FewShotTest(unittest.TestCase):
 
 
 class GenerationTest(unittest.TestCase):
+    def test_cached_generation_uses_current_arm_request_order(self):
+        first = make_row("first", 0, "first source", "unharmful")
+        second = make_row("second", 1, "second source", "unharmful")
+        rows = [first, second]
+        first_request = variants.variant_requests(first, [first], "fp", count=1)
+        second_request = variants.variant_requests(second, [second], "fp", count=1, start_index=20)
+        requests = [*first_request, *second_request]
+
+        def generate(prompt):
+            return {"prompt": json.loads(prompt)["examples"][0]["prompt"] + " variant"}
+
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            warm = root / "warm/raw.jsonl"
+            append_jsonl(warm, {**first_request[0], "request_index": 40, "prompt": "first source variant"})
+            cached_generate = mock.Mock(side_effect=generate)
+            cached = variants.run_generation(requests, rows, warm, warm.with_name("deduped.jsonl"),
+                                             [], cached_generate, workers=1)
+            cold = root / "cold/raw.jsonl"
+            fresh = variants.run_generation(requests, rows, cold, cold.with_name("deduped.jsonl"),
+                                            [], generate, workers=1)
+        cached_generate.assert_called_once()
+        self.assertEqual(cached, fresh)
+        self.assertEqual([row["prompt"] for row in cached], ["first source variant", "second source variant"])
+
     def test_generation_and_judge_watchdogs_allow_long_model_timeouts(self):
         row = make_row("fn1", 0, "example", "harmful")
         with (
@@ -133,16 +158,16 @@ class GenerationTest(unittest.TestCase):
         requests = variants.variant_requests(row, [], "r1", count=3)
         with TemporaryDirectory() as temp:
             root = Path(temp)
-            current = root / "shared" / "system" / "round_1"
-            raw = current / "variants_raw.jsonl"
+            current = root / "shared" / "system" / f"{ROUND_RECIPE}-round_1"
+            raw = current / "fp_variants/variants_raw.jsonl"
             for request, prompt in zip(requests, ["saved prompt", "old variant", row["prompt"]]):
                 append_jsonl(raw, {**request, "prompt": prompt})
             append_jsonl(
-                root / "shared" / "other" / "round_1" / "variants_raw.jsonl",
+                root / "shared" / "other" / f"{ROUND_RECIPE}-round_1" / "fp_variants/variants_checked.jsonl",
                 {"prompt": "old variant"},
             )
             results = variants.run_generation(
-                requests, [row], raw, current / "variants_deduped.jsonl",
+                requests, [row], raw, raw.with_name("variants_deduped.jsonl"),
                 [row, *other_variant_rows(root, current)],
                 mock.Mock(side_effect=AssertionError("replayed saved request")),
             )
