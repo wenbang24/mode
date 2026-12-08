@@ -6,6 +6,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from scripts.mode.arms import arm_slug
 from scripts.mode.measures import complementarity_rows
 from scripts.mode.replay import build_replay, norm_key
 from scripts.mode.rounds import (
@@ -165,9 +166,10 @@ class RoundReplayTest(unittest.TestCase):
                 patch("scripts.mode.rounds.updates_step", return_value={"pending_approvals": ["fixture"]}),
             ):
                 self.assertEqual(run_round(ctx, "random", "fn_fp_merged", 2)["status"], "pending_approvals")
-            path = arm_round_dir(root, "random-fn_fp_merged", 2) / "assign/assignment.json"
+            path = arm_round_dir(root, arm_slug("random", "fn_fp_merged"), 2) / "assign/assignment.json"
             result = json.loads(path.read_text())
             self.assertEqual((result["pairs"], result["requested_pairs"], result["pair_shortfall"]), (3, 4, 1))
+            self.assertEqual(result["router_min_assignments"], 2)
 
 
 class BuildReplayTest(unittest.TestCase):

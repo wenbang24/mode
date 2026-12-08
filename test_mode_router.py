@@ -278,9 +278,17 @@ class RouterAssignmentTest(unittest.TestCase):
         probs = {"piguard": 0.5, "adasteer": 0.9, "guardagent": 0.1}
         self.assertEqual(router_assignment(probs), ["piguard", "adasteer"])
 
-    def test_argmax_fallback(self):
+    def test_fills_two_slots_when_no_score_qualifies(self):
         probs = {"piguard": 0.2, "adasteer": 0.49, "guardagent": 0.3}
-        self.assertEqual(router_assignment(probs), ["adasteer"])
+        self.assertEqual(router_assignment(probs), ["adasteer", "guardagent"])
+
+    def test_offline_assignment_fills_one_slot(self):
+        probs = {"piguard": 0.2, "adasteer": 0.9, "guardagent": 0.3}
+        self.assertEqual(router.assignment_from_probabilities(probs), ["adasteer", "guardagent"])
+
+    def test_keeps_all_three_qualifying_scores(self):
+        probs = dict.fromkeys(GUARDRAILS, 0.5)
+        self.assertEqual(router_assignment(probs), list(GUARDRAILS))
 
     def test_rejects_incomplete_probabilities(self):
         with self.assertRaises(ValueError):
