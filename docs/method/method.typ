@@ -130,24 +130,38 @@ Then rerun `_tune_rd` and `_tune_hd`, which try a 3 × 3 grid of slope and offse
   caption: [One round. The updated system starts the next round.],
 )
 
-*Data.*
+*Data.* Both 10,000-prompt samples come from the official Aegis 2.0 train split and share no prompts. “Aegis Unseen” is our name for the second sample, not an official Aegis split. RQ1 and RQ2 use the same four round sets from that sample.
 
 #table(
   columns: (auto, auto, 1fr),
   table.header([Set], [Prompts], [Use]),
-  [Aegis train],
-  [10,000],
-  [Round 0 training uses only a subset (size to be chosen). The rest moves to the validation pool.],
+  [Aegis train sample: Round 0 subset],
+  [2,000],
+  [Fit the starting guardrails (S0). The same subset can supply replay prompts for later updates.],
 
-  [Aegis validation],
-  [1,189 + rest of train],
-  [Checkpoint selection, AdaSteer tuning, and the regression checks.],
+  [Aegis train sample: remainder],
+  [8,000],
+  [Do not use these to fit S0. Combine them with official validation for regression checks.],
 
-  [Aegis unseen],
-  [10,000],
-  [2,000 form E′ (Pool A for the router). The other 8,000 are split into 4 rounds of 2,000, keeping the harmful/benign ratio. Each round's prompts are new to every guardrail. Pool B comes from the unused portion of the original Aegis train split outside these partitions.],
+  [Aegis Unseen: E′ (Pool A)],
+  [2,000],
+  [Update copies of S0 to see which errors those updates fix on Pool B. Pool A is not part of the evaluation rounds.],
 
-  [Aegis test], [1,914], [Final evaluation only.],
+  [Aegis Unseen: rounds 1–4],
+  [8,000],
+  [Four distinct sets of 2,000. Each round uses its own set to find errors and plan updates. After rounds 1–3, score the updated system on the next round's set before that set is used for updates.],
+
+  [Pool B],
+  [2,537],
+  [Other eligible prompts from official Aegis train, outside both 10,000-prompt samples. Score them with S0 and use its errors to make router labels.],
+
+  [Official Aegis validation],
+  [1,189],
+  [Use for checkpoint selection and AdaSteer tuning. Add these prompts to the 8,000 above for regression checks.],
+
+  [Official Aegis test],
+  [1,914],
+  [Score the final RQ1 and RQ2 systems after round 4.],
 )
 
 Training the starting system on a subset of Aegis train makes it weaker, so round 1 has more missed attacks for the updates to fix, which makes the difference between update strategies easier to see. The advantage of choosing well may shrink in later rounds as the system improves. RQ1 and RQ2 use the same starting system. Because it is retrained, none of the earlier benchmark results carry over.
