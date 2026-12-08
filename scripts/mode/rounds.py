@@ -640,12 +640,21 @@ def updates_step(
         if not plan["update"]:
             continue
         parent_fp = guardrail_fingerprint(kind, system_prev[kind])
+        settings: dict[str, Any] = {"fp_mode": fp_mode, "recipe": ROUND_RECIPE}
+        if kind == "adasteer":
+            settings["input_roles"] = {
+                role: sorted(
+                    (replay_mod.norm_key(row), row["prompt_harm_label"])
+                    for row in plan[role]
+                )
+                for role in ("fn_rows", "fp_rows", "replay_rows")
+            }
         result = run_cached_update(
             updates_root,
             kind,
             parent_fp,
             plan["train_rows"],
-            {"fp_mode": fp_mode, "recipe": ROUND_RECIPE},
+            settings,
             lambda staging, kind=kind: updaters[kind](
                 Path(system_prev[kind]), plan, staging
             ),
