@@ -363,7 +363,9 @@ def label_rows(
         _rows, _rates = router_labels.label_examples(_plan, rows_by_id, _verdicts)
         _data = router_dir / "data"
         _counts = mode_router.write_training_data(_data, _rows, seed=splits["manifest"]["settings"]["seed"])
-        write_json(_data / "provenance.json", _provenance)
+        write_json(_data / "provenance.json", {
+            **_provenance, "label_dataset_sha256": router_labels.label_dataset_hashes(_data),
+        })
         write_json(router_dir / "labeling_summary.json", {
             **_counts, "attempted": len(rows_by_id), "labeled": len(_rows), "memorization_check": _rates,
             "excluded_baseline": _plan.get("excluded_baseline", 0),
@@ -396,6 +398,7 @@ def train_router_cell(
             _view = mo.callout("Rebuild the labels for this split and S0 before training.", kind="warn")
         else:
             _base = download_base(Path(hf_cache_control.value).expanduser())
+            (router_dir / "done.json").unlink(missing_ok=True)
             _summary = mode_router.train_router(
                 _data, Path(_base), router_dir, {"class_weighting": class_weighting_control.value},
                 device=device_control.value,
@@ -419,6 +422,8 @@ def upload(drive_control, fs, json, mo, mode_failures, router_dir, mode_storage,
         done = json.loads((router_dir / "done.json").read_text(encoding="utf-8"))
         if done.get("primary_vote") != mode_failures.PRIMARY_VOTE or done.get("label_recipe") != router_labels.LABEL_RECIPE:
             _view = mo.callout("Only a verified majority-vote run can be uploaded here.", kind="warn")
+        elif not router_labels.completed_label_dataset(router_dir, done):
+            _view = mo.callout("Train on the current labels before uploading results.", kind="warn")
         elif mode_storage.upload_tree(fs, router_dir, "MoDE/rq2/guardrail-mistakes-v1"):
             _view = mo.callout("Router artifacts uploaded to Drive.", kind="success")
     _view

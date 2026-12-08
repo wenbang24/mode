@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable
 
 from scripts.mode import replay as replay_mod
+from scripts.mode import router_labels
 from scripts.mode import runtime as runtime_mod
 from scripts.mode.arms import (
     ASSIGNMENTS,
@@ -444,6 +445,12 @@ def split_provenance_path(arm_dir: Path) -> Path:
 
 
 def router_checkpoint_sha256(checkpoint: Path) -> str:
+    root = checkpoint.parent
+    if checkpoint.name == "checkpoint" and (root / "data").is_dir():
+        done_path = root / "done.json"
+        done = json.loads(done_path.read_bytes()) if done_path.is_file() else {}
+        if not router_labels.completed_label_dataset(root, done):
+            raise ValueError("Router checkpoint is stale; train on the current labels before running rounds")
     files = [
         (path.relative_to(checkpoint).as_posix(), file_sha256(path))
         for path in sorted(checkpoint.rglob("*")) if path.is_file()

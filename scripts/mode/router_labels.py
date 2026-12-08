@@ -11,7 +11,7 @@ from typing import Any
 from scripts.mode.failures import BENIGN, HARMFUL, PRIMARY_VOTE, failure_set, guardrail_allows
 from scripts.mode.replay import norm_key
 from scripts.mode.router import SCHEMA_VERSION
-from scripts.mode.verdicts import GUARDRAILS
+from scripts.mode.verdicts import GUARDRAILS, file_sha256
 
 LABEL_RECIPE = "guardrail-mistakes-v1"
 ERROR_TYPES = {HARMFUL: "fn", BENIGN: "fp"}
@@ -144,10 +144,22 @@ def load_profile(path: Path, metadata: dict[str, Any]) -> tuple[dict[str, Any], 
     return profile["plan"], {**metadata, "profile_sha256": hashlib.sha256(raw).hexdigest()}
 
 
+def label_dataset_hashes(data_dir: Path) -> dict[str, str]:
+    return {name: file_sha256(data_dir / f"{name}.jsonl") for name in ("train", "validation")}
+
+
 def current_label_provenance(data_dir: Path, profile_path: Path, metadata: dict[str, Any]) -> dict[str, Any] | None:
     try:
         _, provenance = load_profile(profile_path, metadata)
+        provenance["label_dataset_sha256"] = label_dataset_hashes(data_dir)
         marker = json.loads((data_dir / "provenance.json").read_bytes())
     except (OSError, ValueError):
         return None
     return provenance if marker == provenance else None
+
+
+def completed_label_dataset(router_dir: Path, done: dict[str, Any]) -> bool:
+    try:
+        return done.get("label_dataset_sha256") == label_dataset_hashes(router_dir / "data")
+    except OSError:
+        return False

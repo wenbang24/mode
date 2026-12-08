@@ -87,6 +87,9 @@ class RepairLabelsTest(unittest.TestCase):
             self.assertIsNone(router_labels.current_label_provenance(data, profile, meta))
             storage.write_json(profile, {"metadata": meta, "plan": self.plan})
             _, provenance = router_labels.load_profile(profile, meta)
+            examples, _ = router_labels.label_examples(self.plan, self.by_id, self.verdicts)
+            router.write_training_data(data, examples)
+            provenance["label_dataset_sha256"] = router_labels.label_dataset_hashes(data)
             storage.write_json(data / "provenance.json", {**provenance, "router_schema_version": 4})
             download = Mock()
             notebook.train_router_cell.run(
