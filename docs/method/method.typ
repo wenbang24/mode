@@ -57,8 +57,8 @@ We ask three research questions (RQ1 to RQ3):
   [Failure set],
   [The system's errors in one round: every missed attack and every false block. A prompt with a missing verdict from any guardrail is left out.],
 
-  [Router pool],
-  [Two disjoint pools for expert updates and router labels (@sec-rq2).],
+  [Router pools],
+  [Two separate prompt sets: one to update the guardrails and one to make router labels (@sec-rq2).],
 
   [Balancing prompt], [A new benign prompt in the same category as a false block (@sec-round).],
 
@@ -244,7 +244,7 @@ The router holds out about 10% of labeled errors for validation, grouping by err
 
 *Thresholds.* After checkpoint selection, we merge the LoRA weights into the base model. We score the validation prompts with that merged model, using the same one-prompt-at-a-time scoring as in the rounds. For each guardrail and error type, we choose the threshold that gives the highest F1 before applying the assignment minimum. If the validation split has no positive labels for that pair, we use 0.5. We save the six thresholds with the checkpoint.
 
-*Labels from two disjoint pools (default).* We learn which guardrails can fix errors by updating them on one set of prompts and measuring what changes on another:
+*Labels from two disjoint pools.* We learn which guardrails can fix errors by updating them on one set of prompts and measuring what changes on another:
 
 - *Pool A: update the guardrails.* Start with the frozen system (S0) and score the 2,000 E′ prompts, the size of one RQ2 round. Update each guardrail once on all of A's missed attacks, the false blocks it voted to block, and replay. Use no generated variants.
 - *Pool B: label new errors.* Use every eligible unused Aegis training prompt: 2,537 prompts in the current split (1,280 harmful and 1,257 benign). Exclude Pool A, all round and test prompts, and existing guardrail training and validation data. Score B with S0. Then rescore only its majority-vote errors with the guardrails updated on A.
