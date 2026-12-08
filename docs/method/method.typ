@@ -58,7 +58,7 @@ We ask three research questions (RQ1 to RQ3):
   [The system's errors in one round: every missed attack and every false block. A prompt with a missing verdict from any guardrail is left out.],
 
   [Router pool],
-  [A separate pool of prompts, used once, only to make labels for the router (@sec-rq2).],
+  [Two disjoint pools for expert updates and router labels by default; one pool for the cross-fit alternative (@sec-rq2).],
 
   [Variant], [A generated prompt similar to a missed attack, with the same label (@sec-round).],
 
@@ -90,7 +90,7 @@ Updates run offline between rounds, and each updated guardrail is frozen before 
 - *Missed attacks.* Which guardrails learn from each missed attack is the variable RQ1 and RQ2 study. A guardrail assigned any missed attacks is trained on them together with the whole replay set.
 - *False blocks.* The blocking guardrails caused the error, so a false block only ever goes to them. There is no choice to make.
 
-*RQ2 uses merged updates.* Each guardrail gets one update per evaluation round or router-labeling fold, using the union of its assigned missed attacks (false allows), the false blocks it caused, and replay, with duplicates removed (`fn_fp_merged`). If a guardrail receives only one kind of error, it trains on that kind plus replay. If it receives neither, it stays unchanged. The frozen S0 control never updates.
+*RQ2 uses merged updates.* Each guardrail gets one update per evaluation round or router-labeling update set, using the union of its assigned missed attacks (false allows), the false blocks it caused, and replay, with duplicates removed (`fn_fp_merged`). If a guardrail receives only one kind of error, it trains on that kind plus replay. If it receives neither, it stays unchanged. The frozen S0 control never updates.
 
 *RQ1 update options* (not yet chosen):
 + *Missed attacks only.* Updates use the assigned missed attacks and the replay set. Every difference between RQ1 runs comes from the assignment. False blocks are fixed only as a side effect.
@@ -197,7 +197,7 @@ Then rerun `_tune_rd` and `_tune_hd`, which try a 3 × 3 grid of slope and offse
 
   [Aegis unseen],
   [10,000],
-  [2,000 form the router pool (@sec-rq2). The other 8,000 are split into 4 rounds of 2,000, keeping the harmful/benign ratio. Each round's prompts are new to every guardrail.],
+  [2,000 form E′ (Pool A for the router). The other 8,000 are split into 4 rounds of 2,000, keeping the harmful/benign ratio. Each round's prompts are new to every guardrail. Pool B comes from the unused portion of the original Aegis train split outside these partitions.],
 
   [Aegis test], [1,914], [Final evaluation only.],
 )
@@ -239,9 +239,11 @@ $ "loss" = - sum_g [y_g log p_g + (1 - y_g) log(1 - p_g)] $
 
 Here $p_g$ is the router's probability for guardrail $g$, and $y_g$ is that guardrail's yes/no label (1 for yes, 0 for no).
 
-*Labels from the router pool.* Run S0 on the 2,000 router-pool prompts and split its missed attacks and false blocks into five folds. For each held-out fold, start each guardrail from S0 and update it independently on the original missed attacks in the other four folds, the false blocks in those same folds that the guardrail voted to block, and replay. No generated variants are used in these fold updates. If only one kind of error is available to a guardrail, use it plus replay; if neither is available, leave that guardrail unchanged.
+*Labels from two disjoint pools (default).* Use the 2,000 E′ prompts as Pool A, the size of one RQ2 round. Score them with S0 under majority vote. Update each guardrail independently from S0 on A's missed attacks, the false blocks it voted to block, and replay. If a guardrail receives just one kind of error, use it plus replay; if it receives neither, leave it at S0. No generated variants are used.
 
-Score each held-out missed attack with the corresponding fold's updated guardrails. A guardrail gets a 1 only if it allowed the attack at S0 and blocks it after the update that left out that attack; otherwise it gets a 0. False blocks contribute to the fold updates but do not become router-label examples. The router is trained once on these labels, and the router pool never appears in the main rounds, so all 4 rounds test the router on new attacks.
+Pool B uses all eligible unused harmful Aegis train prompts after excluding A, the round sets, the test set, and existing guardrail training and validation data. Score B with S0, then score only S0's majority-vote misses with the updated guardrails. For each miss, a guardrail gets a 1 only if it allowed the attack at S0 and blocks it after the update; otherwise it gets a 0. False blocks help train the experts but are not label examples. Keeping B separate from the expert updates avoids labeling examples the experts trained on, and costs only one update per guardrail when unused prompts are available. The router is trained once; neither pool is in the four round sets.
+
+*Alternative: five-fold cross-fitting.* Split E′'s missed attacks and false blocks into five folds. For each held-out fold, update the guardrails from S0 on errors in the other four folds using the same assignment and replay rules, then label the held-out misses with that fold's updated guardrails. This uses no extra Aegis pool but requires up to five times as many expert updates.
 
 *Baselines*, all run from the starting system for the same 4 rounds:
 - frozen S0: score the starting system with no updates;
