@@ -26,6 +26,33 @@ from test_mode_data import make_row
 
 
 class RepairLabelsTest(unittest.TestCase):
+    def test_eprime_false_blocks_are_not_visible_from_another_split(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            workspace = Path(temporary)
+            def shared(fingerprint):
+                _, paths = notebook.router_paths.run(
+                    Path=Path, WORKSPACE=workspace,
+                    mode_rounds=SimpleNamespace(
+                        verdicts_path=rounds.verdicts_path,
+                        shared_dir=lambda root, s0, tag: root / "shared" / tag,
+                    ),
+                    mode_verdicts=SimpleNamespace(VerdictStore=lambda path: path),
+                    router_dir_control=SimpleNamespace(value=workspace / "router"),
+                    s0={}, splits={"manifest": {"fingerprint": fingerprint}},
+                )
+                return paths["shared"]
+
+            stale = shared("split-a") / "eprime_split.json"
+            storage.write_json(stale, {
+                "fn": [], "split": {},
+                "fp": [{
+                    "row": make_row("old-fp", 0, "round one of split b", "unharmful"),
+                    "blocking": ["piguard", "adasteer"],
+                }],
+            })
+            self.assertTrue((shared("split-a") / stale.name).exists())
+            self.assertFalse((shared("split-b") / stale.name).exists())
+
     def test_cross_fit_is_default(self):
         _, controls = notebook.controls.run(FIXED_MODES=router.FIXED_MODES, WORKSPACE=Path.cwd(), mo=mo)
         self.assertEqual(controls["fixed_mode_control"].value, "cross_fit")

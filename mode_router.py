@@ -245,12 +245,13 @@ def experiment(Path, mode_data, mode_verdicts, read_cases, s0_control, splits_co
 
 
 @app.cell
-def router_paths(Path, WORKSPACE, mode_rounds, mode_verdicts, router_dir_control, s0):
+def router_paths(Path, WORKSPACE, mode_rounds, mode_verdicts, router_dir_control, s0, splits):
     workspace = WORKSPACE / "artifacts/mode"
     root = workspace / "router-work/majority"
     root.mkdir(parents=True, exist_ok=True)
     store = mode_verdicts.VerdictStore(mode_rounds.verdicts_path(workspace))
-    shared = mode_rounds.shared_dir(root, s0, "eprime")
+    _fingerprint = splits["manifest"]["fingerprint"]
+    shared = mode_rounds.shared_dir(root / "splits" / _fingerprint, s0, "eprime")
     router_dir = Path(router_dir_control.value).expanduser().resolve()
     router_dir.mkdir(parents=True, exist_ok=True)
     return root, router_dir, shared, store
@@ -391,6 +392,7 @@ def eprime_step(
                     for value in _split.values()
                 )
             write_json(_split_path, {
+                "split_fingerprint": splits["manifest"]["fingerprint"],
                 "fn": _fn_ids, "fp": failures["fp"], "split": _split,
                 "variants_generated": _has_variants,
             })
