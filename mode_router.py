@@ -206,7 +206,7 @@ def experiment(Path, mode_data, mode_verdicts, read_cases, s0_control, splits_co
     _test_rows = read_cases(Path(test_control.value).expanduser(), expected_rows=None)
     mode_data.assert_disjoint(splits, _test_rows)
     s0 = mode_verdicts.load_system(Path(s0_control.value).expanduser() / "system.json")
-    mode_data.assert_s0_fitting_split(s0, splits["train_subset"])
+    mode_data.assert_s0_fitting_split(s0, _root, splits["train_subset"])
     return s0, splits
 
 

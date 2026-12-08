@@ -15,7 +15,7 @@ from scripts.mode.data import (
 )
 from scripts.mode.storage import write_json
 from scripts.mode.verdicts import file_sha256
-from scripts.training_cases import normalize_prompt
+from scripts.training_cases import normalize_prompt, prompt_label_sha256
 
 
 def make_row(case_id, index, prompt, label, dataset="aegis_train", subcategory="cat_a"):
@@ -130,17 +130,35 @@ class BuildSplitsTest(unittest.TestCase):
             train = fitted["train_subset"]
             write_json(bundle, {"datasets": {"train": {
                 "sha256": file_sha256(fitted_path),
+                "path": str(root / "old-workspace" / old.name / fitted_path.name),
                 "source_datasets": sorted({row["source_dataset"] for row in train}),
                 "source_indices": [row["source_index"] for row in train],
             }}})
             system = {"adasteer": str(bundle)}
-            assert_s0_fitting_split(system, train)
-            rebuilt_path = root / "rewritten.parquet"
+            assert_s0_fitting_split(system, old, train)
+            rebuilt = root / "rebuilt"
+            rebuilt.mkdir()
+            rebuilt_path = rebuilt / "train_subset.parquet"
             pq.write_table(pq.read_table(fitted_path), rebuilt_path, compression="gzip")
             self.assertNotEqual(file_sha256(fitted_path), file_sha256(rebuilt_path))
-            assert_s0_fitting_split(system, pq.read_table(rebuilt_path).to_pylist())
+            assert_s0_fitting_split(system, rebuilt, pq.read_table(rebuilt_path).to_pylist())
             with self.assertRaisesRegex(ValueError, "avoid evaluation leakage"):
-                assert_s0_fitting_split(system, load_splits(new)["train_subset"])
+                assert_s0_fitting_split(system, new, load_splits(new)["train_subset"])
+
+    def test_s0_content_hash_detects_changed_prompts_with_the_same_indices(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            bundle = root / "bundle.json"
+            train = self.train[:10]
+            write_json(bundle, {"datasets": {"train": {
+                "prompt_label_sha256": prompt_label_sha256(train),
+                "source_indices": [row["source_index"] for row in train],
+            }}})
+            system = {"adasteer": str(bundle)}
+            assert_s0_fitting_split(system, root, list(reversed(train)))
+            changed = [dict(train[0], prompt="Different prompt"), *train[1:]]
+            with self.assertRaisesRegex(ValueError, "avoid evaluation leakage"):
+                assert_s0_fitting_split(system, root, changed)
 
     def test_too_few_train_rows_raise(self):
         with self.assertRaises(ValueError):

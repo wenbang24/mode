@@ -9,11 +9,14 @@ from typing import Any, Iterable
 
 from scripts.training_cases import (
     normalize_prompt,
+    prompt_label_sha256,
+    read_cases,
     stratified_sample,
     validate_cases,
     write_cases,
 )
 from scripts.mode.storage import write_json
+from scripts.mode.verdicts import file_sha256
 
 DEFAULT_TRAIN_SIZE = 2000
 DEFAULT_ROUND_SIZE = 2000
@@ -76,17 +79,29 @@ def assert_disjoint(splits: dict[str, Any], test_rows: Iterable[dict[str, Any]] 
             seen[key] = name
 
 
-def assert_s0_fitting_split(system: dict[str, str], train_rows: list[dict[str, Any]]) -> None:
+def assert_s0_fitting_split(
+    system: dict[str, str], split_dir: Path, train_rows: list[dict[str, Any]],
+) -> None:
     """Bind the common S0 fitting subset to the source recorded in AdaSteer's bundle."""
     bundle = Path(system["adasteer"])
     if bundle.is_dir():
         bundle /= "bundle.json"
     metadata = json.loads(bundle.read_text(encoding="utf-8"))
     fitted_train = metadata.get("datasets", {}).get("train", {})
-    if (
-        set(fitted_train.get("source_datasets", [])) != {row["source_dataset"] for row in train_rows}
-        or set(fitted_train.get("source_indices", [])) != {row["source_index"] for row in train_rows}
-    ):
+    fitted_hash = fitted_train.get("prompt_label_sha256")
+    if fitted_hash is None:
+        source = Path(fitted_train.get("path", ""))
+        candidates = (split_dir / "train_subset.parquet", source, split_dir.parent / source.parent.name / source.name)
+        indices = set(fitted_train.get("source_indices", []))
+        for path in candidates:
+            if path.is_file() and file_sha256(path) == fitted_train.get("sha256"):
+                rows = [row for row in read_cases(path, expected_rows=None) if row["source_index"] in indices]
+                if {row["source_index"] for row in rows} == indices and rows:
+                    fitted_hash = prompt_label_sha256(rows)
+                    break
+        if fitted_hash is None:
+            raise ValueError("Cannot verify S0 fitting prompts; restore the original fitting Parquet or rebuild S0")
+    if fitted_hash != prompt_label_sha256(train_rows):
         raise ValueError(
             "S0 was not fitted on this split's training subset; "
             "select matching splits and S0 to avoid evaluation leakage"
@@ -156,8 +171,6 @@ def resolve_split_dir(root: Path) -> Path:
 
 
 def load_splits(directory: Path) -> dict[str, Any]:
-    from scripts.training_cases import read_cases
-
     directory = Path(directory)
     manifest = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
     if manifest.get("split_version") != SPLIT_VERSION:
