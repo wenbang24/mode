@@ -57,8 +57,8 @@ We ask three research questions (RQ1 to RQ3):
   [Failure set],
   [The system's errors in one round: every missed attack and every false block. A prompt with a missing verdict from any guardrail is left out.],
 
-  [Router pool],
-  [Two disjoint pools for expert updates and router labels by default; one pool for the cross-fit alternative (@sec-rq2).],
+  [Router pools],
+  [Two separate prompt sets: one to update the guardrails and one to make router labels (@sec-rq2).],
 
   [Variant], [A generated prompt similar to a missed attack, with the same label (@sec-round).],
 
@@ -246,14 +246,12 @@ The router holds out about 10% of labeled errors for validation, grouping by err
 
 *Thresholds.* After checkpoint selection, we merge the LoRA weights into the base model. We score the validation prompts with that merged model, using the same one-prompt-at-a-time scoring as in the rounds. For each guardrail and error type, we choose the threshold that gives the highest F1 before applying the assignment minimum. If the validation split has no positive labels for that pair, we use 0.5. We save the six thresholds with the checkpoint.
 
-*Labels from two disjoint pools (default).* We learn which guardrails can fix errors by updating them on one set of prompts and measuring what changes on another:
+*Labels from two disjoint pools.* We learn which guardrails can fix errors by updating them on one set of prompts and measuring what changes on another:
 
 - *Pool A: update the guardrails.* Start with the frozen system (S0) and score the 2,000 E′ prompts, the size of one RQ2 round. Update each guardrail once on all of A's missed attacks, the false blocks it voted to block, and replay. Use no generated variants.
 - *Pool B: label new errors.* Use every eligible unused Aegis training prompt: 2,537 prompts in the current split (1,280 harmful and 1,257 benign). Exclude Pool A, all round and test prompts, and existing guardrail training and validation data. Score B with S0. Then rescore only its majority-vote errors with the guardrails updated on A.
 
 For each Pool B error, give a guardrail a label of 1 only if it changes from allow to block on a missed attack, or from block to allow on a false block. Otherwise its label is 0. More than one guardrail can earn a 1, and all-zero examples stay in the data. The labels measure what the updates on A fixed, not what would happen if a guardrail trained on that one prompt. Neither pool is used as round data, and we train the router only once.
-
-*Alternative: five-fold cross-fitting.* Split E′'s errors into five groups. For each group, start at S0 and update the guardrails using errors in the other four groups, following the Pool A rules. Label both kinds of error in the held-out group using those updated guardrails. This needs no Pool B but can take up to five times as many guardrail updates.
 
 *Baselines.* Compare the following over the same four rounds:
 - *Frozen S0:* keep the starting system unchanged.
