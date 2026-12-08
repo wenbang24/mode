@@ -63,7 +63,7 @@ from scripts.mode.storage import read_jsonl, write_json
 
 DEFAULT_ROOT = Path("artifacts") / "mode"
 VERDICTS_FILE = "verdicts.jsonl"
-ROUND_RECIPE = "frozen-rq1-v1"
+ROUND_RECIPE = "frozen-rq1-v2"
 
 
 def verdicts_path(root: Path) -> Path:
@@ -193,7 +193,6 @@ def generate_variants(
 
 def generate_false_block_variants(
     deficits: dict[str, int],
-    sources: dict[str, dict[str, Any]],
     assigned_fps: list[dict[str, Any]],
     shared: Path,
     train_subset: list[dict[str, Any]],
@@ -208,10 +207,10 @@ def generate_false_block_variants(
 ) -> list[dict[str, Any]]:
     """Bound requests per routed source as in the frozen RQ1 recipe."""
     counts = {}
-    recipients = {entry["row"]["case_id"]: set(entry["blocking"]) for entry in assigned_fps}
+    sources = {entry["row"]["case_id"]: entry for entry in assigned_fps}
     limit = KEEP_PER_FN * REQUEST_FACTOR
     for kind, deficit in deficits.items():
-        ids = sorted(case_id for case_id, kinds in recipients.items() if kind in kinds)
+        ids = sorted(case_id for case_id, entry in sources.items() if kind in entry["blocking"])
         if deficit <= 0 or not ids:
             continue
         per_source, remainder = divmod(min(deficit * REQUEST_FACTOR, len(ids) * limit), len(ids))
@@ -220,25 +219,17 @@ def generate_false_block_variants(
     if not counts:
         return []
     passing = generate_variants(
-        shared, list(sources.values()), train_subset, frozen_rows, call_llm, judge,
+        shared, [entry["row"] for entry in sources.values()], train_subset, frozen_rows, call_llm, judge,
         tag="fp", request_counts=counts, workers=workers, on_progress=on_progress,
         model_timeout=model_timeout,
     )
-    candidates = []
-    allowed = {}
-    for row in passing:
-        source_id = row["request_id"].removeprefix("fp:").rsplit(":", 1)[0]
-        candidate = variant_case(row, sources[source_id])
-        candidates.append(candidate)
-        allowed[candidate["case_id"]] = recipients[source_id]
+    candidates = [
+        variant_case(row, sources[row["request_id"].removeprefix("fp:").rsplit(":", 1)[0]]["row"])
+        for row in passing
+    ]
     if not candidates:
         return []
-    return [
-        {**entry, "blocking": blockers}
-        for entry in failure_set(candidates, score(candidates))["fp"]
-        if (blockers := [kind for kind in entry["blocking"]
-                         if kind in allowed[entry["row"]["case_id"]]])
-    ]
+    return failure_set(candidates, score(candidates))["fp"]
 
 
 def variant_progress(progress):
@@ -963,8 +954,7 @@ def run_round(ctx: dict[str, Any], arm: str, fp_mode: str, round_index: int) -> 
 
     def fp_variants(deficits):
         return generate_false_block_variants(
-            deficits, {entry["row"]["case_id"]: entry["row"] for entry in failures["fp"]},
-            update_fps, shared / "fp_variants", ctx["splits"]["train_subset"],
+            deficits, update_fps, shared / "fp_variants", ctx["splits"]["train_subset"],
             [*ctx["frozen_rows"](round_index), *ctx.get("test_rows", ()),
              *other_variant_rows(root, shared)],
             ctx["call_llm"], ctx["judge"], score_variants, workers=ctx.get("workers", 4),

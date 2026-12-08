@@ -33,12 +33,11 @@ def benign(index):
 
 
 class RoundReplayTest(unittest.TestCase):
-    def test_generated_false_blocks_stay_with_routed_source_recipients(self):
+    def test_generated_false_blocks_use_routed_sources_but_their_own_blockers(self):
         first, second = benign(0), benign(1)
         assigned = [{"row": first, "blocking": ["piguard"]},
                     {"row": second, "blocking": ["adasteer"]}]
-        generated = [{"request_id": "fp:b0:000", "prompt": "first rewording"},
-                     {"request_id": "fp:b1:000", "prompt": "second rewording"}]
+        generated = [{"request_id": "fp:b0:000", "prompt": "new benign prompt"}]
 
         def score(rows):
             return {kind: {norm_key(row): verdict for row in rows} for kind, verdict in
@@ -46,11 +45,10 @@ class RoundReplayTest(unittest.TestCase):
 
         with patch("scripts.mode.rounds.generate_variants", return_value=generated) as generate:
             rows = generate_false_block_variants(
-                {"piguard": 3, "adasteer": 1}, {row["case_id"]: row for row in (first, second)},
-                assigned, Path("unused"), [], [], None, None, score,
+                {"piguard": 3, "adasteer": 1}, assigned, Path("unused"), [], [], None, None, score,
             )
         self.assertEqual(generate.call_args.kwargs["request_counts"], {"b0": 6, "b1": 2})
-        self.assertEqual([row["blocking"] for row in rows], [["piguard"], ["adasteer"]])
+        self.assertEqual([row["blocking"] for row in rows], [["piguard", "adasteer"]])
 
     def test_combined_arm_measures_singleton_checkpoints_without_training(self):
         s0 = dict(piguard="p0", adasteer="a0", guardagent="g0")
