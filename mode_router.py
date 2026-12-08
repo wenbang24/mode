@@ -25,11 +25,11 @@ def title(mo):
 
     Builds the labeled data and trains the guardrail-assignment router:
 
-    1. Evaluate S0 on E′ and collect its false allows and false blocks.
-    2. By default, split both into 5 folds without generating variants.
-    3. For each held-out fold, update each guardrail on the remaining missed
-       attacks, the false blocks it caused, and replay. Label each missed
-       attack using the update that left it out.
+    1. Evaluate S0 on E′ (Pool A) and collect its false allows and false blocks.
+    2. Update each guardrail once on A's misses, the false blocks it caused,
+       and replay.
+    3. Label S0's missed attacks from a disjoint pool of unused Aegis prompts
+       (Pool B). Five-fold cross-fitting on E′ is available as an alternative.
     4. Train Qwen2.5-3B + LoRA as a 3-option multiple-choice router
        (per-guardrail BCE on the option-letter logit; 10% label-pattern
        holdout for checkpoint selection; no calibration).
@@ -141,7 +141,7 @@ def controls(FIXED_MODES, WORKSPACE, mo):
     )
     fixed_mode_control = mo.ui.dropdown(
         options=FIXED_MODES,
-        value="cross_fit",
+        value="single_split",
         label="Label mode",
     )
     upstream_control = mo.ui.text(
@@ -277,8 +277,10 @@ def eprime_step(
     fixed_mode_control,
     json,
     local_server,
+    mode_data,
     mode_failures,
     mode_rounds,
+    mode_router,
     mode_runtime,
     mode_variants,
     mode_verdicts,
@@ -286,6 +288,7 @@ def eprime_step(
     mo,
     normalize_endpoint,
     positive_timeout,
+    read_cases,
     request_json,
     root,
     s0,
@@ -293,14 +296,17 @@ def eprime_step(
     shared,
     splits,
     store,
+    test_control,
     timeout_control,
+    validation_control,
     workers_control,
     write_json,
 ):
     stats = {}
     if eprime_button.value:
         _settings = server_settings.value
-        _needs_variants = fixed_mode_control.value != "cross_fit"
+        _mode = fixed_mode_control.value
+        _needs_variants = _mode in ("variants", "self")
         try:
             if _needs_variants:
                 local_server.require_ready(_settings)
@@ -309,6 +315,15 @@ def eprime_step(
                 f"Local model server is not ready: {exc}", kind="danger"
             )
         else:
+            _pool_a = splits["eprime"]
+            if _mode == "single_split":
+                _held_out = [
+                    row for control in (validation_control, test_control)
+                    for row in read_cases(Path(control.value).expanduser(), expected_rows=None)
+                ]
+                _pool_a, _pool_b, _unused = mode_data.single_split_pools(
+                    splits, mode_data.read_aegis_train_source(), _held_out,
+                )
             _device = None if device_control.value == "auto" else device_control.value
             _runners = mode_runtime.build_runners(
                 s0,
@@ -319,14 +334,14 @@ def eprime_step(
                 device=_device,
             )
             verdicts, _seconds = mode_rounds.evaluate_system(
-                store, s0, _runners, splits["eprime"],
+                store, s0, _runners, _pool_a,
                 batch_size=int(batch_control.value),
                 progress=lambda message: print(message, flush=True),
             )
-            failures = mode_rounds.failures_step(shared, splits["eprime"], verdicts, 0)
+            failures = mode_rounds.failures_step(shared, _pool_a, verdicts, 0)
             _fn_rows = [entry["row"] for entry in failures["fn"]]
             stats = {"fn": len(_fn_rows), "fp": len(failures["fp"])}
-            _split_path = shared / "eprime_split.json"
+            _split_path = mode_router.eprime_split_path(shared, _mode)
             _fn_ids = [r["case_id"] for r in _fn_rows]
             _previous = json.loads(_split_path.read_bytes()) if _split_path.is_file() else {}
             _has_variants = _previous.get("variants_generated", False) and _previous.get("fn") == _fn_ids
@@ -391,12 +406,28 @@ def eprime_step(
                     len(value["held_out"]) + len(value["update"]) - 1
                     for value in _split.values()
                 )
-            write_json(_split_path, {
+            _document = {
                 "split_fingerprint": splits["manifest"]["fingerprint"],
                 "s0_fingerprints": mode_verdicts.system_fingerprints(s0),
                 "fn": _fn_ids, "fp": failures["fp"], "split": _split,
                 "variants_generated": _has_variants,
-            })
+            }
+            if _mode == "single_split":
+                _verdicts_b, _seconds = mode_rounds.evaluate_system(
+                    store, s0, _runners, _pool_b,
+                    batch_size=int(batch_control.value),
+                    progress=lambda message: print(message, flush=True),
+                )
+                _label_fn = [
+                    entry["row"]
+                    for entry in mode_failures.failure_set(_pool_b, _verdicts_b)["fn"]
+                ]
+                _document.update({"label_fn": _label_fn, "label_pool_size": len(_pool_b)})
+                stats.update({
+                    "pool_a_rows": len(_pool_a), "pool_b_rows": len(_pool_b),
+                    "pool_b_misses": len(_label_fn), "unused_aegis_rows": _unused,
+                })
+            write_json(_split_path, _document)
     return (stats,)
 
 
@@ -448,6 +479,7 @@ def updates_step(
     pending = []
     artifacts = {}
     if update_button.value:
+        _mode = fixed_mode_control.value
         _settings = server_settings.value
         try:
             local_server.require_ready(_settings)
@@ -457,17 +489,16 @@ def updates_step(
             )
             _split_path = None
         else:
-            _split_path = shared / "eprime_split.json"
+            _split_path = mode_router.eprime_split_path(shared, _mode)
         if _split_path is not None and not _split_path.exists():
             _view = mo.callout("Run the E′ step first.", kind="warn")
             _split_path = None
         if _split_path is not None:
             _split_bytes = _split_path.read_bytes()
             _eprime = json.loads(_split_bytes)
-            _mode = fixed_mode_control.value
             _provenance = mode_router.eprime_provenance(_split_bytes, _mode)
             if _provenance is None or "fp" not in _eprime or (
-                _mode != "cross_fit" and not _eprime.get("variants_generated")
+                _mode in ("variants", "self") and not _eprime.get("variants_generated")
             ):
                 _view = mo.callout("Run the E′ step for the selected label mode first.", kind="warn")
                 _split_path = None
@@ -526,7 +557,7 @@ def updates_step(
                     batch_size=int(batch_control.value),
                     progress=lambda message: print(message, flush=True),
                 )
-            held_out_rows = [] if _mode == "cross_fit" else [
+            held_out_rows = [] if _mode in ("single_split", "cross_fit") else [
                 row for value in _split.values() for row in value["held_out"]
             ]
             banned = mode_rounds.banned_prompt_keys(
@@ -664,7 +695,7 @@ def label_rows(
     if label_button.value:
         _mode = fixed_mode_control.value
         artifacts_path = router_dir / f"artifacts-{_mode}.json"
-        _split_path = shared / "eprime_split.json"
+        _split_path = mode_router.eprime_split_path(shared, _mode)
         _manifest = json.loads(artifacts_path.read_bytes()) if artifacts_path.is_file() else None
         _split_bytes = _split_path.read_bytes() if _split_path.is_file() else None
         _provenance = mode_router.eprime_provenance(_split_bytes, _mode) if _split_bytes is not None else None
@@ -674,12 +705,16 @@ def label_rows(
             _view = mo.callout("Run the S′₁ updates for the current E′ split before labeling.", kind="warn")
         else:
             _artifacts = _manifest["artifacts"]
-            _split = json.loads(_split_bytes)["split"]
-            _fn_by_id = {
-                row["case_id"]: row
-                for row in splits["eprime"]
-                if str(row["case_id"]) in _split
-            }
+            _eprime = json.loads(_split_bytes)
+            _split = _eprime["split"]
+            if _mode == "single_split":
+                _fn_by_id = {row["case_id"]: row for row in _eprime["label_fn"]}
+            else:
+                _fn_by_id = {
+                    row["case_id"]: row
+                    for row in splits["eprime"]
+                    if str(row["case_id"]) in _split
+                }
             _device = None if device_control.value == "auto" else device_control.value
             piguard_cache = root / "piguard_cache"
             official_root = Path(adasteer_control.value).expanduser().resolve()
@@ -747,13 +782,8 @@ def label_rows(
                                 baseline_verdicts[_kind],
                                 verdicts_by_job[_kind]["full"],
                             )
-                        elif _mode == "self":
-                            labels[_kind] = mode_router.labels_from_self(
-                                row["prompt"], baseline_verdicts[_kind],
-                                verdicts_by_job[_kind]["full"],
-                            )
                         else:
-                            job = f"fold_{_folds[case_id]}"
+                            job = f"fold_{_folds[case_id]}" if _mode == "cross_fit" else "full"
                             labels[_kind] = mode_router.labels_from_self(
                                 row["prompt"], baseline_verdicts[_kind],
                                 verdicts_by_job[_kind][job],

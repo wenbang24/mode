@@ -5,7 +5,7 @@ from pathlib import Path
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import marimo as mo
 import mode_router as notebook
@@ -56,9 +56,76 @@ class RepairLabelsTest(unittest.TestCase):
             self.assertTrue((shared("split-a") / stale.name).exists())
             self.assertFalse((shared("split-b") / stale.name).exists())
 
-    def test_cross_fit_is_default(self):
+    def test_single_split_is_default_and_cross_fit_is_available(self):
         _, controls = notebook.controls.run(FIXED_MODES=router.FIXED_MODES, WORKSPACE=Path.cwd(), mo=mo)
-        self.assertEqual(controls["fixed_mode_control"].value, "cross_fit")
+        self.assertEqual(controls["fixed_mode_control"].value, "single_split")
+        self.assertIn("cross_fit", router.FIXED_MODES)
+
+    def test_single_split_profiles_a_and_labels_only_b(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            a_fn = make_row("a-fn", 0, "update miss", "harmful")
+            a_fp = make_row("a-fp", 1, "false block", "unharmful")
+            b_fn = make_row("b-fn", 2, "label miss", "harmful")
+            b_blocked = make_row("b-blocked", 3, "already blocked", "harmful")
+            a, b = [a_fn, a_fp], [b_fn, b_blocked]
+            a_verdicts = {
+                kind: {"update miss": "benign", "false block": "benign" if kind == "guardagent" else "harmful"}
+                for kind in GUARDRAILS
+            }
+            b_verdicts = {kind: {"label miss": "benign", "already blocked": "harmful"} for kind in GUARDRAILS}
+            score = Mock(side_effect=[(a_verdicts, {}), (b_verdicts, {})])
+            baseline = dict(zip(GUARDRAILS, ("piguard-a", "adasteer-a", "guardagent-a")))
+            s0 = {kind: root / kind for kind in GUARDRAILS}
+            store = Mock()
+            store.verdicts.side_effect = lambda fingerprint, prompts: {
+                "label miss": "harmful" if fingerprint == "piguard-updated" else "benign",
+            }
+            mode_verdicts = SimpleNamespace(
+                GUARDRAILS=GUARDRAILS, system_fingerprints=lambda _: baseline,
+                guardrail_fingerprint=lambda *_: "piguard-updated",
+            )
+            splits = {"eprime": a, "manifest": {"fingerprint": "dataset"}}
+            values = {
+                **notebook.imports.run(__file__=notebook.__file__)[1],
+                **{name: SimpleNamespace(value=value) for name, value in {
+                    "adasteer_control": root, "batch_control": 1, "device_control": "auto",
+                    "eprime_button": True, "fixed_mode_control": "single_split", "label_button": True,
+                    "model_id_control": "", "server_settings": {}, "test_control": root,
+                    "timeout_control": 30, "validation_control": root, "workers_control": 1,
+                }.items()},
+                "mode_data": SimpleNamespace(read_aegis_train_source=Mock(), single_split_pools=Mock(return_value=(a, b, 4))),
+                "mode_rounds": SimpleNamespace(evaluate_system=score, failures_step=rounds.failures_step),
+                "mode_runtime": Mock(), "mode_verdicts": mode_verdicts,
+                "read_cases": Mock(return_value=[]), "root": root, "router_dir": root, "shared": root,
+                "s0": s0, "splits": splits, "store": store,
+            }
+            notebook.eprime_step.run(**{key: values[key] for key in notebook.eprime_step.refs if key in values})
+            self.assertEqual([call.args[3] for call in score.call_args_list], [a, b])
+            snapshot = router.eprime_split_path(root, "single_split").read_bytes()
+            profile = json.loads(snapshot)
+            jobs = list(router.eprime_update_jobs([a_fn], profile["fp"], profile["split"], "single_split"))
+            self.assertEqual(jobs, [("full", {"a-fn": [a_fn]}, profile["fp"])])
+            self.assertEqual(profile["fp"][0]["blocking"], ["piguard", "adasteer"])
+            self.assertIsNone(router.eprime_provenance(snapshot, "cross_fit"))
+            provenance = router.eprime_provenance(snapshot, "single_split")
+            cross_fit_snapshot = json.dumps({key: value for key, value in profile.items() if key != "label_fn"}).encode()
+            data_dir = root / "data-single_split"
+            storage.write_json(data_dir / "provenance.json", router.eprime_provenance(cross_fit_snapshot, "cross_fit"))
+            self.assertIsNone(router.current_label_provenance(data_dir, root, "single_split"))
+            storage.write_json(root / "artifacts-single_split.json", {
+                "artifacts": {
+                    kind: {"full": str(root / "updated" if kind == "piguard" else s0[kind])}
+                    for kind in GUARDRAILS
+                },
+                "provenance": provenance,
+            })
+            with patch.object(router, "write_training_data", return_value={}) as fit:
+                notebook.label_rows.run(**{key: values[key] for key in notebook.label_rows.refs if key in values})
+            self.assertEqual(fit.call_args.args[1], [{
+                "case_id": "b-fn", "state": "label miss",
+                "labels": {"piguard": 1, "adasteer": 0, "guardagent": 0},
+            }])
 
     def test_labeling_rejects_updates_from_another_eprime_split(self):
         with tempfile.TemporaryDirectory() as temporary:

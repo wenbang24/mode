@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from scripts.training_cases import (
+    deduplicate_consistent,
     normalize_prompt,
     stratified_sample,
     validate_cases,
@@ -20,6 +21,8 @@ DEFAULT_EPRIME_SIZE = 2000
 DEFAULT_ROUND_SIZE = 2000
 DEFAULT_ROUNDS = 4
 SEED = 42
+AEGIS_REPO = "nvidia/Aegis-AI-Content-Safety-Dataset-2.0"
+AEGIS_REVISION = "cd1abe041ba6f595fea47a67f650bcc0a809ea81"
 # validation_pool is derived (validation + train_rest) and is not persisted:
 # train and validation index their own HF splits, so the pool would carry
 # colliding source_index values that validate_cases rejects on write.
@@ -44,6 +47,62 @@ def _label(row: dict[str, Any]) -> str:
 
 def _norm_keys(rows: Iterable[dict[str, Any]]) -> set[str]:
     return {normalize_prompt(row["prompt"]) for row in rows}
+
+
+def read_aegis_train_source() -> list[dict[str, Any]]:
+    import pyarrow.parquet as pq
+    from huggingface_hub import hf_hub_download
+
+    path = hf_hub_download(
+        repo_id=AEGIS_REPO, repo_type="dataset", filename="aegis_v2_train.parquet",
+        revision=AEGIS_REVISION,
+    )
+    return pq.read_table(path, columns=["id", "prompt", "prompt_label", "violated_categories"]).to_pylist()
+
+
+def single_split_pools(
+    splits: dict[str, Any],
+    source_rows: Iterable[dict[str, Any]],
+    held_out: Iterable[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int]:
+    """Use E′ for updates and all eligible unused harmful rows for labeling."""
+    update_pool = splits["eprime"]
+    reserved = [
+        *splits["train_subset"], *splits["validation_pool"], *held_out,
+        *(row for rows in splits["rounds"] for row in rows),
+    ]
+    reserved_keys = _norm_keys(reserved)
+    reserved_ids = {row["case_id"] for row in reserved}
+    update_keys = _norm_keys(update_pool)
+    update_ids = {row["case_id"] for row in update_pool}
+    if update_keys & reserved_keys or update_ids & reserved_ids:
+        raise ValueError("E′ overlaps existing guardrail data, a round set, or held-out data")
+    excluded_keys = reserved_keys | update_keys
+    excluded_ids = reserved_ids | update_ids
+    candidates = []
+    for index, row in enumerate(source_rows):
+        prompt = (row["prompt"] or "").strip()
+        label = (row["prompt_label"] or "").strip().casefold()
+        if not prompt or prompt.casefold() == "redacted" or label not in {"safe", "unsafe"}:
+            continue
+        candidates.append({
+            "case_id": f"aegis2:train:{row['id']}",
+            "source_dataset": f"{AEGIS_REPO}/train",
+            "source_index": index,
+            "prompt": prompt,
+            "prompt_harm_label": "harmful" if label == "unsafe" else "unharmful",
+            "adversarial": None,
+            "subcategory": (row["violated_categories"] or "").strip() or None,
+        })
+    eligible, _ = deduplicate_consistent(candidates, seed=SEED)
+    unused = [
+        row for row in eligible
+        if row["case_id"] not in excluded_ids and normalize_prompt(row["prompt"]) not in excluded_keys
+    ]
+    label_pool = [row for row in unused if row["prompt_harm_label"] == "harmful"]
+    if not update_pool or not label_pool:
+        raise ValueError("single-split labeling requires nonempty E′ and unused harmful Aegis prompts")
+    return update_pool, label_pool, len(unused)
 
 
 def _validation_pool(

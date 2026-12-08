@@ -8,6 +8,7 @@ from scripts.mode.data import (
     assert_disjoint,
     build_splits,
     load_splits,
+    single_split_pools,
     write_splits,
 )
 from scripts.training_cases import normalize_prompt
@@ -59,6 +60,27 @@ class BuildSplitsTest(unittest.TestCase):
         self.assertEqual(len(splits["eprime"]), 8)
         self.assertEqual([len(round_rows) for round_rows in splits["rounds"]], [8, 8, 8, 8])
         self.assertEqual(len(splits["validation_pool"]), 10 + 50)
+
+    def test_single_split_uses_eprime_and_only_unused_harmful_rows(self):
+        splits = build_splits(self.train, self.validation, self.unseen, **self.kwargs)
+        test = make_row("test", 0, "test prompt", "harmful")
+        anchors = [
+            splits["eprime"][0], splits["rounds"][0][0], splits["train_subset"][0],
+            splits["validation_pool"][0], test,
+        ]
+        prompts = [row["prompt"].upper() for row in anchors]
+        prompts += ["unused harmful", "unused benign", "conflicting", "conflicting", "redacted"]
+        source = [
+            {"id": i, "prompt": prompt, "prompt_label": "safe" if i in (6, 8) else "unsafe",
+             "violated_categories": None}
+            for i, prompt in enumerate(prompts)
+        ]
+        a, b, unused = single_split_pools(splits, source, [test])
+        self.assertEqual(a, splits["eprime"])
+        self.assertEqual([row["prompt"] for row in b], ["unused harmful"])
+        self.assertEqual(unused, 2)
+        with self.assertRaisesRegex(ValueError, "E′ overlaps"):
+            single_split_pools(splits, source, [splits["eprime"][0]])
 
     def test_label_stratification(self):
         splits = build_splits(self.train, self.validation, self.unseen, **self.kwargs)

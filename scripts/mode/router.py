@@ -23,7 +23,7 @@ from scripts.mode.storage import append_jsonl, read_jsonl, write_json
 
 LABELS = ("A", "B", "C")
 OPTION_LABELS = dict(zip(GUARDRAILS, LABELS))
-FIXED_MODES = ("variants", "self", "cross_fit")
+FIXED_MODES = ("single_split", "cross_fit", "variants", "self")
 EPRIME_FP_MODE = "fn_fp_merged"
 LABEL_FOLD_COUNT = 5
 ROUTER_SYSTEM = (
@@ -220,10 +220,16 @@ def router_assignment(probabilities: dict[str, float]) -> list[str]:
     return [max(GUARDRAILS, key=probabilities.__getitem__)]
 
 
+def eprime_split_path(shared: Path, mode: str) -> Path:
+    return shared / ("eprime_single_split.json" if mode == "single_split" else "eprime_split.json")
+
+
 def eprime_provenance(split_bytes: bytes, mode: str) -> dict[str, Any] | None:
     split = json.loads(split_bytes)
     s0_fingerprints = split.get("s0_fingerprints")
     if not isinstance(s0_fingerprints, dict) or set(s0_fingerprints) != set(GUARDRAILS):
+        return None
+    if ("label_fn" in split) != (mode == "single_split"):
         return None
     if mode == "cross_fit":
         cross_fit_input = {
@@ -234,6 +240,7 @@ def eprime_provenance(split_bytes: bytes, mode: str) -> dict[str, Any] | None:
         }
         split_bytes = json.dumps(cross_fit_input, sort_keys=True).encode()
     return {
+        "label_mode": mode,
         "s0_fingerprints": s0_fingerprints,
         "primary_vote": PRIMARY_VOTE,
         "eprime_split_sha256": hashlib.sha256(split_bytes).hexdigest(),
@@ -243,7 +250,7 @@ def eprime_provenance(split_bytes: bytes, mode: str) -> dict[str, Any] | None:
 
 def current_label_provenance(data_dir: Path, shared: Path, mode: str) -> dict[str, Any] | None:
     marker = data_dir / "provenance.json"
-    split_path = shared / "eprime_split.json"
+    split_path = eprime_split_path(shared, mode)
     if not marker.is_file() or not split_path.is_file():
         return None
     provenance = eprime_provenance(split_path.read_bytes(), mode)
@@ -328,12 +335,15 @@ def eprime_update_jobs(
     mode: str,
 ):
     """Yield each expert-update job's training misses and eligible false blocks."""
+    ordered_fn = sorted(fn_rows, key=lambda row: str(row["case_id"]))
+    if mode == "single_split":
+        yield "full", {str(row["case_id"]): [row] for row in ordered_fn}, fp_entries
+        return
     if mode != "cross_fit":
         yield "full", {key: split[key]["update"] for key in sorted(split)}, fp_entries
         return
 
     folds = label_folds([*fn_rows, *(entry["row"] for entry in fp_entries)])
-    ordered_fn = sorted(fn_rows, key=lambda row: str(row["case_id"]))
     for fold in range(LABEL_FOLD_COUNT):
         yield (
             f"fold_{fold}",
