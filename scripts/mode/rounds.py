@@ -18,6 +18,7 @@ from scripts.mode import replay as replay_mod
 from scripts.mode import runtime as runtime_mod
 from scripts.mode.arms import (
     ASSIGNMENTS,
+    ROUTER_MIN_ASSIGNMENTS,
     arm_slug,
     fixed_assignment,
     fixed_system,
@@ -909,10 +910,11 @@ def run_round(ctx: dict[str, Any], arm: str, fp_mode: str, round_index: int) -> 
     budget = {} if router_pairs is None else {
         "requested_pairs": router_pairs, "pair_shortfall": router_pairs - pairs,
     }
+    routing = {"router_min_assignments": ROUTER_MIN_ASSIGNMENTS} if arm in {"router", "random"} else {}
     write_json(
         arm_dir / "assign" / "assignment.json",
         {"arm": arm, "fp_mode": fp_mode, "round": round_index,
-         "pairs": pairs, **budget,
+         "pairs": pairs, **routing, **budget,
          "assignments": assignment},
     )
 

@@ -3,7 +3,7 @@
 Each FN prompt gets a 3-way multiple-choice encoding (A/B/C =
 PIGuard/AdaSteer/GuardAgent) with cyclic rotations for training. Loss is the
 sum of per-guardrail binary cross-entropy on the option-letter logit;
-inference assigns every guardrail with sigmoid >= 0.5, else the argmax.
+inference assigns every guardrail with sigmoid >= 0.5, with a minimum of two.
 Heavy deps are imported lazily inside the functions that need them.
 """
 
@@ -16,6 +16,7 @@ import shutil
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
+from scripts.mode.arms import ROUTER_MIN_ASSIGNMENTS
 from scripts.mode.failures import PRIMARY_VOTE
 from scripts.mode.verdicts import GUARDRAILS, file_sha256
 from scripts.training_cases import normalize_prompt
@@ -209,15 +210,19 @@ def decision_logits(model: Any, inputs: Any, token_ids: list[int]) -> Any:
 
 
 def router_assignment(probabilities: dict[str, float]) -> list[str]:
-    """Every guardrail with sigmoid >= 0.5, else the argmax."""
+    """Keep every score >= 0.5 and fill the minimum with the highest remaining scores."""
     if set(probabilities) != set(GUARDRAILS):
         raise ValueError("probabilities must cover all guardrails")
     selected = [
         guardrail for guardrail in GUARDRAILS if probabilities[guardrail] >= 0.5
     ]
-    if selected:
-        return selected
-    return [max(GUARDRAILS, key=probabilities.__getitem__)]
+    if len(selected) < ROUTER_MIN_ASSIGNMENTS:
+        remaining = sorted(
+            (guardrail for guardrail in GUARDRAILS if guardrail not in selected),
+            key=probabilities.__getitem__, reverse=True,
+        )
+        selected.extend(remaining[:ROUTER_MIN_ASSIGNMENTS - len(selected)])
+    return selected
 
 
 def eprime_split_path(shared: Path, mode: str) -> Path:

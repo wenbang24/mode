@@ -23,12 +23,14 @@ ASSIGNMENTS: dict[str, tuple[str, ...]] = {
 CONTROL_ARMS = ("no_update", "router", "random", "all_on", "fp_only")
 ARMS = (*ASSIGNMENTS, *CONTROL_ARMS)
 FP_MODES = ("fn_only", "fn_fp_merged")
+ROUTER_MIN_ASSIGNMENTS = 2
 
 
 def arm_slug(arm: str, fp_mode: str, router_sha256: str | None = None) -> str:
     validate_arm(arm, fp_mode)
-    if arm in {"router", "random"} and router_sha256:
-        return f"{arm}@{router_sha256}-{fp_mode}"
+    if arm in {"router", "random"}:
+        checkpoint = f"@{router_sha256}" if router_sha256 else ""
+        return f"{arm}{checkpoint}-min{ROUTER_MIN_ASSIGNMENTS}-{fp_mode}"
     return f"{arm}-{fp_mode}"
 
 

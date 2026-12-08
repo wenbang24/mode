@@ -13,7 +13,7 @@ from scripts.mode.variants import GENERATION_SYSTEM_PROMPT, HARM_SYSTEM_PROMPT, 
 W = Path("/workspace/mode")
 workspace = W / "artifacts/mode"
 root = workspace / "frozen-experts" / "majority"
-FP_MODE = "fn_only"
+FP_MODE = os.environ.get("RQ1_FP_MODE", "fn_fp_merged")
 BATCH = int(os.environ.get("RQ1_BATCH", "8"))
 MAX_ROUND = int(os.environ.get("RQ1_MAX_ROUND", "4"))
 log = lambda m: print(time.strftime("%H:%M:%S"), m, flush=True)
