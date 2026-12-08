@@ -391,20 +391,19 @@ def replay_sets(
     fp_mode: str,
 ) -> dict[str, list[dict[str, Any]]]:
     """One replay row per merged update row, per updating guardrail."""
-    merged_counts: dict[str, int] = {}
-    for kind in GUARDRAILS:
-        merged = replay_mod.dedupe_rows(
-            [*plans[kind]["fn_rows"], *plans[kind]["fp_rows"]]
-        )
-        merged_counts[kind] = len(merged)
+    banned = set(banned_keys)
     replays = {}
     for kind in GUARDRAILS:
+        update_keys = {
+            replay_mod.norm_key(row)
+            for row in [*plans[kind]["fn_rows"], *plans[kind]["fp_rows"]]
+        }
         replays[kind] = replay_mod.build_replay(
             pool,
             verdicts_by_guardrail.get(kind, {}),
             earlier_fp_keys,
-            merged_counts[kind],
-            banned_keys,
+            len(update_keys),
+            banned | update_keys,
         )
     return replays
 

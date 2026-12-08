@@ -29,7 +29,7 @@ def arm_slug(arm: str, fp_mode: str, router_sha256: str | None = None) -> str:
     validate_arm(arm, fp_mode)
     if arm in {"router", "random"}:
         checkpoint = f"@{router_sha256}" if router_sha256 else ""
-        return f"{arm}{checkpoint}-{ROUTING_RULE}-{fp_mode}"
+        return f"{arm}{checkpoint}-{ROUTING_RULE}-disjoint-replay-{fp_mode}"
     return f"{arm}-{fp_mode}"
 
 

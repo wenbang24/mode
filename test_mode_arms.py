@@ -187,6 +187,12 @@ class ArmAssignmentTest(unittest.TestCase):
                     old_blockers_only.parent.mkdir(parents=True)
                     old_blockers_only.write_text("{}")
                     self.assertFalse(rounds.round_is_cached(root, arm, "fn_fp_merged", 1, checkpoint))
+                    old_replay = rounds.arm_round_dir(
+                        root, f"{old_slug}-{arms.ROUTING_RULE}-fn_fp_merged", 1
+                    ) / "measure/measures.json"
+                    old_replay.parent.mkdir(parents=True)
+                    old_replay.write_text("{}")
+                    self.assertFalse(rounds.round_is_cached(root, arm, "fn_fp_merged", 1, checkpoint))
 
     def test_notebook_schedules_singletons_before_selected_compositions(self):
         for selected, approvals, expected in (

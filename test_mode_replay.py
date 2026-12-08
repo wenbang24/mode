@@ -4,7 +4,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from scripts.mode.arms import arm_slug
 from scripts.mode.replay import build_replay, norm_key
@@ -12,9 +12,11 @@ from scripts.mode.rounds import (
     ROUND_RECIPE,
     arm_heldout_keys,
     arm_round_dir,
+    assign_fp,
     banned_prompt_keys,
     generate_false_block_variants,
     measure_step,
+    plan_updates,
     round_is_cached,
     run_round,
     write_heldout_keys,
@@ -33,6 +35,23 @@ def benign(index):
 
 
 class RoundReplayTest(unittest.TestCase):
+    def test_routed_false_block_is_excluded_before_replay_selection(self):
+        routed, substitute = benign(0), benign(1)
+        router = Mock()
+        router.predict.return_value = {"assignment": ["adasteer"]}
+        assigned = assign_fp(
+            "router", [{"row": routed, "blocking": ["piguard", "guardagent"]}],
+            router=router, round_index=1,
+        )
+        verdicts = {"adasteer": {norm_key(row): "benign" for row in (routed, substitute)}}
+        plan = plan_updates(
+            {}, {"fn_update_rows": {}}, assigned, verdicts,
+            [routed, substitute], [], [], "fn_fp_merged",
+        )["adasteer"]
+        self.assertEqual(plan["fp_rows"], [routed])
+        self.assertEqual(plan["replay_rows"], [substitute])
+        self.assertEqual(plan["train_rows"], [routed, substitute])
+
     def test_generated_false_blocks_use_routed_sources_but_their_own_blockers(self):
         first, second = benign(0), benign(1)
         assigned = [{"row": first, "blocking": ["piguard"]},
