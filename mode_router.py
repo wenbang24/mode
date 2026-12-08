@@ -393,6 +393,7 @@ def eprime_step(
                 )
             write_json(_split_path, {
                 "split_fingerprint": splits["manifest"]["fingerprint"],
+                "s0_fingerprints": mode_verdicts.system_fingerprints(s0),
                 "fn": _fn_ids, "fp": failures["fp"], "split": _split,
                 "variants_generated": _has_variants,
             })
@@ -464,12 +465,14 @@ def updates_step(
             _split_bytes = _split_path.read_bytes()
             _eprime = json.loads(_split_bytes)
             _mode = fixed_mode_control.value
-            if "fp" not in _eprime or (_mode != "cross_fit" and not _eprime.get("variants_generated")):
+            _provenance = mode_router.eprime_provenance(_split_bytes, _mode)
+            if _provenance is None or "fp" not in _eprime or (
+                _mode != "cross_fit" and not _eprime.get("variants_generated")
+            ):
                 _view = mo.callout("Run the E′ step for the selected label mode first.", kind="warn")
                 _split_path = None
         if _split_path is not None:
             _split = _eprime["split"]
-            _provenance = mode_router.eprime_provenance(_split_bytes, _mode)
             _fn_by_id = {
                 row["case_id"]: row
                 for row in splits["eprime"]
@@ -667,7 +670,7 @@ def label_rows(
         _provenance = mode_router.eprime_provenance(_split_bytes, _mode) if _split_bytes is not None else None
         if _manifest is None or _split_bytes is None:
             _view = mo.callout("Run the S′₁ updates first.", kind="warn")
-        elif _manifest.get("provenance") != _provenance:
+        elif _provenance is None or _manifest.get("provenance") != _provenance:
             _view = mo.callout("Run the S′₁ updates for the current E′ split before labeling.", kind="warn")
         else:
             _artifacts = _manifest["artifacts"]
