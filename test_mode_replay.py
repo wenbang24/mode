@@ -122,7 +122,7 @@ class RoundReplayTest(unittest.TestCase):
             ctx = {
                 "root": root, "store": None,
                 "splits": {"train_subset": [], "rounds": [[], []],
-                           "validation_pool": [], "eprime": []},
+                           "validation_pool": [], "router_e": []},
                 "system_for": lambda slug, index: s0 if index == 1 else previous[slug],
                 "runners_for": lambda system: system, "frozen_rows": lambda _: [],
                 "call_llm": None, "judge": None,
@@ -165,7 +165,7 @@ class RoundReplayTest(unittest.TestCase):
         validation, test = benign(1), benign(2)
         splits = {
             "train_subset": [train], "rounds": [[previous], [current]],
-            "validation_pool": [validation], "eprime": [],
+            "validation_pool": [validation], "router_e": [],
         }
         verdicts = {
             norm_key(train): "harmful", norm_key(previous): "benign",
@@ -205,7 +205,7 @@ class RoundReplayTest(unittest.TestCase):
         current = [*misses, held, real_fp]
         variants = [test["prompt"], "not benign", "not blocked by P", "good one", "good one", "good two"]
         generated = iter(variants)
-        splits = {"train_subset": train, "rounds": [current], "validation_pool": [], "eprime": []}
+        splits = {"train_subset": train, "rounds": [current], "validation_pool": [], "router_e": []}
         guardrails = ("piguard", "adasteer", "guardagent")
 
         def evaluate(_store, _system, _runners, rows, **_kwargs):
@@ -262,7 +262,7 @@ class RoundReplayTest(unittest.TestCase):
         current = harmful(1)
         splits = {
             "train_subset": [], "rounds": [[], [current]],
-            "validation_pool": [], "eprime": [],
+            "validation_pool": [], "router_e": [],
         }
         failure = {"fn": [{"row": current, "verdicts": dict.fromkeys(
             ("piguard", "adasteer", "guardagent"), "benign"
@@ -387,7 +387,7 @@ class HeldOutBanTest(unittest.TestCase):
     def test_banned_prompt_keys_accepts_extra_keys(self):
         splits = {
             "validation_pool": [benign(0)],
-            "eprime": [harmful(0)],
+            "router_e": [harmful(0)],
         }
         banned = banned_prompt_keys(
             splits,

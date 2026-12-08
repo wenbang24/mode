@@ -11,7 +11,8 @@ import marimo as mo
 import mode_router
 import mode_rounds
 
-from scripts.mode import failures, storage
+from scripts.mode import failures, rounds, storage
+from scripts.mode import router_labels
 from scripts.mode.storage import drive_put_file, finish_step
 
 
@@ -103,6 +104,14 @@ class _FakeMemoryFS:
 
 
 class FinishStepTest(unittest.TestCase):
+    def router_completion(self, output):
+        storage.write_json(output / "data" / "train.jsonl", {"case_id": "training"})
+        storage.write_json(output / "data" / "validation.jsonl", {"case_id": "validation"})
+        return {
+            "primary_vote": "majority", "label_recipe": router_labels.LABEL_RECIPE,
+            "label_dataset_sha256": router_labels.label_dataset_hashes(output / "data"),
+        }
+
     def test_rq2_default_upload_excludes_working_files(self):
         fs = _FakeMemoryFS()
         with tempfile.TemporaryDirectory() as temporary:
@@ -123,36 +132,60 @@ class FinishStepTest(unittest.TestCase):
                 artifact = root / name
                 artifact.parent.mkdir(parents=True, exist_ok=True)
                 artifact.write_bytes(b"working file")
-            storage.write_json(output / "done.json", {"primary_vote": "majority"})
-            (output / "rows-cross_fit.jsonl").write_bytes(b"labels")
+            storage.write_json(output / "done.json", self.router_completion(output))
+            (output / "labeling_summary.json").write_bytes(b"labels")
             mode_router.upload.run(
                 drive_control=SimpleNamespace(value=True), fs=fs, mo=mo,
                 router_dir=output, mode_storage=storage, json=json,
-                mode_failures=failures,
+                mode_failures=failures, router_labels=router_labels,
             )
             self.assertEqual(set(fs.files), {
-                "MoDE/rq2/majority/done.json", "MoDE/rq2/majority/rows-cross_fit.jsonl",
+                "MoDE/rq2/guardrail-mistakes-v1/done.json", "MoDE/rq2/guardrail-mistakes-v1/labeling_summary.json",
+                "MoDE/rq2/guardrail-mistakes-v1/data/train.jsonl",
+                "MoDE/rq2/guardrail-mistakes-v1/data/validation.jsonl",
             })
 
     def test_rq2_upload_rejects_legacy_or_veto_completion(self):
         fs = _FakeMemoryFS()
-        destination = "MoDE/rq2/majority/rows-cross_fit.jsonl"
+        destination = "MoDE/rq2/guardrail-mistakes-v1/labeling_summary.json"
         fs.files[destination] = b"existing majority labels"
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            (root / "rows-cross_fit.jsonl").write_bytes(b"selected output")
-            for done in ({}, {"primary_vote": "veto"}, {"primary_vote": "majority"}):
+            (root / "labeling_summary.json").write_bytes(b"selected output")
+            for done in ({}, {"primary_vote": "veto"}, {"primary_vote": "majority"},
+                         {"primary_vote": "majority", "label_recipe": router_labels.LABEL_RECIPE},
+                         self.router_completion(root)):
                 with self.subTest(done=done):
                     storage.write_json(root / "done.json", done)
                     mode_router.upload.run(
                         drive_control=SimpleNamespace(value=True), fs=fs, mo=mo,
                         router_dir=root, mode_storage=storage, json=json,
-                        mode_failures=failures,
+                        mode_failures=failures, router_labels=router_labels,
                     )
-                    expected = (b"selected output" if done.get("primary_vote") == "majority"
+                    expected = (b"selected output" if "label_dataset_sha256" in done
                                 else b"existing majority labels")
                     self.assertEqual(fs.files[destination], expected)
                     self.assertEqual(json.loads((root / "done.json").read_bytes()), done)
+
+    def test_recovered_router_labels_invalidate_prior_training(self):
+        fs = _FakeMemoryFS()
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            checkpoint = root / "checkpoint"
+            storage.write_json(checkpoint / "config.json", {"mock_model": True})
+            storage.write_json(root / "done.json", self.router_completion(root))
+            rounds.router_checkpoint_sha256(checkpoint)
+            storage.append_jsonl(root / "data" / "validation.jsonl", {"case_id": "recovered"})
+            storage.write_json(root / "labeling_summary.json", {"validation": 2})
+            storage.write_json(root / "training_summary.json", {"validation": 1})
+            with self.assertRaisesRegex(ValueError, "Router checkpoint is stale"):
+                rounds.router_checkpoint_sha256(checkpoint)
+            mode_router.upload.run(
+                drive_control=SimpleNamespace(value=True), fs=fs, mo=mo,
+                router_dir=root, mode_storage=storage, json=json,
+                mode_failures=failures, router_labels=router_labels,
+            )
+            self.assertFalse(fs.files)
 
     def test_rq1_notebook_upload_preserves_legacy_files(self):
         fs = _FakeMemoryFS()

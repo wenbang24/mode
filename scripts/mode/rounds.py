@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable
 
 from scripts.mode import replay as replay_mod
+from scripts.mode import router_labels
 from scripts.mode import runtime as runtime_mod
 from scripts.mode.arms import (
     ASSIGNMENTS,
@@ -63,7 +64,7 @@ from scripts.mode.storage import read_jsonl, write_json
 
 DEFAULT_ROOT = Path("artifacts") / "mode"
 VERDICTS_FILE = "verdicts.jsonl"
-ROUND_RECIPE = "frozen-rq1-v3"
+ROUND_RECIPE = "frozen-rq1-v4"
 
 
 def verdicts_path(root: Path) -> Path:
@@ -444,6 +445,12 @@ def split_provenance_path(arm_dir: Path) -> Path:
 
 
 def router_checkpoint_sha256(checkpoint: Path) -> str:
+    root = checkpoint.parent
+    if checkpoint.name == "checkpoint" and (root / "data").is_dir():
+        done_path = root / "done.json"
+        done = json.loads(done_path.read_bytes()) if done_path.is_file() else {}
+        if not router_labels.completed_label_dataset(root, done):
+            raise ValueError("Router checkpoint is stale; train on the current labels before running rounds")
     files = [
         (path.relative_to(checkpoint).as_posix(), file_sha256(path))
         for path in sorted(checkpoint.rglob("*")) if path.is_file()
@@ -500,7 +507,7 @@ def banned_prompt_keys(
         normalize_prompt(row["prompt"])
         for rows in (
             splits["validation_pool"],
-            splits["eprime"],
+            splits["router_e"],
             heldout_variants,
             heldout_category,
             test_rows,
@@ -619,6 +626,7 @@ def updates_step(
     fp_mode: str,
     progress: Callable[[str], None] | None = print,
     guardagent_approver: Callable[[Path], None] | None = None,
+    cache_settings: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Run every needed guardrail update through the shared cache.
 
@@ -639,7 +647,7 @@ def updates_step(
         if not plan["update"]:
             continue
         parent_fp = guardrail_fingerprint(kind, system_prev[kind])
-        settings: dict[str, Any] = {"fp_mode": fp_mode, "recipe": ROUND_RECIPE}
+        settings = {**(cache_settings or {}), "fp_mode": fp_mode, "recipe": ROUND_RECIPE}
         if kind == "adasteer":
             settings["input_roles"] = {
                 role: sorted(
@@ -713,7 +721,6 @@ def measure_sets(
         "next_round": test_rows if is_last else rounds[round_index],
         "heldout_category": plan_result["heldout_category"],
         "validation_pool": splits["validation_pool"],
-        "prior_rounds": [row for rows in rounds[:round_index] for row in rows],
         "aegis_test": test_rows if is_last else [],
     }
 
@@ -765,7 +772,7 @@ def known_frozen_rows(
     """Every prompt that generated variants must not collide with."""
     rows = [
         row
-        for name in ("train_subset", "train_rest", "validation_pool", "eprime")
+        for name in ("train_subset", "validation_pool", "router_e")
         for row in splits[name]
     ]
     rows.extend(row for round_rows in splits["rounds"] for row in round_rows)

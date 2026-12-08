@@ -238,24 +238,18 @@ def experiment(
     test_control,
     validation_control,
 ):
-    _split_root = Path(splits_control.value).expanduser().resolve()
-    if not (_split_root / "manifest.json").is_file():
-        _candidates = sorted(_split_root.glob("*/manifest.json"))
-        if len(_candidates) != 1:
-            raise ValueError(
-                f"expected exactly one split directory under {_split_root}, "
-                f"found {len(_candidates)}"
-            )
-        _split_root = _candidates[0].parent
+    _split_root = mode_data.resolve_split_dir(Path(splits_control.value).expanduser().resolve())
     splits = mode_data.load_splits(_split_root)
     s0_dir = Path(s0_control.value).expanduser().resolve()
     s0 = mode_verdicts.load_system(s0_dir / "system.json")
+    mode_data.assert_s0_fitting_split(s0, _split_root, splits["train_subset"])
     aegis_validation = read_cases(
         Path(validation_control.value).expanduser().resolve(), expected_rows=None
     )
     aegis_test = read_cases(
         Path(test_control.value).expanduser().resolve(), expected_rows=None
     )
+    mode_data.assert_disjoint(splits, aegis_test)
     return aegis_test, aegis_validation, s0, s0_dir, splits
 
 

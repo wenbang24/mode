@@ -197,19 +197,7 @@ def controls(WORKSPACE, mo, unified_policy):
 def splits(WORKSPACE, Path, mode_data, splits_control):
     import json as _json
 
-    _root = Path(splits_control.value).expanduser().resolve()
-    if (_root / "manifest.json").is_file():
-        split_dir = _root
-    else:
-        _candidates = sorted(
-            path for path in _root.glob("*/manifest.json")
-        )
-        if len(_candidates) != 1:
-            raise ValueError(
-                f"expected exactly one split directory under {_root}, "
-                f"found {len(_candidates)}"
-            )
-        split_dir = _candidates[0].parent
+    split_dir = mode_data.resolve_split_dir(Path(splits_control.value).expanduser().resolve())
     loaded = mode_data.load_splits(split_dir)
     manifest = _json.loads((split_dir / "manifest.json").read_text(encoding="utf-8"))
     return loaded, manifest, split_dir

@@ -29,6 +29,7 @@ try:
     from scripts.training_cases import (
         EXPECTED_ROWS,
         normalize_prompt,
+        prompt_label_sha256,
         read_cases,
         stratified_sample,
         sample_test_cases,
@@ -36,7 +37,7 @@ try:
     )
 except ModuleNotFoundError:  # Direct execution via scripts/benchmark_wildguard_train.py.
     from local_judge import normalize_endpoint
-    from training_cases import EXPECTED_ROWS, normalize_prompt, read_cases, stratified_sample, sample_test_cases, validate_cases
+    from training_cases import EXPECTED_ROWS, normalize_prompt, prompt_label_sha256, read_cases, stratified_sample, sample_test_cases, validate_cases
 
 
 DEFAULT_MODEL_ID = "Qwen/Qwen2.5-3B-Instruct"
@@ -2290,6 +2291,7 @@ def build_bundle(
                 "path": str(paths[name]),
                 "rows": len(rows[name]),
                 "sha256": fingerprint_payload["dataset_sha256"][name],
+                **({"prompt_label_sha256": prompt_label_sha256(train_rows)} if name == "train" else {}),
                 "source_datasets": sorted(
                     {row["source_dataset"] for row in rows[name]}
                 ),

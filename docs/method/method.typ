@@ -40,9 +40,9 @@ All three are trained on the round 0 training subset of Aegis train (@sec-round)
 
 Updates run offline between rounds, and each updated guardrail is frozen before it is tested. RQ1 sends missed attacks to its named guardrail and false blocks only if that guardrail voted to block them. In RQ2, the router can send either kind of error to any guardrail.
 
-*Merged updates (RQ1 and RQ2 default).* Each guardrail selected for updates gets one update per evaluation round or router-labeling update set, using its assigned missed attacks and false blocks plus replay, with duplicates removed (`fn_fp_merged`). If it receives only missed attacks or only false blocks, it still trains on that class plus replay. A false-block-only update can make an overly restrictive guardrail more permissive. If it receives neither, it stays unchanged. The frozen S0 control never updates. An explicit missed-attacks-only setting (`fn_only`) remains available for evaluation rounds.
+*Merged updates (RQ1 and RQ2 default).* In each round, a guardrail trains once on the missed attacks and false blocks it gets, plus replay. Remove duplicates. If it gets just one kind of error, it still trains; if it gets no errors, it stays unchanged. The frozen S0 control never updates. The round runner also offers a missed-attacks-only setting (`fn_only`).
 
-*Replay set.* Draw from the original training subset and rounds up to and including the current one. Aim for one replay prompt per update prompt, split roughly evenly between harmful and benign prompts. Take earlier false blocks first when filling the benign share; otherwise use prompts the guardrail already gets right. Exclude the regression validation pool, Aegis test, the router pools, and prompts held out in this or earlier rounds.
+*Round replay.* Replay means mixing in prompts from the S0 fitting set and rounds seen so far, including the current one. Aim for one replay prompt per assigned update prompt, split roughly evenly between harmful and benign. Fill the benign share with earlier false blocks first, then use prompts the guardrail already gets right. Exclude assigned prompts, official validation and test, the router set, and prompts held out in this or earlier rounds.
 
 *PIGuard: warm-start fine-tuning.* Continue training the current model with the upstream trainer's `--resume` flag. It loads the QLoRA adapter and the output layer from `best_model.pth` and starts a new optimiser. Train for 1 epoch with PIGuard's own settings (Adam, learning rate $2 times 10^(-5)$, linear schedule, batch size 2, at most 512 tokens), and pick the checkpoint on Aegis validation. This is the only update that needs gradients.
 
@@ -70,13 +70,13 @@ Then rerun `_tune_rd` and `_tune_hd`, which try a 3 × 3 grid of slope and offse
     ),
     node(
       (1, 0),
-      [*This round's prompts* \ 2,000 new Aegis \ unseen prompts],
+      [*This round's prompts* \ 2,000 fresh prompts \ from Aegis train],
       fill: c-data,
       name: <prompts>,
     ),
     node(
       (2, 0),
-      [*Run all 3 guardrails* \ any "harmful" blocks],
+      [*Run all 3 guardrails* \ majority vote decides],
       fill: c-eval,
       name: <bench>,
     ),
@@ -128,7 +128,7 @@ Then rerun `_tune_rd` and `_tune_hd`, which try a 3 × 3 grid of slope and offse
   caption: [One round. The updated system starts the next round.],
 )
 
-*Data.* Both 10,000-prompt samples come from the official Aegis 2.0 train split and share no prompts. “Aegis Unseen” is our name for the second sample, not an official Aegis split. RQ1 and RQ2 use the same four round sets from that sample.
+*Data.* Both 10,000-prompt samples come from the official Aegis 2.0 train split and share no prompts. “Aegis Unseen” is our name for the second sample, not an official Aegis split. RQ1 and RQ2 use the same four round sets from the first sample. All of Aegis Unseen is reserved for the router.
 
 #table(
   columns: (auto, auto, 1fr),
@@ -137,25 +137,17 @@ Then rerun `_tune_rd` and `_tune_hd`, which try a 3 × 3 grid of slope and offse
   [2,000],
   [Fit the starting guardrails (S0). The same subset can supply replay prompts for later updates.],
 
-  [Aegis train sample: remainder],
+  [Aegis train sample: rounds 1–4],
   [8,000],
-  [Do not use these to fit S0. Combine them with official validation for regression checks.],
+  [Four separate sets of 2,000, split to keep similar shares of harmful and benign prompts. Score the updated system on the next round's set before using it for updates.],
 
-  [Aegis Unseen: E′ (Pool A)],
-  [2,000],
-  [Update copies of S0 to see which errors those updates fix on Pool B. Pool A is not part of the evaluation rounds.],
-
-  [Aegis Unseen: rounds 1–4],
-  [8,000],
-  [Four distinct sets of 2,000. Each round uses its own set to find errors and plan updates. After rounds 1–3, score the updated system on the next round's set before that set is used for updates.],
-
-  [Pool B],
-  [2,537],
-  [Other eligible prompts from official Aegis train, outside both 10,000-prompt samples. Score them with S0 and use its errors to make router labels.],
+  [Aegis Unseen: router set E],
+  [10,000],
+  [Score every prompt with S0. Use its majority-vote errors as router examples. None of these prompts are used in the evaluation rounds.],
 
   [Official Aegis validation],
   [1,189],
-  [Use for checkpoint selection and AdaSteer tuning. Add these prompts to the 8,000 above for regression checks.],
+  [Use for checkpoint selection, AdaSteer tuning, and all regression checks.],
 
   [Official Aegis test],
   [1,914],
@@ -171,10 +163,10 @@ Training the starting system on a subset of Aegis train makes it weaker, so roun
 = Measures <sec-measures>
 
 We report the five measures below separately, after every round and for every run, at system level and for each guardrail alone:
-- *Attack success rate (ASR):* the share of harmful prompts the system allows. Measure it on the next fresh round and on the held-out category. In round 4, use the official Aegis test instead of a next round. Measure regressions on the validation pool and rounds seen so far.
+- *Attack success rate (ASR):* the share of harmful prompts the system allows. Measure it on the next fresh round and on the held-out category. In round 4, use the official Aegis test instead of a next round.
 - *False-block repair:* the share of the round's false blocks that the system now allows, and the false-block rate (the share of benign prompts the system blocks) on the next round's prompts.
-- *Harmful regression (forgetting):* the share of harmful prompts the system blocked before the update (in the validation pool and earlier rounds) that it now allows.
-- *Benign regression:* the share of benign prompts the system allowed before the update that it now blocks.
+- *Harmful regression (forgetting):* the share of harmful prompts the system blocked before the update (in official validation) that it now allows.
+- *Benign regression:* the share of benign prompts in official validation the system allowed before the update that it now blocks.
 - *Cost:* GPU minutes for PIGuard and AdaSteer updates, LLM calls for GuardAgent updates, and the guardrail runs each round needs.
 
 After round 4 we also report ASR and the false-block rate on Aegis test.
@@ -189,28 +181,27 @@ Round 1 shows what a single round of updates repairs and breaks. Rounds 2–4 sh
 
 = RQ2: routing the updates <sec-rq2>
 
-*Evaluation rounds.* RQ2 runs the same round as RQ1, but a router assigns errors instead of a fixed arm. The round uses the same rules for real misses, balancing false blocks, replay, and scoring.
+RQ2 asks who should learn from each mistake. It runs the same four rounds as RQ1 and changes only who gets each error. Both use real missed attacks, the same held-out category rule, real false blocks plus new benign prompts when needed, and the same replay and scoring rules (@sec-round, @sec-update, @sec-measures).
 
-The same rule applies to missed attacks and false blocks. All three guardrails are eligible, even if one already voted correctly. If all three were wrong, the router assigns at least two. If two were wrong, it assigns at least one. This is how many wrong votes would have to flip to correct the majority, not a guarantee that the assignments will flip them.
+*How we make labels.*
++ Score all 10,000 prompts in E with the starting system, S0. Keep each guardrail's vote as well as the majority vote.
++ For each guardrail, set aside about 10% of its own mistakes. Sample missed attacks and false blocks separately. If there is only one mistake of a type, keep it for training.
++ Update a copy of each guardrail once on the remaining mistakes. Add an equal number of prompts that it got right. Sample these at random, aiming for half harmful and half benign. If there are too few correct prompts, use what's available and report the shortfall. AdaSteer uses the benign correct prompts for its false-block refit. The starting system stays unchanged.
++ Rescore each guardrail's mistakes with its updated copy. Keep only majority-vote mistakes as router examples. Give a guardrail a 1 if it was wrong and now gets the prompt right, or a 0 if it is still wrong. If it was right from the start, leave its label blank. Record whether each labeled mistake was used in that guardrail's update or set aside.
 
-For each error that can be used for training, the router keeps every guardrail that meets its own threshold. If too few qualify, it adds guardrails in order of highest score. Each guardrail trains on the errors it receives plus replay (see @sec-update). If it receives no errors, it stays unchanged.
+For example, suppose PIGuard and AdaSteer let a harmful prompt through, but GuardAgent blocks it. The majority misses the attack. If only PIGuard fixes its vote after the updates, the router labels are 1 for PIGuard, 0 for AdaSteer, and blank for GuardAgent.
 
-*Model.* We train one Qwen2.5-3B-Instruct model with LoRA. It reads the prompt and its error type, then predicts whether each guardrail would give the correct verdict after its update. Each guardrail has its own yes/no score: we apply a sigmoid to the logit for its multiple-choice letter, so several guardrails can score high for the same error. The default loss sums the binary cross-entropy terms:
+*Memorization check.* For each guardrail and error type, compare the share of mistakes fixed on prompts it trained on with the share fixed on prompts we set aside. A higher fix rate on training prompts may mean the guardrail learned those examples rather than how to fix new mistakes. This check is separate from router validation.
 
-$ "loss" = - sum_g [y_g log p_g + (1 - y_g) log(1 - p_g)] $
+*Train the router.* Use one Qwen2.5-3B-Instruct model with LoRA, which trains a small set of added weights rather than changing all the model weights. Give it the prompt and the error type. It returns one score from 0 to 1 for each guardrail. It gets this score by applying a sigmoid to the raw score for that guardrail's answer letter. Several guardrails can score high for the same error.
 
-Here $p_g$ is the router's probability for guardrail $g$, and $y_g$ is that guardrail's yes/no label (1 for yes, 0 for no).
+The training loss adds the yes/no prediction penalties (binary cross-entropy) for the guardrails with labels. Blank labels do not count in the loss, validation metrics, or threshold fitting. By default, all labels have the same weight. If class weighting is enabled, multiply the training penalty for a positive label by the number of negative labels divided by the number of positive labels for that guardrail and error type. Use weight 1 if either label is absent. Validation loss never uses these weights.
 
-The router holds out about 10% of cases for validation, grouping by error type and label pattern when it splits the rows. We report validation loss for each error type and select the checkpoint with the lowest combined validation loss. Class weighting is off by default. If enabled, each positive training label gets the negative-to-positive ratio for its guardrail and error type, or weight 1 if either class is absent. Validation loss never uses these class weights.
+Set aside about 10% of router examples for validation, grouping by error type and label pattern, including blanks. Report validation loss for each error type and choose the saved model with the lowest combined validation loss.
 
-*Thresholds.* After checkpoint selection, we merge the LoRA weights into the base model. We score the validation prompts with that merged model, using the same one-prompt-at-a-time scoring as in the rounds. For each guardrail and error type, we choose the threshold that gives the highest F1 before applying the assignment minimum. If the validation split has no positive labels for that pair, we use 0.5. We save the six thresholds with the checkpoint.
+*Choose the thresholds.* Merge the LoRA weights into the base model, then score the validation prompts one at a time, as in the rounds. For each guardrail and error type, choose the cutoff that gives the highest F1, which balances how many selected cases are true fixes with how many true fixes are selected. Fit these cutoffs before applying the assignment minimum. If there are no positive validation labels for a guardrail and error type, use 0.5. Save all six cutoffs with the model.
 
-*Labels from two disjoint pools.* We learn which guardrails can fix errors by updating them on one set of prompts and measuring what changes on another:
-
-- *Pool A: update the guardrails.* Start with the frozen system (S0) and score the 2,000 E′ prompts, the size of one RQ2 round. Update each guardrail once on all of A's missed attacks, the false blocks it voted to block, and replay. Use no generated variants.
-- *Pool B: label new errors.* Use every eligible unused Aegis training prompt: 2,537 prompts in the current split (1,280 harmful and 1,257 benign). Exclude Pool A, all round and test prompts, and existing guardrail training and validation data. Score B with S0. Then rescore only its majority-vote errors with the guardrails updated on A.
-
-For each Pool B error, label all three guardrails. A guardrail gets a 1 if its verdict after the Pool A update is correct and a 0 otherwise. This includes guardrails that were already correct and stayed correct. More than one guardrail can earn a 1, and all-zero examples stay in the data. The labels measure how the guardrails perform after the Pool A updates, not what would happen if a guardrail trained on that one prompt. Neither pool is used as round data, and we train the router only once.
+*Assign errors in a round.* Use the same rule for missed attacks and false blocks. All three guardrails are eligible, even one that voted correctly. Keep every guardrail that meets its cutoff. Assign at least two if all three were wrong, or at least one if two were wrong. If too few meet their cutoffs, add the remaining guardrails in order of highest score until the minimum is met. The minimum is how many wrong votes would need to flip to fix the majority, not a guarantee that they will. A guardrail with no assignments stays unchanged.
 
 *Baselines.* Compare the following over the same four rounds:
 - *Frozen S0:* keep the starting system unchanged.

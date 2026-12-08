@@ -94,8 +94,8 @@ class RoundMeasuresTest(unittest.TestCase):
         # h_val stays blocked (A,G still block); h_val2 is now allowed -> 0.5.
         self.assertEqual(system["harmful_regression_validation"]["value"], 0.5)
         self.assertEqual(system["benign_regression_validation"]["value"], 0.0)
-        self.assertEqual(system["harmful_regression_rounds"]["value"], 0.0)
-        self.assertEqual(system["benign_regression_rounds"]["value"], 0.0)
+        self.assertNotIn("harmful_regression_rounds", system)
+        self.assertNotIn("benign_regression_rounds", system)
         # Per-guardrail: h_val regressed only on P; h_val2 on all three.
         self.assertEqual(self.measures[P]["harmful_regression_validation"]["value"], 1.0)
         self.assertEqual(self.measures[A]["harmful_regression_validation"]["value"], 0.5)

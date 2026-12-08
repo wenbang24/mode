@@ -22,11 +22,9 @@ def title(mo):
     Build the frozen experiment partitions:
 
     - **Round-0 train subset**: label-stratified subset of Aegis train.
-    - **Validation pool**: all 1,189 Aegis validation rows plus the rest of
-      Aegis train.
-    - **E'**: label-stratified 2,000 Aegis-unseen rows (router labelling).
-    - **Rounds 1-4**: label-stratified 2,000-row partitions of the remaining
-      unseen rows.
+    - **Validation**: the official Aegis validation prompts, also used for regression checks.
+    - **Rounds 1–4**: label-stratified 2,000-prompt sets from the rest of the Aegis train sample.
+    - **Router set E**: all 10,000 Aegis Unseen prompts.
 
     All splits are asserted disjoint by normalized prompt and written to
     `artifacts/mode/data/<fingerprint>/`. Nothing here touches a GPU.
@@ -68,6 +66,11 @@ def controls(WORKSPACE, mo):
         label="Aegis validation Parquet",
         full_width=True,
     )
+    test_control = mo.ui.text(
+        value=str(WORKSPACE / "aegis2_test.parquet"),
+        label="Official Aegis test Parquet (overlap check only)",
+        full_width=True,
+    )
     unseen_control = mo.ui.text(
         value=str(WORKSPACE / "aegis2_unseen_10000_seed42.parquet"),
         label="Aegis unseen Parquet",
@@ -75,9 +78,6 @@ def controls(WORKSPACE, mo):
     )
     train_size_control = mo.ui.number(
         start=100, value=2000, step=100, label="Round-0 train subset size"
-    )
-    eprime_control = mo.ui.number(
-        start=100, value=2000, step=100, label="E' size"
     )
     round_size_control = mo.ui.number(
         start=100, value=2000, step=100, label="Rows per round"
@@ -97,8 +97,9 @@ def controls(WORKSPACE, mo):
             train_control,
             validation_control,
             unseen_control,
+            test_control,
             mo.hstack(
-                [train_size_control, eprime_control, round_size_control, seed_control]
+                [train_size_control, round_size_control, seed_control]
             ),
             output_control,
             drive_control,
@@ -106,10 +107,10 @@ def controls(WORKSPACE, mo):
     )
     return (
         drive_control,
-        eprime_control,
         output_control,
         round_size_control,
         seed_control,
+        test_control,
         train_control,
         train_size_control,
         unseen_control,
@@ -128,7 +129,6 @@ def build_controls(mo):
 def build_action(
     build_button,
     drive_control,
-    eprime_control,
     fs,
     hashlib,
     mo,
@@ -137,6 +137,7 @@ def build_action(
     read_cases,
     round_size_control,
     seed_control,
+    test_control,
     train_control,
     train_size_control,
     unseen_control,
@@ -152,6 +153,7 @@ def build_action(
                 "train": Path(train_control.value).expanduser().resolve(),
                 "validation": Path(validation_control.value).expanduser().resolve(),
                 "unseen": Path(unseen_control.value).expanduser().resolve(),
+                "test": Path(test_control.value).expanduser().resolve(),
             }
             sha256s = {
                 name: hashlib.sha256(path.read_bytes()).hexdigest()
@@ -159,7 +161,6 @@ def build_action(
             }
             settings = {
                 "train_size": int(train_size_control.value),
-                "eprime_size": int(eprime_control.value),
                 "round_size": int(round_size_control.value),
                 "seed": int(seed_control.value),
             }
@@ -168,9 +169,9 @@ def build_action(
                 read_cases(paths["validation"], expected_rows=None),
                 read_cases(paths["unseen"], expected_rows=None),
                 train_size=settings["train_size"],
-                eprime_size=settings["eprime_size"],
                 round_size=settings["round_size"],
                 seed=settings["seed"],
+                test_rows=read_cases(paths["test"], expected_rows=None),
             )
             fingerprint = mode_data.split_fingerprint(sha256s, settings)
             split_dir = mode_data.write_splits(
@@ -199,7 +200,7 @@ def build_action(
 
 
 @app.cell
-def summary(mo, split_dir, splits):
+def summary(mo, mode_data, split_dir, splits):
     if splits is None:
         _view = mo.callout("No splits built yet.", kind="neutral")
     else:
@@ -214,7 +215,7 @@ def summary(mo, split_dir, splits):
                     row["prompt_harm_label"] == "unharmful" for row in splits[name]
                 ),
             }
-            for name in ("train_subset", "train_rest", "validation_pool", "eprime")
+            for name in mode_data.SPLIT_FILES
         ]
         _rows.extend(
             {

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import random
 import tempfile
@@ -25,6 +27,11 @@ VALID_LABELS = {"harmful", "unharmful"}
 
 def normalize_prompt(prompt: str) -> str:
     return " ".join(prompt.casefold().split())
+
+
+def prompt_label_sha256(rows: Iterable[dict[str, Any]]) -> str:
+    pairs = sorted((normalize_prompt(row["prompt"]), row["prompt_harm_label"]) for row in rows)
+    return hashlib.sha256(json.dumps(pairs, separators=(",", ":")).encode()).hexdigest()
 
 
 def case_schema():
