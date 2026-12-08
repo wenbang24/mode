@@ -90,7 +90,9 @@ Updates run offline between rounds, and each updated guardrail is frozen before 
 - *Missed attacks.* Which guardrails learn from each missed attack is the variable RQ1 and RQ2 study. A guardrail assigned any missed attacks is trained on them together with the whole replay set.
 - *False blocks.* The blocking guardrails caused the error, so a false block only ever goes to them. There is no choice to make.
 
-*Whether to train on false blocks* (not yet chosen):
+*RQ2 uses merged updates.* Each guardrail gets one update per evaluation round or router-labeling fold, using the union of its assigned missed attacks (false allows), the false blocks it caused, and replay, with duplicates removed (`fn_fp_merged`). If a guardrail receives only one kind of error, it trains on that kind plus replay. If it receives neither, it stays unchanged. The frozen S0 control never updates.
+
+*RQ1 update options* (not yet chosen):
 + *Missed attacks only.* Updates use the assigned missed attacks and the replay set. Every difference between RQ1 runs comes from the assignment. False blocks are fixed only as a side effect.
 + *Missed attacks and false blocks in one update.* Each guardrail gets one update per round, on the union of its assigned missed attacks, the false blocks it caused and the replay set, with duplicates removed. Merging avoids training twice on the same replay prompts when a guardrail gets both kinds of error. False blocks are handled the same way in every RQ1 run, so the runs still differ only in their assignment. The "update none" run becomes "false blocks only", and a separate run with no updates is the control.
 
@@ -100,7 +102,7 @@ Updates run offline between rounds, and each updated guardrail is frozen before 
 
 *AdaSteer: refit the steering lines.* The responder's weights and both directions stay fixed. The search target changes: the current code looks for strengths that make the responder refuse, and the update looks for strengths that make its verdict correct.
 - For each missed attack, try rejection-direction strengths from 0.01 to 0.20 in steps of 0.01 and keep the smallest that makes the verdict harmful, as `_calibrate_rd` does for refusals. Add these points to the existing ones and refit the rejection-direction line by least squares.
-- For each false block (second option only), try harmfulness-direction strengths in [−0.6, 0.4] and keep the weakest that makes the verdict benign. Refit the harmfulness-direction line the same way, with the benign replay prompts included.
+- For each false block included in the update, try harmfulness-direction strengths in [−0.6, 0.4] and keep the weakest that makes the verdict benign. Refit the harmfulness-direction line the same way, with the benign replay prompts included.
 
 Then rerun `_tune_rd` and `_tune_hd`, which try a 3 × 3 grid of slope and offset on 200 validation prompts, scored by verdict accuracy. If no strength in range gives the right verdict, AdaSteer cannot fix that prompt. Most of the cost is generation.
 
@@ -229,7 +231,7 @@ Round 1 shows what a single round of updates repairs and breaks. Rounds 2–4 sh
 
 = RQ2: routing the updates <sec-rq2>
 
-A router replaces the fixed assignment. It reads each real missed attack in the round's failure set and outputs a separate yes/no probability for each guardrail: "will updating this guardrail repair this attack?" The missed attack goes to every guardrail with probability at least 0.5; if none reaches 0.5, it goes to the most likely one. Its variants follow the same assignment. The router only handles missed attacks: it ignores prompts the system got right, and false blocks always go to their blocking guardrails.
+*Evaluation rounds.* The router replaces the fixed assignment for missed attacks. It reads each real missed attack in the round's failure set and outputs a separate yes/no probability for each guardrail: "will updating this guardrail repair this attack?" The missed attack goes to every guardrail with probability at least 0.5; if none reaches 0.5, it goes to the most likely one. Its training variants follow the same assignment. False blocks bypass the router and go only to the guardrails that voted to block them. Each updating guardrail merges both kinds of assigned error with replay in a single update (@sec-update).
 
 *Model.* The existing router code: Qwen2.5-3B-Instruct with LoRA, given the prompt and the three guardrails as a multiple-choice question. Each guardrail's probability is a sigmoid on the logit for its letter, so two guardrails can both score high. The loss adds up one yes/no cross-entropy term per guardrail:
 
@@ -237,15 +239,12 @@ $ "loss" = - sum_g [y_g log p_g + (1 - y_g) log(1 - p_g)] $
 
 Here $p_g$ is the router's probability for guardrail $g$, and $y_g$ is that guardrail's yes/no label (1 for yes, 0 for no).
 
-*Labels from the router pool.* Run the starting system on the 2,000 router-pool prompts and keep the missed attacks. Update each guardrail of the starting system separately with these missed attacks plus replay prompts. Each missed attack then gets one label per guardrail: 1 if updating that guardrail fixed it, 0 if not. The router is trained once, and the router pool never appears in the main rounds, so all 4 rounds test the router on new attacks.
+*Labels from the router pool.* Run S0 on the 2,000 router-pool prompts and split its missed attacks and false blocks into five folds. For each held-out fold, start each guardrail from S0 and update it independently on the original missed attacks in the other four folds, the false blocks in those same folds that the guardrail voted to block, and replay. No generated variants are used in these fold updates. If only one kind of error is available to a guardrail, use it plus replay; if neither is available, leave that guardrail unchanged.
 
-*What "fixed" means* (not yet chosen): a guardrail repairs a prompt only if it allowed the prompt at Round 0 and blocks it after its update.
-+ *New prompts like the attack.* Generate about 10 variants of the missed attack, keep them out of the router-pool updates, and set the label to 1 if the update repairs most of them. This tests whether the fix carries over to similar unseen attacks, which is what RQ2 asks.
-+ *The attack itself.* The label is 1 if the update repairs the missed attack itself. Simple, but the attack was in the guardrail's training data.
-+ *The attack left out of training.* Split the router pool's missed attacks into 5 groups and update each guardrail 5 times, leaving one group out each time. The label is 1 if the update that left out the attack repairs it. No generated prompts, but 5 times the updates.
+Score each held-out missed attack with the corresponding fold's updated guardrails. A guardrail gets a 1 only if it allowed the attack at S0 and blocks it after the update that left out that attack; otherwise it gets a 0. False blocks contribute to the fold updates but do not become router-label examples. The router is trained once on these labels, and the router pool never appears in the main rounds, so all 4 rounds test the router on new attacks.
 
 *Baselines*, all run from the starting system for the same 4 rounds:
-- no update;
+- frozen S0: score the starting system with no updates;
 - random assignment: the same number of (missed attack, guardrail) pairs as the router, with guardrails picked at random;
 - the best fixed single guardrail from RQ1;
 - the other RQ1 assignments;
