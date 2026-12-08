@@ -86,9 +86,13 @@ class ArmAssignmentTest(unittest.TestCase):
             approval = Mock()
             train = [make_row("a", 0, "alpha", "harmful")]
             fp = [{"row": make_row("b", 1, "beta", "unharmful"), "blocking": ["piguard", "guardagent"]}]
-            runtime.LazyRouter.return_value.predict.side_effect = lambda prompt, blockers=None: {
+            missed = [{"row": train[0], "verdicts": {
+                "piguard": "unparseable", "adasteer": "benign", "guardagent": "harmful",
+            }}]
+            runtime.LazyRouter.return_value.predict.side_effect = lambda prompt, *, error_type, wrong_votes: {
                 "assignment": router.router_assignment(
-                    {"piguard": 0.2, "adasteer": 0.9, "guardagent": 0.3}, blockers=blockers
+                    {"piguard": 0.2, "adasteer": 0.49 if error_type == "fn" else 0.9, "guardagent": 0.3},
+                    wrong_votes=wrong_votes,
                 )
             }
             controls = {
@@ -103,11 +107,11 @@ class ArmAssignmentTest(unittest.TestCase):
                 self.assertIs(ctx["router"], runtime.LazyRouter.return_value)
                 if arm == "router":
                     ctx["guardagent_approver"](Path("candidate"))
-                    assignment = rounds.assign_fn(arm, train, router=ctx["router"], round_index=index)
+                    assignment = rounds.assign_fn(arm, missed, router=ctx["router"], round_index=index)
                     pairs = rounds.assignment_pair_count(assignment)
-                    self.assertEqual(pairs, 2)
+                    self.assertEqual(assignment, {"alpha": ["adasteer"]})
                     routed_fp = rounds.assign_fp(arm, fp, router=ctx["router"], round_index=index)
-                    self.assertEqual(routed_fp, [{**fp[0], "blocking": ["guardagent"]}])
+                    self.assertEqual(routed_fp, [{**fp[0], "blocking": ["adasteer"]}])
                     directory = rounds.arm_round_dir(root, arm_slug(arm, fp_mode, ctx["router_sha256"]), index)
                     budget = {"pairs": pairs, "fp_pairs": sum(len(entry["blocking"]) for entry in routed_fp)}
                     for file, data in (("assign/assignment.json", json.dumps(budget)), ("measure/measures.json", "{}")):
@@ -115,13 +119,13 @@ class ArmAssignmentTest(unittest.TestCase):
                         path.parent.mkdir(parents=True)
                         path.write_text(data)
                 elif arm == "random":
-                    self.assertEqual(ctx["router_pairs"](index), 2)
-                    assignment = rounds.assign_fn(arm, train, router_pairs=ctx["router_pairs"](index), round_index=index)
-                    self.assertEqual(rounds.assignment_pair_count(assignment), 2)
+                    self.assertEqual(ctx["router_pairs"](index), 1)
+                    assignment = rounds.assign_fn(arm, missed, router_pairs=ctx["router_pairs"](index), round_index=index)
+                    self.assertEqual(rounds.assignment_pair_count(assignment), 1)
                     self.assertEqual(ctx["router_fp_pairs"](index), 1)
                     sampled = rounds.assign_fp(arm, fp, router_pairs=ctx["router_fp_pairs"](index), round_index=index)
                     self.assertEqual(len(sampled[0]["blocking"]), 1)
-                    self.assertLessEqual(set(sampled[0]["blocking"]), set(fp[0]["blocking"]))
+                    self.assertLessEqual(set(sampled[0]["blocking"]), set(arms.GUARDRAILS))
                     directory = rounds.arm_round_dir(root, arm_slug(arm, fp_mode, ctx["router_sha256"]), index)
                     path = directory / "measure/measures.json"
                     path.parent.mkdir(parents=True)
@@ -157,7 +161,7 @@ class ArmAssignmentTest(unittest.TestCase):
             for arm in ("router", "random"):
                 self.assertTrue(rounds.round_is_cached(root, arm, "fn_fp_merged", 1, router_sha256))
                 self.assertFalse(rounds.round_is_cached(root, arm, "fn_fp_merged", 1, new_sha))
-            self.assertEqual(rounds.assign_fn("all_on", [make_row("a", 0, "alpha", "harmful")], round_index=1),
+            self.assertEqual(rounds.assign_fn("all_on", missed, round_index=1),
                              {"alpha": ["piguard", "adasteer", "guardagent"]})
             self.assertEqual(arms.singleton_requirements("all_on"), ())
             self.assertEqual(rounds.assign_fp("all_on", fp, round_index=1), fp)
@@ -176,6 +180,12 @@ class ArmAssignmentTest(unittest.TestCase):
                     old_min_two = rounds.arm_round_dir(root, f"{old_slug}-min2-fn_fp_merged", 1) / "measure/measures.json"
                     old_min_two.parent.mkdir(parents=True)
                     old_min_two.write_text("{}")
+                    self.assertFalse(rounds.round_is_cached(root, arm, "fn_fp_merged", 1, checkpoint))
+                    old_blockers_only = rounds.arm_round_dir(
+                        root, f"{old_slug}-min2-fp-blockers_minus_one-fn_fp_merged", 1
+                    ) / "measure/measures.json"
+                    old_blockers_only.parent.mkdir(parents=True)
+                    old_blockers_only.write_text("{}")
                     self.assertFalse(rounds.round_is_cached(root, arm, "fn_fp_merged", 1, checkpoint))
 
     def test_notebook_schedules_singletons_before_selected_compositions(self):
@@ -243,15 +253,29 @@ class ArmAssignmentTest(unittest.TestCase):
         self.assertEqual(arm_slug("fp_only", "fn_fp_merged"), "fp_only-fn_fp_merged")
 
     def test_random_assignment_samples_pairs(self):
-        assignment = random_assignment(self.keys, 4, round_index=1, seed=42)
+        minimums = dict.fromkeys(self.keys, 1)
+        minimums[self.keys[0]] = 2
+        assignment = random_assignment(minimums, 4, round_index=1, seed=42, error_type="fn")
         pairs = sum(len(value) for value in assignment.values())
         self.assertEqual(pairs, 4)
-        again = random_assignment(self.keys, 4, round_index=1, seed=42)
+        again = random_assignment(minimums, 4, round_index=1, seed=42, error_type="fn")
         self.assertEqual(assignment, again)
-        other = random_assignment(self.keys, 4, round_index=2, seed=42)
+        other = random_assignment(minimums, 4, round_index=2, seed=42, error_type="fn")
         self.assertNotEqual(assignment, other)
         with self.assertRaises(ValueError):
-            random_assignment(self.keys, len(self.keys) * 3 + 1, 1)
+            random_assignment(minimums, len(self.keys) * 3 + 1, 1, error_type="fn")
+
+    def test_random_false_blocks_prioritize_minimums_and_allow_all_guardrails(self):
+        entries = [
+            {"row": make_row("a", 0, "alpha", "unharmful"), "blocking": ["piguard", "guardagent"]},
+            {"row": make_row("b", 1, "beta", "unharmful"), "blocking": list(arms.GUARDRAILS)},
+        ]
+        for budget in (2, 3, 6):
+            routed = rounds.assign_fp("random", entries, router_pairs=budget, round_index=1)
+            self.assertEqual([len(entry["blocking"]) for entry in routed], {
+                2: [1, 1], 3: [1, 2], 6: [3, 3],
+            }[budget])
+        self.assertIn("adasteer", routed[0]["blocking"])
 
     def test_fixed_system_combines_only_named_checkpoints(self):
         s0 = dict(piguard="p0", adasteer="a0", guardagent="g0-approved")

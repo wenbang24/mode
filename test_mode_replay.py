@@ -220,7 +220,9 @@ class RoundReplayTest(unittest.TestCase):
             "train_subset": [], "rounds": [[], [current]],
             "validation_pool": [], "eprime": [],
         }
-        failure = {"fn": [{"row": current, "verdicts": {}}], "fp": [], "excluded": []}
+        failure = {"fn": [{"row": current, "verdicts": dict.fromkeys(
+            ("piguard", "adasteer", "guardagent"), "benign"
+        )}], "fp": [], "excluded": []}
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             ctx = {
@@ -241,9 +243,8 @@ class RoundReplayTest(unittest.TestCase):
             path = arm_round_dir(root, arm_slug("random", "fn_fp_merged"), 2) / "assign/assignment.json"
             result = json.loads(path.read_text())
             self.assertEqual((result["pairs"], result["requested_pairs"], result["pair_shortfall"]), (3, 4, 1))
-            self.assertEqual(result["router_min_assignments"], 2)
             self.assertEqual((result["fp_pairs"], result["requested_fp_pairs"], result["fp_pair_shortfall"]), (0, 2, 2))
-            self.assertEqual(result["router_fp_minimum"], "blockers_minus_one")
+            self.assertEqual(result["routing_rule"], "all_eligible_wrong_votes_minus_one")
 
 
 class BuildReplayTest(unittest.TestCase):

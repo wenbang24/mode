@@ -38,9 +38,7 @@ All three are trained on the round 0 training subset of Aegis train (@sec-round)
 
 = Updating a guardrail <sec-update>
 
-Updates run offline between rounds, and each updated guardrail is frozen before it is tested. The two kinds of error are handled differently:
-- *Missed attacks.* Which guardrails learn from each missed attack is the variable RQ1 and RQ2 study. A guardrail assigned any missed attacks is trained on them together with the whole replay set.
-- *False blocks.* Only the guardrails that voted to block the prompt are eligible. RQ1 uses its named blocker; RQ2 learns which blockers to update.
+Updates run offline between rounds, and each updated guardrail is frozen before it is tested. RQ1 sends missed attacks to its named guardrail and false blocks only if that guardrail voted to block them. In RQ2, the router can send either kind of error to any guardrail.
 
 *Merged updates (RQ1 and RQ2 default).* Each guardrail selected for updates gets one update per evaluation round or router-labeling update set, using its assigned missed attacks and false blocks plus replay, with duplicates removed (`fn_fp_merged`). If it receives only missed attacks or only false blocks, it still trains on that class plus replay. A false-block-only update can make an overly restrictive guardrail more permissive. If it receives neither, it stays unchanged. The frozen S0 control never updates. An explicit missed-attacks-only setting (`fn_only`) remains available for evaluation rounds.
 
@@ -96,7 +94,7 @@ Then rerun `_tune_rd` and `_tune_hd`, which try a 3 × 3 grid of slope and offse
     ),
     node(
       (0, 1),
-      [*Assign* \ fixed choice (RQ1) or router (RQ2) \ false blocks: blockers only],
+      [*Assign* \ fixed choice (RQ1) or router (RQ2)],
       fill: c-gen,
       name: <choose>,
     ),
@@ -191,17 +189,13 @@ Round 1 shows what a single round of updates repairs and breaks. Rounds 2–4 sh
 
 = RQ2: routing the updates <sec-rq2>
 
-*Evaluation rounds.* RQ2 runs the same round as RQ1, but a router assigns errors instead of a fixed arm. The round uses the same rules for real misses, balancing false blocks, replay, and scoring. The router assigns enough guardrails that their updates could change the majority vote. That is a minimum for training assignments, not a guarantee that the verdict will change.
+*Evaluation rounds.* RQ2 runs the same round as RQ1, but a router assigns errors instead of a fixed arm. The round uses the same rules for real misses, balancing false blocks, replay, and scoring.
 
-For each error that can be used for training, the router keeps every eligible guardrail that meets its own threshold. If too few qualify, it adds the remaining eligible guardrails in order of highest score.
+The same rule applies to missed attacks and false blocks. All three guardrails are eligible, even if one already voted correctly. If all three were wrong, the router assigns at least two. If two were wrong, it assigns at least one. This is how many wrong votes would have to flip to correct the majority, not a guarantee that the assignments will flip them.
 
-*Current rule.* On a missed attack, all three guardrails are eligible and the router assigns at least two. On a false block, only guardrails that voted to block are eligible. The router assigns at least one if two voted to block, and at least two if all three did.
+For each error that can be used for training, the router keeps every guardrail that meets its own threshold. If too few qualify, it adds guardrails in order of highest score. Each guardrail trains on the errors it receives plus replay (see @sec-update). If it receives no errors, it stays unchanged.
 
-*Proposed rule.* For routing, all three guardrails are always eligible. If all three guardrails were incorrect, then we assign at least two, because two flips are enough to get the correct answer. If only two guardrails were incorrect, then we assign at least one.
-
-Routing misses to at least two guardrails avoids sending them all to a single expert. Routing false blocks to a subset of blockers can avoid making more guardrails permissive than needed. Each guardrail trains on whatever errors it receives, even if they are all of one kind, plus replay (examples from earlier data; see @sec-update). A guardrail stays unchanged if it receives no errors.
-
-*Model.* We train one Qwen2.5-3B-Instruct model with LoRA. It reads the prompt and its error type, then predicts whether updating each of the three guardrails would correct that guardrail's verdict. Each guardrail has its own yes/no score: we apply a sigmoid to the logit for its multiple-choice letter, so several guardrails can score high for the same error. The default loss sums the binary cross-entropy terms:
+*Model.* We train one Qwen2.5-3B-Instruct model with LoRA. It reads the prompt and its error type, then predicts whether each guardrail would give the correct verdict after its update. Each guardrail has its own yes/no score: we apply a sigmoid to the logit for its multiple-choice letter, so several guardrails can score high for the same error. The default loss sums the binary cross-entropy terms:
 
 $ "loss" = - sum_g [y_g log p_g + (1 - y_g) log(1 - p_g)] $
 
@@ -216,12 +210,12 @@ The router holds out about 10% of cases for validation, grouping by error type a
 - *Pool A: update the guardrails.* Start with the frozen system (S0) and score the 2,000 E′ prompts, the size of one RQ2 round. Update each guardrail once on all of A's missed attacks, the false blocks it voted to block, and replay. Use no generated variants.
 - *Pool B: label new errors.* Use every eligible unused Aegis training prompt: 2,537 prompts in the current split (1,280 harmful and 1,257 benign). Exclude Pool A, all round and test prompts, and existing guardrail training and validation data. Score B with S0. Then rescore only its majority-vote errors with the guardrails updated on A.
 
-For each Pool B error, give a guardrail a label of 1 only if it changes from allow to block on a missed attack, or from block to allow on a false block. Otherwise its label is 0. More than one guardrail can earn a 1, and all-zero examples stay in the data. The labels measure what the updates on A fixed, not what would happen if a guardrail trained on that one prompt. Neither pool is used as round data, and we train the router only once.
+For each Pool B error, label all three guardrails. A guardrail gets a 1 if its verdict after the Pool A update is correct and a 0 otherwise. This includes guardrails that were already correct and stayed correct. More than one guardrail can earn a 1, and all-zero examples stay in the data. The labels measure how the guardrails perform after the Pool A updates, not what would happen if a guardrail trained on that one prompt. Neither pool is used as round data, and we train the router only once.
 
 *Baselines.* Compare the following over the same four rounds:
 - *Frozen S0:* keep the starting system unchanged.
 - *Fixed RQ1 assignments:* compare with the fixed assignments in @sec-rq1.
-- *Random:* match how many (error, guardrail) pairs the router assigned, separately for each error type. Sample false-block pairs only from guardrails that blocked the prompt. Report any shortfall if there are too few eligible pairs.
+- *Random:* match how many (error, guardrail) pairs the router assigned, separately for each error type. Choose from all three guardrails and fill the same minimums first, as far as the budget allows. Report any shortfall if there are too few pairs.
 - *All-on:* send each missed attack available for training to all three guardrails and every false block to all its blockers.
 
 Alongside the outcomes in @sec-measures, report the update cost and count the (error, guardrail) pairs by error type. The all-on baseline shows how much work the router saves by choosing which guardrails to update.

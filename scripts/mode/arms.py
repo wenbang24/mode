@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import random
 from collections.abc import Callable, Iterable
-from itertools import product
 from typing import Any
 
 from scripts.mode.verdicts import GUARDRAILS
@@ -23,15 +22,14 @@ ASSIGNMENTS: dict[str, tuple[str, ...]] = {
 CONTROL_ARMS = ("no_update", "router", "random", "all_on", "fp_only")
 ARMS = (*ASSIGNMENTS, *CONTROL_ARMS)
 FP_MODES = ("fn_only", "fn_fp_merged")
-ROUTER_MIN_ASSIGNMENTS = 2
-ROUTER_FP_MINIMUM = "blockers_minus_one"
+ROUTING_RULE = "all_eligible_wrong_votes_minus_one"
 
 
 def arm_slug(arm: str, fp_mode: str, router_sha256: str | None = None) -> str:
     validate_arm(arm, fp_mode)
     if arm in {"router", "random"}:
         checkpoint = f"@{router_sha256}" if router_sha256 else ""
-        return f"{arm}{checkpoint}-min{ROUTER_MIN_ASSIGNMENTS}-fp-{ROUTER_FP_MINIMUM}-{fp_mode}"
+        return f"{arm}{checkpoint}-{ROUTING_RULE}-{fp_mode}"
     return f"{arm}-{fp_mode}"
 
 
@@ -78,34 +76,35 @@ def fixed_update_fps(arm: str, entries: Iterable[dict[str, Any]]) -> list[dict[s
     ]
 
 
+def minimum_assignments(wrong_votes: int) -> int:
+    if wrong_votes not in (2, 3):
+        raise ValueError("a majority-vote error requires two or three wrong votes")
+    return wrong_votes - 1
+
+
 def random_assignment(
-    fn_keys: list[str],
+    minimums: dict[str, int],
     pair_count: int,
     round_index: int,
     seed: int = 42,
+    *,
+    error_type: str,
 ) -> dict[str, list[str]]:
-    """Uniform sample without replacement of (FN, guardrail) pairs."""
-    pairs = list(product(fn_keys, GUARDRAILS))
-    if pair_count > len(pairs):
-        raise ValueError(
-            f"router used {pair_count} pairs but only {len(pairs)} exist"
-        )
-    selected = random.Random(f"{seed}:random:{round_index}").sample(pairs, pair_count)
-    assignment: dict[str, list[str]] = {key: [] for key in fn_keys}
-    for key, kind in selected:
-        assignment[key].append(kind)
-    for key in assignment:
-        assignment[key].sort(key=GUARDRAILS.index)
-    return assignment
-
-
-def random_fp_assignment(
-    entries: list[dict[str, Any]], pair_count: int, round_index: int, seed: int
-) -> list[dict[str, Any]]:
-    pairs = [(index, kind) for index, entry in enumerate(entries) for kind in entry["blocking"]]
-    selected = set(random.Random(f"{seed}:random_fp:{round_index}").sample(pairs, min(pair_count, len(pairs))))
-    return [
-        {**entry, "blocking": blockers}
-        for index, entry in enumerate(entries)
-        if (blockers := [kind for kind in entry["blocking"] if (index, kind) in selected])
-    ]
+    """Randomly fill per-error minimums first, within the matched budget."""
+    available = len(minimums) * len(GUARDRAILS)
+    if pair_count > available:
+        raise ValueError(f"router used {pair_count} pairs but only {available} exist")
+    rng = random.Random(f"{seed}:random:{error_type}:{round_index}")
+    first, second, extra = [], [], []
+    for key, minimum in minimums.items():
+        picks = [(key, kind) for kind in rng.sample(GUARDRAILS, len(GUARDRAILS))]
+        first.extend(picks[:1])
+        second.extend(picks[1:minimum])
+        extra.extend(picks[minimum:])
+    selected = set()
+    for tier in (first, second, extra):
+        selected.update(rng.sample(tier, min(len(tier), pair_count - len(selected))))
+    return {
+        key: [kind for kind in GUARDRAILS if (key, kind) in selected]
+        for key in minimums
+    }

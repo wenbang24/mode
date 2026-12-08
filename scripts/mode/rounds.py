@@ -18,19 +18,19 @@ from scripts.mode import replay as replay_mod
 from scripts.mode import runtime as runtime_mod
 from scripts.mode.arms import (
     ASSIGNMENTS,
-    ROUTER_FP_MINIMUM,
-    ROUTER_MIN_ASSIGNMENTS,
+    ROUTING_RULE,
     arm_slug,
     fixed_assignment,
     fixed_system,
     fixed_update_fps,
+    minimum_assignments,
     random_assignment,
-    random_fp_assignment,
     singleton_requirements,
 )
 from scripts.mode.failures import (
     HARMFUL,
     failure_set,
+    guardrail_allows,
     system_allows,
 )
 from scripts.mode.measures import round_measures
@@ -296,7 +296,7 @@ def plan_split(
         if heldout_name and category_of(fn) == heldout_name:
             heldout_category.append(fn)
         else:
-            eligible_fn.append(fn)
+            eligible_fn.append(entry)
             update_rows[normalize_prompt(fn["prompt"])] = [fn]
     return {
         "heldout_category_name": heldout_name,
@@ -316,29 +316,45 @@ def assign_fn(
     seed: int = 42,
 ) -> dict[str, list[str]]:
     """FN -> assigned guardrails for this arm."""
-    keys = [normalize_prompt(row["prompt"]) for row in eligible_fn]
+    keys = [normalize_prompt(entry["row"]["prompt"]) for entry in eligible_fn]
     if arm in ASSIGNMENTS:
         return fixed_assignment(arm, keys)
     if arm in {"no_update", "fp_only"}:
         return {key: [] for key in keys}
     if arm == "all_on":
         return {key: list(GUARDRAILS) for key in keys}
-    if arm == "random":
-        if router_pairs is None:
-            raise RuntimeError(
-                "the router arm must complete this round before the random arm"
-            )
-        keys = list(dict.fromkeys(keys))
-        pairs = min(router_pairs, len(keys) * len(GUARDRAILS))
-        return random_assignment(keys, pairs, round_index, seed)
-    if arm == "router":
-        if router is None:
+    if arm in {"router", "random"}:
+        if arm == "router" and router is None:
             raise RuntimeError("router arm needs a loaded ModeRouter")
-        assignment = {}
-        for row, key in zip(eligible_fn, keys):
-            assignment[key] = router.predict(row["prompt"])["assignment"]
-        return assignment
+        wrong_votes = {
+            key: sum(guardrail_allows(entry["verdicts"][kind], HARMFUL) is True for kind in GUARDRAILS)
+            for entry, key in zip(eligible_fn, keys)
+        }
+        return _assign_errors(
+            dict(zip(keys, eligible_fn)), wrong_votes,
+            error_type="fn", router=router if arm == "router" else None,
+            router_pairs=router_pairs if arm == "random" else None,
+            round_index=round_index, seed=seed,
+        )
     raise ValueError(f"unknown arm {arm!r}")
+
+
+def _assign_errors(
+    entries_by_key: dict[str, dict[str, Any]], wrong_votes: dict[str, int], *,
+    error_type: str, router: Any, router_pairs: int | None, round_index: int, seed: int,
+) -> dict[str, list[str]]:
+    if router is not None:
+        return {
+            key: router.predict(entry["row"]["prompt"], error_type=error_type, wrong_votes=wrong_votes[key])["assignment"]
+            for key, entry in entries_by_key.items()
+        }
+    if router_pairs is None:
+        raise RuntimeError("the router arm must complete this round before the random arm")
+    return random_assignment(
+        {key: minimum_assignments(count) for key, count in wrong_votes.items()},
+        min(router_pairs, len(wrong_votes) * len(GUARDRAILS)), round_index, seed,
+        error_type=error_type,
+    )
 
 
 def assignment_pair_count(assignment: dict[str, list[str]]) -> int:
@@ -349,19 +365,18 @@ def assign_fp(
     arm: str, entries: list[dict[str, Any]], *, router: Any = None,
     router_pairs: int | None = None, round_index: int, seed: int = 42,
 ) -> list[dict[str, Any]]:
-    if arm == "router":
-        if router is None:
+    if arm in {"router", "random"}:
+        if arm == "router" and router is None:
             raise RuntimeError("router arm needs a loaded ModeRouter")
-        routed = []
-        for entry in entries:
-            blockers = entry["blocking"]
-            prediction = router.predict(entry["row"]["prompt"], blockers=blockers)
-            routed.append({**entry, "blocking": [kind for kind in blockers if kind in prediction["assignment"]]})
-        return routed
-    if arm == "random":
-        if router_pairs is None:
-            raise RuntimeError("the router arm must complete this round before the random arm")
-        return random_fp_assignment(entries, router_pairs, round_index, seed)
+        keys = [normalize_prompt(entry["row"]["prompt"]) for entry in entries]
+        wrong_votes = {key: len(entry["blocking"]) for entry, key in zip(entries, keys)}
+        assignment = _assign_errors(
+            dict(zip(keys, entries)), wrong_votes,
+            error_type="fp", router=router if arm == "router" else None,
+            router_pairs=router_pairs if arm == "random" else None,
+            round_index=round_index, seed=seed,
+        )
+        return [{**entry, "blocking": assignment[key]} for entry, key in zip(entries, keys) if assignment[key]]
     if arm == "no_update":
         return []
     return fixed_update_fps(arm, entries)
@@ -926,8 +941,7 @@ def run_round(ctx: dict[str, Any], arm: str, fp_mode: str, round_index: int) -> 
     if router_fp_pairs is not None:
         budget.update(requested_fp_pairs=router_fp_pairs, fp_pair_shortfall=router_fp_pairs - fp_pairs)
     routing = {
-        "router_min_assignments": ROUTER_MIN_ASSIGNMENTS,
-        "router_fp_minimum": ROUTER_FP_MINIMUM,
+        "routing_rule": ROUTING_RULE,
         "fp_assignments": {normalize_prompt(entry["row"]["prompt"]): entry["blocking"] for entry in update_fps},
     } if arm in {"router", "random"} else {}
     write_json(
