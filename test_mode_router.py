@@ -237,6 +237,7 @@ class RepairLabelsTest(unittest.TestCase):
                         storage.write_json(data / "provenance.json", marker)
                     _, result = notebook.train_router_cell.run(
                         Path=Path, device_control=SimpleNamespace(value="cpu"),
+                        class_weighting_control=SimpleNamespace(value=False),
                         download_base=download_base, fixed_mode_control=SimpleNamespace(value="cross_fit"),
                         hf_cache_control=SimpleNamespace(value=root),
                         mode_router=router, mo=mo, router_dir=root, shared=root,
@@ -260,6 +261,7 @@ class RepairLabelsTest(unittest.TestCase):
             download_base = Mock(side_effect=RuntimeError("reached training"))
             values = {
                 **notebook.imports.run(__file__=notebook.__file__)[1],
+                "class_weighting_control": SimpleNamespace(value=False),
                 "device_control": SimpleNamespace(value="cpu"),
                 "download_base": download_base,
                 "fixed_mode_control": SimpleNamespace(value="cross_fit"),
@@ -290,6 +292,76 @@ class RepairLabelsTest(unittest.TestCase):
 
 
 class RouterAssignmentTest(unittest.TestCase):
+    def test_cutoffs_change_assignment_without_changing_eligibility_or_fill(self):
+        scores = {"piguard": 0.4, "adasteer": 0.3, "guardagent": 0.8}
+        cutoffs = {"piguard": 0.5, "adasteer": 0.2, "guardagent": 0.9}
+        self.assertEqual(router_assignment(scores, thresholds=cutoffs), ["adasteer", "guardagent"])
+        self.assertEqual(router.assignment_from_probabilities(
+            scores, blockers=("piguard", "guardagent"), thresholds=cutoffs
+        ), ["guardagent"])
+
+    def test_checkpoint_thresholds_are_selected_by_error_type(self):
+        model = router.ModeRouter.__new__(router.ModeRouter)
+        model.model = Mock()
+        model.tokenizer = Mock()
+        model.spec = {"thresholds": {
+            "fn": dict.fromkeys(GUARDRAILS, 0.25),
+            "fp": dict.fromkeys(GUARDRAILS, 0.75),
+        }}
+        with patch.object(router, "prompt_probabilities", return_value=[0.5, 0.73, 0.88]) as score:
+            self.assertEqual(model.predict("x")["assignment"], list(GUARDRAILS))
+            self.assertEqual(model.predict("x", blockers=GUARDRAILS)["assignment"], ["guardagent", "adasteer"])
+            score.assert_called_with(model.model, model.tokenizer, model.spec, "x", "fp")
+
+    def test_training_fits_thresholds_with_merged_serving_model(self):
+        rows = [
+            {"case_id": kind + str(index), "state": kind, "error_type": kind,
+             "labels": dict.fromkeys(GUARDRAILS, 1)}
+            for kind in ("fn", "fp") for index in range(2)
+        ]
+        merged = Mock()
+        adapter = Mock()
+        adapter.merge_and_unload.return_value = merged
+        trainer = Mock(model=adapter)
+        trainer.train.return_value = SimpleNamespace(training_loss=1.0, metrics={})
+        trainer.state = SimpleNamespace(best_metric=1.0, best_model_checkpoint="best", log_history=[])
+        scores = {"fn": [0.3] * 3, "fp": [0.4] * 3}
+
+        def score(model, tokenizer, spec, prompt, error_type):
+            self.assertIs(model, merged)
+            merged.eval.assert_called_once()
+            self.assertEqual(prompt, error_type)
+            return scores[error_type]
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            router.write_training_data(root, rows)
+            transformers = SimpleNamespace(
+                AutoTokenizer=Mock(), AutoModelForCausalLM=Mock(),
+                Trainer=type("FakeTrainer", (), {"__new__": lambda *args, **kwargs: trainer}),
+                TrainingArguments=Mock(return_value=SimpleNamespace(device=SimpleNamespace(type="cpu"))),
+                set_seed=Mock(),
+            )
+            peft = SimpleNamespace(LoraConfig=Mock(), get_peft_model=Mock(return_value=adapter))
+            with (
+                patch.dict("sys.modules", transformers=transformers, peft=peft),
+                patch.object(router, "label_token_ids", return_value=[1, 2, 3]),
+                patch.object(router, "encode_rows", side_effect=lambda rows, *args, **kwargs: rows),
+                patch.object(router, "prompt_probabilities", side_effect=score) as scoring,
+            ):
+                summary = router.train_router(root, root, root, {}, device="cpu")
+        self.assertEqual(scoring.call_count, 2)
+        self.assertEqual(summary["thresholds"], {kind: dict(zip(GUARDRAILS, values)) for kind, values in scores.items()})
+        self.assertEqual(merged.config.mode_update_router["thresholds"], summary["thresholds"])
+
+    def test_same_prompt_schema_checkpoint_without_thresholds_is_rejected(self):
+        model = Mock()
+        model.to.return_value = model
+        model.config.mode_update_router = {"schema_version": router.SCHEMA_VERSION}
+        with patch("transformers.AutoModelForCausalLM.from_pretrained", return_value=model):
+            with self.assertRaisesRegex(ValueError, "missing or invalid router thresholds"):
+                router.ModeRouter(Path("old-checkpoint"), device="cpu")
+
     def test_every_guardrail_at_or_above_half(self):
         probs = {"piguard": 0.5, "adasteer": 0.9, "guardagent": 0.1}
         self.assertEqual(router_assignment(probs), ["piguard", "adasteer"])
@@ -448,6 +520,38 @@ class LabelFoldsTest(unittest.TestCase):
 
 
 class StratifiedHoldoutTest(unittest.TestCase):
+    def test_validation_f1_differs_by_error_type_and_expert(self):
+        rows = [
+            {"error_type": kind, "labels": dict(zip(GUARDRAILS, labels))}
+            for kind, labels in (("fn", [1, 0, 0]), ("fp", [1, 1, 0]), ("fn", [0, 1, 0]), ("fp", [0, 0, 0]))
+        ]
+        scores = [[0.3, 0.6, 0.2], [0.8, 0.4, 0.2], [0.2, 0.8, 0.3], [0.7, 0.2, 0.8]]
+        self.assertEqual(router.validation_thresholds(rows, scores), {
+            "fn": dict(zip(GUARDRAILS, [0.3, 0.8, 0.5])),
+            "fp": dict(zip(GUARDRAILS, [0.8, 0.4, 0.5])),
+        })
+        self.assertEqual(router.f1_threshold([0.7, 0.1], [1, 0]), 0.5)
+
+    def test_positive_weights_follow_rotated_options_and_apply_only_to_positives(self):
+        import math
+        import torch
+
+        tokenizer = Mock()
+        tokenizer.apply_chat_template.side_effect = lambda messages, **kwargs: messages[1]["content"]
+        tokenizer.encode.side_effect = lambda value, **kwargs: list(map(ord, value))
+        rows = [
+            {"state": "example", "error_type": "fn", "labels": dict(zip(GUARDRAILS, labels))}
+            for labels in ([1, 0, 1], [0, 1, 1], [0, 0, 1], [0, 1, 1])
+        ]
+        weights = router.class_positive_weights(rows)
+        self.assertEqual(weights["fn"], dict(zip(GUARDRAILS, [3.0, 1.0, 1.0])))
+        self.assertFalse(router.validate_settings({})["class_weighting"])
+        self.assertNotIn("pos_weight", router.encode_rows(rows[:1], tokenizer, 2048)[0])
+        encoded = router.encode_rows(rows[:1], tokenizer, 2048, augment=True, positive_weights=weights)
+        self.assertEqual([row["pos_weight"] for row in encoded], [[3.0, 1.0, 1.0], [1.0, 1.0, 3.0], [1.0, 3.0, 1.0]])
+        loss = router.bce_loss(torch.zeros(1, 3), torch.tensor([[1, 0, 1]]), pos_weight=torch.tensor([[3, 9, 1]]))
+        self.assertAlmostEqual(float(loss), 5 * math.log(2), places=6)
+
     def test_each_error_type_has_training_and_validation_rows(self):
         rows = [
             {"case_id": kind + str(index), "state": "example", "error_type": kind,

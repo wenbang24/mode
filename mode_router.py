@@ -32,7 +32,7 @@ def title(mo):
        (Pool B). Five-fold cross-fitting on E′ is available as an alternative.
     4. Train Qwen2.5-3B + LoRA as a 3-option multiple-choice router
        (per-guardrail BCE on the option-letter logit; 10% label-pattern
-       holdout for checkpoint selection; no calibration).
+       holdout for checkpoint selection and per-guardrail threshold tuning).
 
     The trained checkpoint lands in `artifacts/mode/router/majority/checkpoint` —
     point mode_rounds' router control at it.
@@ -846,14 +846,16 @@ def label_rows(
 
 @app.cell
 def train_controls(mo):
+    class_weighting_control = mo.ui.checkbox(value=False, label="Weight positive labels by training class frequency")
     train_button = mo.ui.run_button(label="Train the router (LoRA)")
-    mo.vstack([mo.md("## Training"), train_button])
-    return (train_button,)
+    mo.vstack([mo.md("## Training"), class_weighting_control, train_button])
+    return class_weighting_control, train_button
 
 
 @app.cell
 def train_router_cell(
     Path,
+    class_weighting_control,
     device_control,
     download_base,
     fixed_mode_control,
@@ -884,7 +886,7 @@ def train_router_cell(
                 data_dir,
                 Path(base_dir),
                 router_dir / _mode,
-                {},
+                {"class_weighting": class_weighting_control.value},
                 device=device_control.value,
             )
             import shutil
@@ -899,6 +901,10 @@ def train_router_cell(
                 {
                     "mode": _mode, "checkpoint": str(canonical),
                     **_provenance,
+                    **{
+                        key: summary[key]
+                        for key in ("thresholds", "threshold_objective", "class_weighting", "positive_weights")
+                    },
                 },
             )
             _view = mo.callout(
