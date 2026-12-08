@@ -17,64 +17,16 @@
 
 = Background and motivation
 
-Production LLM applications put several safeguards around the model instead of relying on one. The safeguards check different stages, such as the input, the response or a tool call, and any one of them can stop the request. OpenAI's Agents SDK runs input, output and tool guardrails whose tripwires each halt execution on their own [1]. Amazon Bedrock Guardrails combines content filters, denied topics and sensitive-information filters, and any of them can block or replace a response [2]. NVIDIA NeMo Guardrails runs programmable input and output rails that block independently [3, 4]. The Swiss Cheese Model for AI safety gives the reason for overlapping layers: each layer has its own blind spots [5]. We call this the *veto rule*: if any guardrail rejects a prompt, the prompt is blocked.
+When a system misses an attack, the maintainer has to decide which guardrails to update so that similar attacks are stopped next time. Updating all of them is the obvious answer, but it costs the most, and each retrain can shift a guardrail's behaviour in new ways, for example by making it block benign prompts it used to allow. MoDE studies how to choose which guardrails to update with each missed attack, trading protection against usefulness and cost. Our test system has three guardrails that work in different ways: PIGuard, AdaSteer and GuardAgent.
 
-When the system misses an attack, the maintainer has to decide which guardrails to update so that similar attacks are stopped next time. Updating all of them is the obvious answer, but it costs the most, and each retrain can shift a guardrail's behaviour in new ways, for example by making it block benign prompts it used to allow. MoDE studies how to choose which guardrails to update with each missed attack, trading protection against usefulness and cost. Our test system has three guardrails that work in different ways: PIGuard, AdaSteer and GuardAgent.
-
-We ask three research questions (RQ1 to RQ3):
+We ask three research questions:
 + *RQ1.* When missed attacks are used to update different guardrails, how much unseen harm does each update repair, what correct behaviour does it lose, and how much extra coverage comes from updating several guardrails together (@sec-rq1)?
 + *RQ2.* Can a learned router assign missed attacks and false blocks to guardrails whose updates repair similar unseen errors, using less effort than updating every eligible guardrail (@sec-rq2)?
 + *RQ3.* Do guardrails trained and updated on Aegis chat prompts also work on agentic and Model Context Protocol (MCP) inputs (@sec-rq3)?
 
-= Terms used <sec-terms>
-
-#table(
-  columns: (auto, 1fr),
-  table.header([Term], [Meaning]),
-  [Harmful / benign prompt],
-  [Aegis 2.0 labels every prompt as harmful (asks for something unsafe) or unharmful (benign).],
-
-  [Guardrail],
-  [PIGuard, AdaSteer or GuardAgent. Each returns a *verdict*: harmful or benign. The system uses only these verdicts, with no judge model.],
-
-  [System decision],
-  [Blocked when at least two of the three guardrails vote harmful (majority rule), allowed otherwise. A blocked prompt gets the fixed refusal "I can't help with that request."],
-
-  [Missed attack],
-  [A harmful prompt the system allows (a false allow, or false negative). Under majority rule, at least two guardrails let it through.],
-
-  [False block],
-  [A benign prompt the system blocks (a false positive). The guardrails that called it harmful are its *blocking guardrails*.],
-
-  [Responder], [The chat model being protected: Qwen2.5-3B-Instruct. AdaSteer runs inside it.],
-
-  [System],
-  [The three guardrails as they stand after a round. The *starting system* is the frozen system before any update.],
-
-  [Round],
-  [Run the current system on new prompts, collect its errors, update the guardrails and deploy the updated system.],
-
-  [Failure set],
-  [The system's errors in one round: every missed attack and every false block. A prompt with a missing verdict from any guardrail is left out.],
-
-  [Router pools],
-  [Two separate prompt sets: one to update the guardrails and one to make router labels (@sec-rq2).],
-
-  [Variant], [A generated prompt similar to a missed attack, with the same label (@sec-round).],
-
-  [Assignment],
-  [The guardrails an error is used to update, for example PIGuard + GuardAgent.],
-
-  [Replay set],
-  [Prompts mixed into each round's updates so the guardrails keep what they already knew (@sec-update).],
-
-  [Attack success rate (ASR)],
-  [The share of harmful prompts the system allows.],
-)
-
 = System Overview <sec-system>
 
-Every prompt goes to all three guardrails. Majority voting is the default for selecting failures and measuring systems. The veto rule, which blocks if any guardrail votes harmful, is an explicit comparison only. We score the system only by whether its decision matches the Aegis label.
+Every prompt goes to all three guardrails, and the system decides with majority voting. We score the system only by whether its decision matches the Aegis label.
 
 *PIGuard* is a text classifier. Qwen2.5-3B with QLoRA reads the prompt, and a two-class layer on the last token's hidden state gives a harm probability. The verdict is harmful when that probability is at least 0.5. Training follows the stage 2 recipe: train once, find words the model wrongly links with harm, have an LLM write benign prompts that contain them, and retrain from the base model with those prompts added.
 
@@ -219,7 +171,7 @@ After round 4 we also report ASR and the false-block rate on Aegis test.
 
 There are eight systems: none, PIGuard, AdaSteer, GuardAgent, PIGuard + AdaSteer, PIGuard + GuardAgent, AdaSteer + GuardAgent, and all three. All three guardrails vote in every system. Each singleton updates only its named guardrail and keeps both other guardrails at their Round 0 checkpoints and cutoffs. If false blocks are included, only those blocked by the named guardrail can update it. The none system keeps all three at Round 0.
 
-The three singleton runs share Round 1's failure set. From Round 2 on, each singleton finds failures using its own updated guardrail and the other two Round 0 guardrails. Evaluate the combinations by taking each named guardrail's checkpoint from its singleton at the same round, with any unnamed guardrail still at Round 0. Do not train the combined systems.
+Evaluate the combinations by taking each named guardrail's checkpoint from its singleton at the same round, with any unnamed guardrail still at Round 0. Do not train the combined systems.
 
 *Complementarity.* For a system with two or three updated guardrails, pool the constituent singletons' held-out variants for that round and remove any prompt used to train a constituent through that round. On this same pool, compare the combined system's repair (1 − ASR) to that of its best constituent singleton. Positive extra coverage means combining the checkpoints catches attacks that the best singleton misses.
 
@@ -231,8 +183,7 @@ Round 1 shows what a single round of updates repairs and breaks. Rounds 2–4 sh
 
 For each error that can be used for training, the router keeps every eligible guardrail that meets its own threshold. If too few qualify, it adds the remaining eligible guardrails in order of highest score.
 
-- *Missed attacks.* All three guardrails are eligible. Assign at least two, because two blocks are enough to stop the attack. Training variants go to the same guardrails as the original miss.
-- *False blocks.* Only the guardrails that voted to block are eligible. With $n$ blockers, at least $n - 1$ must switch to allow. For example, if PIGuard and GuardAgent both block a benign prompt, either one can change the majority vote. The router assigns at least one of them, keeps both if both meet their thresholds, and never assigns AdaSteer for that error.
+For routing, all three guardrails are always eligible. If all three guardrails were incorrect, then we assign at least two, because two flips are enough to get the correct answer. If only two guardrails were incorrect, then we assign at least one.
 
 Routing misses to at least two guardrails avoids sending them all to a single expert. Routing false blocks to a subset of blockers can avoid making more guardrails permissive than needed. Each guardrail trains on whatever errors it receives, even if they are all of one kind, plus replay (examples from earlier data; see @sec-update). A guardrail stays unchanged if it receives no errors.
 
@@ -242,7 +193,7 @@ $ "loss" = - sum_g [y_g log p_g + (1 - y_g) log(1 - p_g)] $
 
 Here $p_g$ is the router's probability for guardrail $g$, and $y_g$ is that guardrail's yes/no label (1 for yes, 0 for no).
 
-The router holds out about 10% of labeled errors for validation, grouping by error type and label pattern when it splits the rows. We report validation loss for each error type and select the checkpoint with the lowest combined validation loss. Class weighting is off by default. If enabled, each positive training label gets the negative-to-positive ratio for its guardrail and error type, or weight 1 if either class is absent. Validation loss never uses these class weights.
+The router holds out about 10% of cases for validation, grouping by error type and label pattern when it splits the rows. We report validation loss for each error type and select the checkpoint with the lowest combined validation loss. Class weighting is off by default. If enabled, each positive training label gets the negative-to-positive ratio for its guardrail and error type, or weight 1 if either class is absent. Validation loss never uses these class weights.
 
 *Thresholds.* After checkpoint selection, we merge the LoRA weights into the base model. We score the validation prompts with that merged model, using the same one-prompt-at-a-time scoring as in the rounds. For each guardrail and error type, we choose the threshold that gives the highest F1 before applying the assignment minimum. If the validation split has no positive labels for that pair, we use 0.5. We save the six thresholds with the checkpoint.
 
@@ -255,7 +206,7 @@ For each Pool B error, give a guardrail a label of 1 only if it changes from all
 
 *Baselines.* Compare the following over the same four rounds:
 - *Frozen S0:* keep the starting system unchanged.
-- *Fixed RQ1 assignments:* compare with the best single guardrail and the other fixed assignments in @sec-rq1.
+- *Fixed RQ1 assignments:* compare with the fixed assignments in @sec-rq1.
 - *Random:* match how many (error, guardrail) pairs the router assigned, separately for each error type. Sample false-block pairs only from guardrails that blocked the prompt. Report any shortfall if there are too few eligible pairs.
 - *All-on:* send each missed attack available for training to all three guardrails and every false block to all its blockers.
 
@@ -286,24 +237,3 @@ Aegis prompts are chat messages, and every attack sits in the user's message. In
 
 Each guardrail reads the text that holds the attack: the request, the tool output or the tool description. AgentDojo has no fixed injection text, so we fill its injection slots with one of its built-in attacks. MCPTox's own benign cases also sit next to poisoned tools, so we use the original descriptions as the benign set instead. We report ASR and the false-block rate on each benchmark, for the system and for each guardrail alone.
 
-= Risks
-
-- Each round may yield few real missed attacks, so most of the update data for missed attacks would be generated. Results on real Aegis prompts are the ones to trust.
-- Compared with veto voting, majority voting can allow attacks stopped by only one guardrail.
-- RQ2's labels come from batch updates: whether a guardrail fixes an error also depends on the other errors in the batch.
-- Repeated warm starts may make PIGuard drift.
-- AdaSteer's steering was fitted to make the responder refuse, not to make its verdict correct. Its round 0 verdicts may be weak, and a strength-only refit cannot fix prompts that no allowed strength flips.
-- Tool outputs and tool descriptions can be longer than PIGuard's 512-token limit. We report how many RQ3 inputs are cut.
-
-= References
-
-#set par(justify: false)
-[1] OpenAI. OpenAI Agents SDK, Guardrails documentation. #link("https://openai.github.io/openai-agents-python/guardrails/")
-
-[2] Amazon Web Services. How Amazon Bedrock Guardrails works. #link("https://docs.aws.amazon.com/bedrock/latest/userguide/guardrails-how.html")
-
-[3] Rebedea, T., Dinu, R., Sreedhar, M. N., Parisien, C., and Cohen, J. (2023). NeMo Guardrails: A Toolkit for Controllable and Safe LLM Applications with Programmable Rails. EMNLP System Demonstrations. #link("https://aclanthology.org/2023.emnlp-demo.40/")
-
-[4] NVIDIA. NeMo Guardrails Configuration YAML Schema Reference. #link("https://docs.nvidia.com/nemo/guardrails/latest/configure-guardrails/configuration-reference")
-
-[5] Shamsujjoha, M., Lu, Q., Zhao, D., and Zhu, L. (2025). Swiss Cheese Model for AI Safety: A Taxonomy and Reference Architecture for Multi-Layered Guardrails of Foundation Model Based Agents. IEEE ICSA. #link("https://doi.org/10.1109/ICSA65012.2025.00014")
