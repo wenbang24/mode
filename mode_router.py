@@ -469,7 +469,7 @@ def updates_step(
                 _split_path = None
         if _split_path is not None:
             _split = _eprime["split"]
-            _provenance = mode_router.eprime_provenance(_split_bytes)
+            _provenance = mode_router.eprime_provenance(_split_bytes, _mode)
             _fn_by_id = {
                 row["case_id"]: row
                 for row in splits["eprime"]
@@ -523,7 +523,7 @@ def updates_step(
                     batch_size=int(batch_control.value),
                     progress=lambda message: print(message, flush=True),
                 )
-            held_out_rows = [
+            held_out_rows = [] if _mode == "cross_fit" else [
                 row for value in _split.values() for row in value["held_out"]
             ]
             banned = mode_rounds.banned_prompt_keys(
@@ -664,7 +664,7 @@ def label_rows(
         _split_path = shared / "eprime_split.json"
         _manifest = json.loads(artifacts_path.read_bytes()) if artifacts_path.is_file() else None
         _split_bytes = _split_path.read_bytes() if _split_path.is_file() else None
-        _provenance = mode_router.eprime_provenance(_split_bytes) if _split_bytes is not None else None
+        _provenance = mode_router.eprime_provenance(_split_bytes, _mode) if _split_bytes is not None else None
         if _manifest is None or _split_bytes is None:
             _view = mo.callout("Run the S′₁ updates first.", kind="warn")
         elif _manifest.get("provenance") != _provenance:
@@ -808,7 +808,7 @@ def train_router_cell(
         data_dir = router_dir / f"data-{_mode}"
         if not (data_dir / "train.jsonl").exists():
             _view = mo.callout("Run the labeling step first.", kind="warn")
-        elif (_provenance := mode_router.current_label_provenance(data_dir, shared)) is None:
+        elif (_provenance := mode_router.current_label_provenance(data_dir, shared, _mode)) is None:
             labels_stale = True
             _view = mo.callout("Rebuild the labels for the current majority-vote E′ split before training.", kind="warn")
         else:
@@ -845,8 +845,9 @@ def train_router_cell(
 @app.cell
 def summary_table(mo, counts, fixed_mode_control, labels_stale, mode_router, router_dir, shared):
     _rows = [{"metric": key, "value": value} for key, value in counts.items()]
-    _data_dir = router_dir / f"data-{fixed_mode_control.value}"
-    if (labels_stale or _rows) and mode_router.current_label_provenance(_data_dir, shared) is None:
+    _mode = fixed_mode_control.value
+    _data_dir = router_dir / f"data-{_mode}"
+    if (labels_stale or _rows) and mode_router.current_label_provenance(_data_dir, shared, _mode) is None:
         _status = mo.callout("Saved labels are stale. Rebuild labels for the current E′ split.", kind="warn")
     else:
         _status = mo.ui.table(_rows) if _rows else mo.md("No labels written yet.")

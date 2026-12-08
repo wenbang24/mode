@@ -67,7 +67,7 @@ class RepairLabelsTest(unittest.TestCase):
             current = {"split": {"fn": {"update": [], "held_out": [attacked]}}}
             split = shared / "eprime_split.json"
             storage.write_json(split, previous)
-            old_provenance = router.eprime_provenance(split.read_bytes())
+            old_provenance = router.eprime_provenance(split.read_bytes(), "variants")
             storage.write_json(split, current)
             fingerprint = Mock(side_effect=RuntimeError("reached current split labeling"))
             values = {
@@ -85,7 +85,7 @@ class RepairLabelsTest(unittest.TestCase):
             }
             manifest = root / "artifacts-variants.json"
             kwargs = {name: values[name] for name in notebook.label_rows.refs if name in values}
-            fn_only_provenance = router.eprime_provenance(split.read_bytes())
+            fn_only_provenance = router.eprime_provenance(split.read_bytes(), "variants")
             del fn_only_provenance["fp_mode"]
             for provenance in (None, old_provenance, fn_only_provenance):
                 with self.subTest(provenance=provenance):
@@ -93,7 +93,7 @@ class RepairLabelsTest(unittest.TestCase):
                     self.assertEqual(notebook.label_rows.run(**kwargs)[1]["counts"], {})
             fingerprint.assert_not_called()
             storage.write_json(manifest, {
-                "artifacts": {}, "provenance": router.eprime_provenance(split.read_bytes()),
+                "artifacts": {}, "provenance": router.eprime_provenance(split.read_bytes(), "variants"),
             })
             with self.assertRaisesRegex(RuntimeError, "reached current split labeling"):
                 notebook.label_rows.run(**kwargs)
@@ -122,9 +122,9 @@ class RepairLabelsTest(unittest.TestCase):
             split = root / "eprime_split.json"
             storage.write_json(split, {"split": {}})
             download_base = Mock()
-            fn_only_provenance = router.eprime_provenance(split.read_bytes())
+            fn_only_provenance = router.eprime_provenance(split.read_bytes(), "cross_fit")
             del fn_only_provenance["fp_mode"]
-            for marker in (None, {**router.eprime_provenance(split.read_bytes()), "primary_vote": "veto"}, fn_only_provenance):
+            for marker in (None, {**router.eprime_provenance(split.read_bytes(), "cross_fit"), "primary_vote": "veto"}, fn_only_provenance):
                 with self.subTest(marker=marker):
                     if marker:
                         storage.write_json(data / "provenance.json", marker)
@@ -147,7 +147,7 @@ class RepairLabelsTest(unittest.TestCase):
             split = root / "eprime_split.json"
             storage.write_json(split, {"split": {"old": {}}})
             marker = data / "provenance.json"
-            storage.write_json(marker, router.eprime_provenance(split.read_bytes()))
+            storage.write_json(marker, router.eprime_provenance(split.read_bytes(), "cross_fit"))
             storage.write_json(split, {"split": {"current": {}}})
             download_base = Mock(side_effect=RuntimeError("reached training"))
             values = {
@@ -172,7 +172,7 @@ class RepairLabelsTest(unittest.TestCase):
             self.assertIn("Saved labels are stale", status.text)
             self.assertNotIn("308", status.text)
             download_base.assert_not_called()
-            storage.write_json(marker, router.eprime_provenance(split.read_bytes()))
+            storage.write_json(marker, router.eprime_provenance(split.read_bytes(), "cross_fit"))
             status, _ = notebook.summary_table.run(**status_kwargs)
             self.assertNotIn("Saved labels are stale", status.text)
             with self.assertRaisesRegex(RuntimeError, "reached training"):
@@ -231,12 +231,46 @@ class LabelFoldsTest(unittest.TestCase):
 
     def test_merged_protocol_changes_existing_update_cache_key(self):
         old = {"phase": "eprime", "mode": "cross_fit", "job": "fold_0"}
-        new = {**old, **router.eprime_provenance(b"same split")}
+        new = {**old, **router.eprime_provenance(b'{"split": {}}', "cross_fit")}
         rows = [make_row("fn", 0, "original miss", "harmful")]
         self.assertNotEqual(
             updates.update_key("piguard", "s0", rows, old),
             updates.update_key("piguard", "s0", rows, new),
         )
+
+    def test_variants_do_not_invalidate_cross_fit_labels_or_expert_updates(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            data = root / "data-cross_fit"
+            split = root / "eprime_split.json"
+            original = make_row("fn", 0, "real missed attack", "harmful")
+            failure = make_row("fp", 1, "false block", "unharmful")
+            document = {
+                "fn": ["fn"],
+                "fp": [{"row": failure, "blocking": ["piguard", "adasteer"]}],
+                "split": {"fn": {"update": [original], "held_out": []}},
+                "variants_generated": False,
+            }
+            storage.write_json(split, document)
+            cross_fit = router.eprime_provenance(split.read_bytes(), "cross_fit")
+            variants = router.eprime_provenance(split.read_bytes(), "variants")
+            storage.write_json(data / "provenance.json", cross_fit)
+
+            document["split"]["fn"]["update"].append({"prompt": "training variant"})
+            document["split"]["fn"]["held_out"].append({"prompt": "held-out variant"})
+            document["variants_generated"] = True
+            storage.write_json(split, document)
+            after = router.current_label_provenance(data, root, "cross_fit")
+            self.assertEqual(after, cross_fit)
+            self.assertEqual(
+                updates.update_key("piguard", "s0", [original], cross_fit),
+                updates.update_key("piguard", "s0", [original], after),
+            )
+            self.assertNotEqual(router.eprime_provenance(split.read_bytes(), "variants"), variants)
+
+            document["fp"][0]["blocking"] = ["piguard", "guardagent"]
+            storage.write_json(split, document)
+            self.assertIsNone(router.current_label_provenance(data, root, "cross_fit"))
 
     def test_stratified_deterministic_covering(self):
         rows = [

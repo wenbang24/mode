@@ -220,7 +220,15 @@ def router_assignment(probabilities: dict[str, float]) -> list[str]:
     return [max(GUARDRAILS, key=probabilities.__getitem__)]
 
 
-def eprime_provenance(split_bytes: bytes) -> dict[str, str]:
+def eprime_provenance(split_bytes: bytes, mode: str) -> dict[str, str]:
+    if mode == "cross_fit":
+        split = json.loads(split_bytes)
+        # The original miss is always first; cross-fit does not use variants.
+        split["split"] = {
+            case_id: share.get("update", [])[:1] for case_id, share in split["split"].items()
+        }
+        split.pop("variants_generated", None)
+        split_bytes = json.dumps(split, sort_keys=True).encode()
     return {
         "primary_vote": PRIMARY_VOTE,
         "eprime_split_sha256": hashlib.sha256(split_bytes).hexdigest(),
@@ -228,12 +236,12 @@ def eprime_provenance(split_bytes: bytes) -> dict[str, str]:
     }
 
 
-def current_label_provenance(data_dir: Path, shared: Path) -> dict[str, str] | None:
+def current_label_provenance(data_dir: Path, shared: Path, mode: str) -> dict[str, str] | None:
     marker = data_dir / "provenance.json"
     split_path = shared / "eprime_split.json"
     if not marker.is_file() or not split_path.is_file():
         return None
-    provenance = eprime_provenance(split_path.read_bytes())
+    provenance = eprime_provenance(split_path.read_bytes(), mode)
     return provenance if json.loads(marker.read_bytes()) == provenance else None
 
 
