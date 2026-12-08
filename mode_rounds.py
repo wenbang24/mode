@@ -242,7 +242,7 @@ def experiment(
     splits = mode_data.load_splits(_split_root)
     s0_dir = Path(s0_control.value).expanduser().resolve()
     s0 = mode_verdicts.load_system(s0_dir / "system.json")
-    mode_data.assert_s0_fitting_split(s0, _split_root)
+    mode_data.assert_s0_fitting_split(s0, splits["train_subset"])
     aegis_validation = read_cases(
         Path(validation_control.value).expanduser().resolve(), expected_rows=None
     )

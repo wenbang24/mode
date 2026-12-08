@@ -4,6 +4,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import pyarrow.parquet as pq
+
 from scripts.mode.data import (
     assert_disjoint,
     assert_s0_fitting_split,
@@ -124,11 +126,21 @@ class BuildSplitsTest(unittest.TestCase):
             old = write_splits(root / "fitted", fitted, {})
             new = write_splits(root / "changed", evaluation, {})
             bundle = root / "bundle.json"
-            write_json(bundle, {"datasets": {"train": {"sha256": file_sha256(old / "train_subset.parquet")}}})
+            fitted_path = old / "train_subset.parquet"
+            train = fitted["train_subset"]
+            write_json(bundle, {"datasets": {"train": {
+                "sha256": file_sha256(fitted_path),
+                "source_datasets": sorted({row["source_dataset"] for row in train}),
+                "source_indices": [row["source_index"] for row in train],
+            }}})
             system = {"adasteer": str(bundle)}
-            assert_s0_fitting_split(system, old)
+            assert_s0_fitting_split(system, train)
+            rebuilt_path = root / "rewritten.parquet"
+            pq.write_table(pq.read_table(fitted_path), rebuilt_path, compression="gzip")
+            self.assertNotEqual(file_sha256(fitted_path), file_sha256(rebuilt_path))
+            assert_s0_fitting_split(system, pq.read_table(rebuilt_path).to_pylist())
             with self.assertRaisesRegex(ValueError, "avoid evaluation leakage"):
-                assert_s0_fitting_split(system, new)
+                assert_s0_fitting_split(system, load_splits(new)["train_subset"])
 
     def test_too_few_train_rows_raise(self):
         with self.assertRaises(ValueError):
