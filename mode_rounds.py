@@ -31,8 +31,9 @@ def title(mo):
     - PA, PG, AG, and PAG run any required singleton arms first, then combine
       their same-round checkpoints without training again. None keeps all
       three guardrails at Round 0.
-    - Under `fn_fp_merged`, a false positive goes to the named guardrail only if
-      it blocked the prompt (`fn_only` ignores false positives).
+    - By default (`fn_fp_merged`), a false positive goes only to updating
+      guardrails that blocked the prompt. The explicit `fn_only` option ignores
+      false positives.
     - For RQ2, supply the trained router checkpoint. Random matches the router's
       per-round assignment budget; all-on updates all three on its own misses.
       The no-update control stays frozen, while FP-only handles false blocks
@@ -152,7 +153,7 @@ def controls(ASSIGNMENTS, WORKSPACE, mo, mode_arms):
     )
     fp_mode_control = mo.ui.dropdown(
         options=["fn_only", "fn_fp_merged"],
-        value="fn_only",
+        value="fn_fp_merged",
         label="FP training mode",
     )
     upstream_control = mo.ui.text(

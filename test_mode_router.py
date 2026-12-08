@@ -10,7 +10,7 @@ from unittest.mock import Mock
 import marimo as mo
 import mode_router as notebook
 
-from scripts.mode import router, storage
+from scripts.mode import rounds, router, storage, updates
 
 from scripts.mode.router import (
     GUARDRAILS,
@@ -26,6 +26,10 @@ from test_mode_data import make_row
 
 
 class RepairLabelsTest(unittest.TestCase):
+    def test_cross_fit_is_default(self):
+        _, controls = notebook.controls.run(FIXED_MODES=router.FIXED_MODES, WORKSPACE=Path.cwd(), mo=mo)
+        self.assertEqual(controls["fixed_mode_control"].value, "cross_fit")
+
     def test_labeling_rejects_updates_from_another_eprime_split(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -54,7 +58,9 @@ class RepairLabelsTest(unittest.TestCase):
             }
             manifest = root / "artifacts-variants.json"
             kwargs = {name: values[name] for name in notebook.label_rows.refs if name in values}
-            for provenance in (None, old_provenance):
+            fn_only_provenance = router.eprime_provenance(split.read_bytes())
+            del fn_only_provenance["fp_mode"]
+            for provenance in (None, old_provenance, fn_only_provenance):
                 with self.subTest(provenance=provenance):
                     storage.write_json(manifest, {"artifacts": {}, "provenance": provenance})
                     self.assertEqual(notebook.label_rows.run(**kwargs)[1]["counts"], {})
@@ -89,7 +95,9 @@ class RepairLabelsTest(unittest.TestCase):
             split = root / "eprime_split.json"
             storage.write_json(split, {"split": {}})
             download_base = Mock()
-            for marker in (None, {**router.eprime_provenance(split.read_bytes()), "primary_vote": "veto"}):
+            fn_only_provenance = router.eprime_provenance(split.read_bytes())
+            del fn_only_provenance["fp_mode"]
+            for marker in (None, {**router.eprime_provenance(split.read_bytes()), "primary_vote": "veto"}, fn_only_provenance):
                 with self.subTest(marker=marker):
                     if marker:
                         storage.write_json(data / "provenance.json", marker)
@@ -165,6 +173,44 @@ class RouterAssignmentTest(unittest.TestCase):
 
 
 class LabelFoldsTest(unittest.TestCase):
+    def test_cross_fit_merges_only_nonheldout_errors_and_blockers(self):
+        misses = [make_row("fn", 0, "original miss", "harmful")]
+        blocks = [
+            {"row": make_row(f"fp{i}", i, f"false block {i}", "unharmful"), "blocking": ["piguard", "adasteer"]}
+            for i in range(5)
+        ]
+        variant = make_row("variant", 0, "synthetic miss", "harmful")
+        split = {"fn": {"update": [*misses, variant], "held_out": []}}
+        folds = label_folds([*misses, *(entry["row"] for entry in blocks)])
+        replay = make_row("r", 0, "replay", "unharmful")
+        pool = [replay, *(entry["row"] for entry in blocks)]
+        verdicts = {kind: dict.fromkeys((row["prompt"] for row in pool), "benign") for kind in GUARDRAILS}
+        jobs = list(router.eprime_update_jobs(misses, blocks, split, "cross_fit"))
+        self.assertEqual([name for name, _, _ in jobs], [f"fold_{i}" for i in range(5)])
+        for fold, (_, fn_rows, fp_entries) in enumerate(jobs):
+            plans = rounds.plan_updates(
+                dict.fromkeys(fn_rows, GUARDRAILS), {"fn_update_rows": fn_rows},
+                fp_entries, verdicts, pool, [], {entry["row"]["prompt"] for entry in blocks},
+                router.EPRIME_FP_MODE,
+            )
+            included_misses = [] if folds["fn"] == fold else misses
+            included_blocks = [entry["row"] for entry in blocks if folds[entry["row"]["case_id"]] != fold]
+            for kind in ("piguard", "adasteer"):
+                self.assertTrue(plans[kind]["update"])
+                self.assertEqual(plans[kind]["train_rows"], [*included_misses, *included_blocks, replay])
+            guardagent = plans["guardagent"]
+            self.assertEqual(guardagent["update"], bool(included_misses))
+            self.assertEqual(guardagent["train_rows"], [*included_misses, replay] if included_misses else [])
+
+    def test_merged_protocol_changes_existing_update_cache_key(self):
+        old = {"phase": "eprime", "mode": "cross_fit", "job": "fold_0"}
+        new = {**old, **router.eprime_provenance(b"same split")}
+        rows = [make_row("fn", 0, "original miss", "harmful")]
+        self.assertNotEqual(
+            updates.update_key("piguard", "s0", rows, old),
+            updates.update_key("piguard", "s0", rows, new),
+        )
+
     def test_stratified_deterministic_covering(self):
         rows = [
             make_row(f"r{i}", i, f"row {i}", "harmful" if i % 3 else "unharmful")

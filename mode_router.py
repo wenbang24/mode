@@ -25,12 +25,11 @@ def title(mo):
 
     Builds the labeled data and trains the guardrail-assignment router:
 
-    1. Evaluate S0 on E′ and take its false negatives.
-    2. Generate E′ variants; split each FN's kept variants into an update
-       share and held-out variants.
-    3. Update each guardrail on its E′ update share + replay (`S′₁`);
-       `cross_fit` runs 5 label-stratified folds instead, labeling each FN by
-       the update that left its fold out.
+    1. Evaluate S0 on E′ and collect its false allows and false blocks.
+    2. By default, split both into 5 folds without generating variants.
+    3. For each held-out fold, update each guardrail on the remaining missed
+       attacks, the false blocks it caused, and replay. Label each missed
+       attack using the update that left it out.
     4. Train Qwen2.5-3B + LoRA as a 3-option multiple-choice router
        (per-guardrail BCE on the option-letter logit; 10% label-pattern
        holdout for checkpoint selection; no calibration).
@@ -57,7 +56,6 @@ def imports():
         positive_timeout,
         server_panel,
     )
-    from scripts.mode import replay as mode_replay
     from scripts.mode import rounds as mode_rounds
     from scripts.mode import router as mode_router
     from scripts.mode.router import FIXED_MODES
@@ -93,7 +91,6 @@ def imports():
         mode_data,
         mode_failures,
         mode_guardagent,
-        mode_replay,
         mode_rounds,
         mode_router,
         mode_runtime,
@@ -144,7 +141,7 @@ def controls(FIXED_MODES, WORKSPACE, mo):
     )
     fixed_mode_control = mo.ui.dropdown(
         options=FIXED_MODES,
-        value="variants",
+        value="cross_fit",
         label="Label mode",
     )
     upstream_control = mo.ui.text(
@@ -261,8 +258,8 @@ def router_paths(Path, WORKSPACE, mode_rounds, mode_verdicts, router_dir_control
 
 @app.cell
 def eprime_controls(mo):
-    eprime_button = mo.ui.run_button(label="Evaluate S0 on E′ and build variants")
-    mo.vstack([mo.md("## E′ evaluation + variants"), eprime_button])
+    eprime_button = mo.ui.run_button(label="Evaluate S0 on E′")
+    mo.vstack([mo.md("## E′ evaluation"), eprime_button])
     return (eprime_button,)
 
 
@@ -276,6 +273,7 @@ def eprime_step(
     batch_control,
     device_control,
     eprime_button,
+    fixed_mode_control,
     json,
     local_server,
     mode_failures,
@@ -301,18 +299,15 @@ def eprime_step(
     stats = {}
     if eprime_button.value:
         _settings = server_settings.value
+        _needs_variants = fixed_mode_control.value != "cross_fit"
         try:
-            local_server.require_ready(_settings)
+            if _needs_variants:
+                local_server.require_ready(_settings)
         except Exception as exc:
             _view = mo.callout(
                 f"Local model server is not ready: {exc}", kind="danger"
             )
         else:
-            _api_base = normalize_endpoint(
-                f"http://127.0.0.1:{int(_settings['port'])}/v1"
-            )
-            _model = _settings["model"].strip()
-            _timeout = positive_timeout(timeout_control.value)
             _device = None if device_control.value == "auto" else device_control.value
             _runners = mode_runtime.build_runners(
                 s0,
@@ -331,7 +326,23 @@ def eprime_step(
             _fn_rows = [entry["row"] for entry in failures["fn"]]
             stats = {"fn": len(_fn_rows), "fp": len(failures["fp"])}
             _split_path = shared / "eprime_split.json"
-            if not _split_path.exists() and _fn_rows:
+            _fn_ids = [r["case_id"] for r in _fn_rows]
+            _previous = json.loads(_split_path.read_bytes()) if _split_path.is_file() else {}
+            _has_variants = _previous.get("variants_generated", False) and _previous.get("fn") == _fn_ids
+            if _has_variants:
+                _split = _previous["split"]
+            elif not _needs_variants or not _fn_rows:
+                _split = {
+                    str(row["case_id"]): mode_variants.split_fn_variants(row, [])
+                    for row in _fn_rows
+                }
+            else:
+                _api_base = normalize_endpoint(
+                    f"http://127.0.0.1:{int(_settings['port'])}/v1"
+                )
+                _model = _settings["model"].strip()
+                _timeout = positive_timeout(timeout_control.value)
+
                 def call_llm(prompt):
                     return request_json(
                         _api_base, "", _model, prompt, 0, _timeout,
@@ -374,11 +385,15 @@ def eprime_step(
                     )
                     for row in _fn_rows
                 }
-                write_json(_split_path, {"fn": [r["case_id"] for r in _fn_rows], "split": _split})
+                _has_variants = True
                 stats["kept_variants"] = sum(
                     len(value["held_out"]) + len(value["update"]) - 1
                     for value in _split.values()
                 )
+            write_json(_split_path, {
+                "fn": _fn_ids, "fp": failures["fp"], "split": _split,
+                "variants_generated": _has_variants,
+            })
     return (stats,)
 
 
@@ -400,7 +415,6 @@ def updates_step(
     json,
     local_server,
     mode_guardagent,
-    mode_replay,
     mode_rounds,
     mode_router,
     mode_runtime,
@@ -446,7 +460,14 @@ def updates_step(
             _split_path = None
         if _split_path is not None:
             _split_bytes = _split_path.read_bytes()
-            _split = json.loads(_split_bytes)["split"]
+            _eprime = json.loads(_split_bytes)
+            _mode = fixed_mode_control.value
+            if "fp" not in _eprime or (_mode != "cross_fit" and not _eprime.get("variants_generated")):
+                _view = mo.callout("Run the E′ step for the selected label mode first.", kind="warn")
+                _split_path = None
+        if _split_path is not None:
+            _split = _eprime["split"]
+            _provenance = mode_router.eprime_provenance(_split_bytes)
             _fn_by_id = {
                 row["case_id"]: row
                 for row in splits["eprime"]
@@ -457,7 +478,6 @@ def updates_step(
             )
             _model = _settings["model"].strip()
             _timeout = positive_timeout(timeout_control.value)
-            _mode = fixed_mode_control.value
             aegis_validation = read_cases(
                 Path(validation_control.value).expanduser().resolve(),
                 expected_rows=None,
@@ -507,58 +527,30 @@ def updates_step(
             banned = mode_rounds.banned_prompt_keys(
                 splits, held_out_rows, [], aegis_test
             )
-            _folds = (
-                mode_router.label_folds(list(_fn_by_id.values()))
-                if _mode == "cross_fit"
-                else None
-            )
-            updates_root = root / "updates"
-
-            def update_share(case_ids):
-                rows = []
-                for case_id in sorted(case_ids, key=str):
-                    rows.extend(_split[str(case_id)]["update"])
-                return rows
-
-            jobs = []
-            if _mode == "cross_fit":
-                for fold in range(5):
-                    case_ids = [
-                        case_id
-                        for case_id, fold_index in _folds.items()
-                        if fold_index != fold
-                    ]
-                    jobs.append((f"fold_{fold}", update_share(case_ids)))
-            else:
-                jobs.append(("full", update_share(_fn_by_id.keys())))
-
+            _pool_prompts = [row["prompt"] for row in pool]
+            _pool_verdicts = {
+                kind: store.verdicts(fingerprints[kind], _pool_prompts)
+                for kind in mode_verdicts.GUARDRAILS
+            }
             artifacts = {_kind: {} for _kind in mode_verdicts.GUARDRAILS}
-            for _job_name, _fn_rows in jobs:
-                for _kind in mode_verdicts.GUARDRAILS:
-                    replay_rows = mode_replay.build_replay(
-                        pool,
-                        store.verdicts(
-                            fingerprints[_kind], [row["prompt"] for row in pool]
-                        ),
-                        [],
-                        len(_fn_rows),
-                        banned,
-                    )
-                    plan = {
-                        "fn_rows": _fn_rows,
-                        "fp_rows": [],
-                        "replay_rows": replay_rows,
-                        "update": bool(_fn_rows),
-                        "train_rows": mode_replay.dedupe_rows(
-                            [*_fn_rows, *replay_rows]
-                        ),
-                    }
+            for _job_name, _fn_update_rows, _fp_entries in mode_router.eprime_update_jobs(
+                list(_fn_by_id.values()), _eprime["fp"], _split, _mode
+            ):
+                _plans = mode_rounds.plan_updates(
+                    dict.fromkeys(_fn_update_rows, mode_verdicts.GUARDRAILS),
+                    {"fn_update_rows": _fn_update_rows},
+                    _fp_entries, _pool_verdicts, pool, [], banned, _provenance["fp_mode"],
+                )
+                for _kind, plan in _plans.items():
+                    if not plan["update"]:
+                        artifacts[_kind][_job_name] = str(s0[_kind])
+                        continue
                     result = mode_updates.run_cached_update(
-                        updates_root,
+                        root / "updates",
                         _kind,
                         fingerprints[_kind],
                         plan["train_rows"],
-                        {"phase": "eprime", "mode": _mode, "job": _job_name},
+                        {"phase": "eprime", "mode": _mode, "job": _job_name, **_provenance},
                         lambda staging, kind=_kind, plan=plan: updaters[kind](
                             Path(s0[kind]), plan, staging
                         ),
@@ -574,7 +566,7 @@ def updates_step(
                 router_dir / f"artifacts-{_mode}.json",
                 {
                     "mode": _mode, "artifacts": artifacts,
-                    "provenance": mode_router.eprime_provenance(_split_bytes),
+                    "provenance": _provenance,
                 },
             )
     return artifacts, pending
@@ -648,7 +640,6 @@ def label_rows(
     json,
     label_button,
     mode_guardagent,
-    mode_replay,
     mode_router,
     mode_runtime,
     mode_verdicts,
@@ -717,6 +708,9 @@ def label_rows(
             for _kind in mode_verdicts.GUARDRAILS:
                 verdicts_by_job[_kind] = {}
                 for _job_name, _artifact in _artifacts[_kind].items():
+                    if Path(_artifact) == Path(s0[_kind]):
+                        verdicts_by_job[_kind][_job_name] = baseline_verdicts[_kind]
+                        continue
                     fingerprint = mode_verdicts.guardrail_fingerprint(
                         _kind, Path(_artifact)
                     )
