@@ -7,15 +7,19 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from scripts.mode.arms import arm_slug
+from scripts.mode.failures import failure_set
 from scripts.mode.replay import build_replay, norm_key
 from scripts.mode.rounds import (
     ROUND_RECIPE,
     arm_heldout_keys,
     arm_round_dir,
+    assign_fn,
     assign_fp,
     banned_prompt_keys,
+    eligible_pool,
     generate_false_block_variants,
     measure_step,
+    plan_split,
     plan_updates,
     round_is_cached,
     run_round,
@@ -35,6 +39,27 @@ def benign(index):
 
 
 class RoundReplayTest(unittest.TestCase):
+    def test_fixed_and_all_on_assignments_can_overlap_old_replay(self):
+        miss, substitute = harmful(0), harmful(1)
+        splits = {"train_subset": [substitute], "rounds": [[miss]]}
+        verdicts = {
+            "piguard": {norm_key(miss): "harmful", norm_key(substitute): "harmful"},
+            "adasteer": {norm_key(miss): "benign"},
+            "guardagent": {norm_key(miss): "benign"},
+        }
+        failures = failure_set(splits["rounds"][0], verdicts)
+        split = plan_split(failures, 1)
+        pool = eligible_pool(splits, 1)
+        self.assertEqual(build_replay(pool, verdicts["piguard"], [], 1, []), [miss])
+        for arm in ("P", "all_on"):
+            with self.subTest(arm=arm):
+                assignment = assign_fn(arm, split["eligible_fn"], round_index=1)
+                plan = plan_updates(
+                    assignment, split, [], verdicts, pool, [], [], "fn_fp_merged",
+                )["piguard"]
+                self.assertEqual(plan["fn_rows"], [miss])
+                self.assertEqual(plan["train_rows"], [miss, substitute])
+
     def test_routed_false_block_is_excluded_before_replay_selection(self):
         routed, substitute = benign(0), benign(1)
         router = Mock()

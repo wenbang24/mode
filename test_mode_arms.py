@@ -194,6 +194,26 @@ class ArmAssignmentTest(unittest.TestCase):
                     old_replay.write_text("{}")
                     self.assertFalse(rounds.round_is_cached(root, arm, "fn_fp_merged", 1, checkpoint))
 
+    def test_pre_replay_fix_baseline_results_are_ignored(self):
+        for arm in ("P", "PA", "all_on"):
+            with self.subTest(arm=arm), TemporaryDirectory() as temp:
+                root = Path(temp)
+                old_round = root / "arms" / "frozen-rq1-v2" / f"{arm}-fn_fp_merged" / "round_1"
+                rounds.write_json(old_round / "measure/measures.json", {})
+                rounds.write_json(old_round / "split/provenance.json", {})
+                self.assertFalse(rounds.round_is_cached(root, arm, "fn_fp_merged", 1))
+
+    def test_comparison_only_reads_current_round_recipe(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            old_round = root / "arms/frozen-rq1-v2/P-fn_fp_merged/round_1"
+            current_round = rounds.arm_round_dir(root, arm_slug("P", "fn_fp_merged"), 1)
+            for directory, value in ((old_round, 1), (current_round, 0)):
+                rounds.write_json(directory / "measure/measures.json", {"system": {"asr": {"value": value}}})
+            ui = Mock()
+            mode_rounds.comparison.run(json=json, mode_rounds=rounds, mo=ui, root=root)
+            ui.ui.table.assert_called_once_with([{"arm": "P-fn_fp_merged", "round": 1, "asr": 0}])
+
     def test_notebook_schedules_singletons_before_selected_compositions(self):
         for selected, approvals, expected in (
             (["PA", "P"], [], ["P", "A", "PA"]),

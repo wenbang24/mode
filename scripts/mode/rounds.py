@@ -63,7 +63,7 @@ from scripts.mode.storage import read_jsonl, write_json
 
 DEFAULT_ROOT = Path("artifacts") / "mode"
 VERDICTS_FILE = "verdicts.jsonl"
-ROUND_RECIPE = "frozen-rq1-v2"
+ROUND_RECIPE = "frozen-rq1-v3"
 
 
 def verdicts_path(root: Path) -> Path:
