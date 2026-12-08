@@ -57,6 +57,7 @@ DEFAULT_SETTINGS = {
     "seed": 42,
     "amp": True,
     "gradient_checkpointing": True,
+    "class_weighting": False,
 }
 
 
@@ -90,7 +91,7 @@ def validate_settings(settings: dict[str, Any]) -> dict[str, Any]:
         raise ValueError(
             "learning_rate must be positive and warmup_ratio must be at most one"
         )
-    for name in ("amp", "gradient_checkpointing"):
+    for name in ("amp", "gradient_checkpointing", "class_weighting"):
         if type(settings[name]) is not bool:
             raise ValueError(f"{name} must be a boolean")
     return settings
@@ -168,7 +169,8 @@ def row_targets(row: dict[str, Any]) -> dict[str, float]:
 
 
 def encode_rows(
-    rows: list[dict[str, Any]], tokenizer: Any, max_len: int, *, augment: bool = False
+    rows: list[dict[str, Any]], tokenizer: Any, max_len: int, *, augment: bool = False,
+    positive_weights: dict[str, dict[str, float]] | None = None,
 ) -> list[dict[str, Any]]:
     encoded = []
     for row in rows:
@@ -179,22 +181,68 @@ def encode_rows(
         orders = rotations(list(GUARDRAILS)) if augment else [list(GUARDRAILS)]
         for order in orders:
             inputs, _ = encode_prompt(row["state"], tokenizer, max_len, order, error_type=row["error_type"])
-            encoded.append(
-                {
-                    **inputs,
-                    "labels": [targets[guardrail] for guardrail in order],
-                    "weight": weight,
-                }
-            )
+            example = {
+                **inputs,
+                "labels": [targets[guardrail] for guardrail in order],
+                "weight": weight,
+            }
+            if positive_weights is not None:
+                example["pos_weight"] = [positive_weights[row["error_type"]][kind] for kind in order]
+            encoded.append(example)
     return encoded
 
 
-def bce_loss(logits: Any, targets: Any, weights: Any = None) -> Any:
+def class_positive_weights(rows: list[dict[str, Any]]) -> dict[str, dict[str, float]]:
+    weights = {}
+    for error_type in QUESTIONS:
+        targets = [row_targets(row) for row in rows if row["error_type"] == error_type]
+        weights[error_type] = {}
+        for kind in GUARDRAILS:
+            positives = sum(row[kind] for row in targets)
+            negatives = len(targets) - positives
+            weights[error_type][kind] = negatives / positives if negatives and positives else 1.0
+    return weights
+
+
+def f1_threshold(scores: list[float], targets: list[float]) -> float:
+    positives = sum(targets)
+    if not positives:
+        return 0.5
+    if any(not math.isfinite(score) or not 0 <= score <= 1 for score in scores):
+        raise ValueError("threshold calibration requires finite probabilities")
+    ranked = sorted(zip(scores, targets), reverse=True)
+    count = true_positives = 0
+    best = (-1.0, 0.0, 0.5)
+    for threshold in sorted({0.5, *scores}, reverse=True):
+        while count < len(ranked) and ranked[count][0] >= threshold:
+            true_positives += ranked[count][1]
+            count += 1
+        f1 = 2 * true_positives / (count + positives)
+        best = max(best, (f1, -abs(threshold - 0.5), threshold))
+    return best[2]
+
+
+def validation_thresholds(
+    rows: list[dict[str, Any]], scores: list[list[float]]
+) -> dict[str, dict[str, float]]:
+    return {
+        error_type: {
+            kind: f1_threshold(
+                [probabilities[index] for row, probabilities in zip(rows, scores) if row["error_type"] == error_type],
+                [row_targets(row)[kind] for row in rows if row["error_type"] == error_type],
+            )
+            for index, kind in enumerate(GUARDRAILS)
+        }
+        for error_type in QUESTIONS
+    }
+
+
+def bce_loss(logits: Any, targets: Any, weights: Any = None, pos_weight: Any = None) -> Any:
     """Sum of per-guardrail BCE on sigmoid(letter logit), row-weighted mean."""
     import torch
 
     losses = torch.nn.functional.binary_cross_entropy_with_logits(
-        logits.float(), targets.float(), reduction="none"
+        logits.float(), targets.float(), reduction="none", pos_weight=pos_weight
     ).sum(-1)
     if weights is not None:
         losses = losses * weights.float()
@@ -209,9 +257,10 @@ def decision_logits(model: Any, inputs: Any, token_ids: list[int]) -> Any:
 
 
 def router_assignment(
-    probabilities: dict[str, float], *, blockers: Iterable[str] | None = None
+    probabilities: dict[str, float], *, blockers: Iterable[str] | None = None,
+    thresholds: dict[str, float] | None = None,
 ) -> list[str]:
-    """Keep eligible scores >= 0.5, filling to the minimum with the highest remaining scores."""
+    """Keep eligible scores meeting their threshold, then fill by raw probability."""
     if set(probabilities) != set(GUARDRAILS):
         raise ValueError("probabilities must cover all guardrails")
     candidates = GUARDRAILS
@@ -222,9 +271,8 @@ def router_assignment(
             raise ValueError("false blocks need at least two known blocking guardrails")
         candidates = tuple(kind for kind in GUARDRAILS if kind in blocked)
         minimum = len(candidates) - 1
-    selected = [
-        guardrail for guardrail in candidates if probabilities[guardrail] >= 0.5
-    ]
+    thresholds = thresholds if thresholds is not None else dict.fromkeys(GUARDRAILS, 0.5)
+    selected = [kind for kind in candidates if probabilities[kind] >= thresholds[kind]]
     if len(selected) < minimum:
         remaining = sorted(
             (guardrail for guardrail in candidates if guardrail not in selected),
@@ -432,7 +480,7 @@ def train_router(
     settings: dict[str, Any],
     device: str = "auto",
 ) -> dict[str, Any]:
-    """LoRA fit + label-pattern-stratified checkpoint selection; no calibration."""
+    """LoRA fit, checkpoint selection, and threshold tuning on the validation split."""
     from scripts.mode.runtime import release_models
 
     release_models()
@@ -500,6 +548,10 @@ def train_router(
         inputs["weight"] = torch.tensor(
             [row["weight"] for row in features], dtype=torch.float32
         )
+        if "pos_weight" in features[0]:
+            inputs["pos_weight"] = torch.tensor(
+                [row["pos_weight"] for row in features], dtype=torch.float32
+            )
         return inputs
 
     class DecisionTrainer(Trainer):
@@ -507,8 +559,9 @@ def train_router(
             self, model, inputs, return_outputs=False, num_items_in_batch=None
         ):
             targets, weights = inputs.pop("labels"), inputs.pop("weight")
+            pos_weight = inputs.pop("pos_weight", None)
             logits = decision_logits(model, inputs, token_ids)
-            loss = bce_loss(logits, targets, weights)
+            loss = bce_loss(logits, targets, weights, pos_weight)
             return (loss, {"logits": logits}) if return_outputs else loss
 
     args = TrainingArguments(
@@ -543,6 +596,8 @@ def train_router(
     )
     if args.device.type != device:
         raise RuntimeError(f"Requested {device}, but Trainer selected {args.device}")
+    train_rows = read_jsonl(data_dir / "train.jsonl")
+    positive_weights = class_positive_weights(train_rows) if settings["class_weighting"] else None
     validation_rows = read_jsonl(data_dir / "validation.jsonl")
     validation = encode_rows(validation_rows, tokenizer, settings["max_len"])
     trainer = DecisionTrainer(
@@ -551,10 +606,11 @@ def train_router(
         processing_class=tokenizer,
         data_collator=collate,
         train_dataset=encode_rows(
-            read_jsonl(data_dir / "train.jsonl"),
+            train_rows,
             tokenizer,
             settings["max_len"],
             augment=True,
+            positive_weights=positive_weights,
         ),
         eval_dataset={
             "combined": validation,
@@ -575,6 +631,13 @@ def train_router(
     )
     if any(value is None or not math.isfinite(value) for value in losses):
         raise RuntimeError("training produced non-finite loss")
+    scores = torch.as_tensor(trainer.predict(validation).predictions).float().sigmoid().tolist()
+    decision_policy = {
+        "thresholds": validation_thresholds(validation_rows, scores),
+        "threshold_objective": "validation_f1",
+        "class_weighting": settings["class_weighting"],
+        "positive_weights": positive_weights,
+    }
     merged = trainer.model.merge_and_unload()
     merged.config.mode_update_router = {
         "schema_version": SCHEMA_VERSION,
@@ -585,6 +648,7 @@ def train_router(
         "guardrails": list(GUARDRAILS),
         "labels": list(LABELS),
         "token_ids": token_ids,
+        **decision_policy,
     }
     checkpoint = directory / "checkpoint"
     merged.save_pretrained(checkpoint)
@@ -596,6 +660,7 @@ def train_router(
         "best_validation_loss": trainer.state.best_metric,
         "best_checkpoint": trainer.state.best_model_checkpoint,
         "history": trainer.state.log_history,
+        **decision_policy,
     }
     del trainer, model, merged
     if device == "cuda":
@@ -627,6 +692,15 @@ class ModeRouter:
                 f"{checkpoint_dir} was trained on router schema "
                 f"{spec.get('schema_version')}, expected {SCHEMA_VERSION}; retrain it"
             )
+        thresholds = spec.get("thresholds")
+        if not isinstance(thresholds, dict) or set(thresholds) != set(QUESTIONS) or any(
+            not isinstance(values, dict) or set(values) != set(GUARDRAILS) or any(
+                type(value) not in (float, int) or not 0 <= value <= 1
+                for value in values.values()
+            )
+            for values in thresholds.values()
+        ):
+            raise ValueError(f"{checkpoint_dir} has missing or invalid router thresholds; retrain it")
         self.spec = spec
         self.tokenizer = AutoTokenizer.from_pretrained(
             checkpoint_dir, local_files_only=True, padding_side="left"
@@ -645,14 +719,15 @@ class ModeRouter:
             return decision_logits(self.model, inputs, self.spec["token_ids"])
 
     def predict(self, prompt: str, *, blockers: Iterable[str] | None = None) -> dict[str, Any]:
-        logits = self.raw_logits(prompt, error_type="fn" if blockers is None else "fp")[0]
+        error_type = "fn" if blockers is None else "fp"
+        logits = self.raw_logits(prompt, error_type=error_type)[0]
         probabilities = {
             guardrail: float(logits[index].sigmoid())
             for index, guardrail in enumerate(GUARDRAILS)
         }
         return {
             "probabilities": probabilities,
-            "assignment": router_assignment(probabilities, blockers=blockers),
+            "assignment": router_assignment(probabilities, blockers=blockers, thresholds=self.spec["thresholds"][error_type]),
         }
 
     def close(self) -> None:
@@ -670,6 +745,7 @@ class ModeRouter:
 
 
 def assignment_from_probabilities(
-    probabilities: dict[str, float], *, blockers: Iterable[str] | None = None
+    probabilities: dict[str, float], *, blockers: Iterable[str] | None = None,
+    thresholds: dict[str, float] | None = None,
 ) -> list[str]:
-    return router_assignment(probabilities, blockers=blockers)
+    return router_assignment(probabilities, blockers=blockers, thresholds=thresholds)
