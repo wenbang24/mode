@@ -39,6 +39,7 @@ class ArmAssignmentTest(unittest.TestCase):
             ASSIGNMENTS=ASSIGNMENTS, WORKSPACE=Path.cwd(), mo=mo, mode_arms=arms
         )
         self.assertEqual(defs["arms_control"].value, ["none", "P", "A", "G", "PA", "PG", "AG", "PAG"])
+        self.assertEqual(defs["fp_mode_control"].value, "fn_fp_merged")
 
     def test_batch_driver_passes_content_blind_approver(self):
         train = [make_row("a", 0, "alpha", "harmful")]

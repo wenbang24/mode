@@ -10,7 +10,7 @@ from unittest.mock import Mock
 import marimo as mo
 import mode_router as notebook
 
-from scripts.mode import router, storage
+from scripts.mode import rounds, router, storage, updates
 
 from scripts.mode.router import (
     GUARDRAILS,
@@ -25,18 +25,52 @@ from scripts.mode.router import (
 from test_mode_data import make_row
 
 
+S0_FINGERPRINTS = dict.fromkeys(GUARDRAILS, "baseline-a")
+
+
 class RepairLabelsTest(unittest.TestCase):
+    def test_eprime_false_blocks_are_not_visible_from_another_split(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            workspace = Path(temporary)
+            def shared(fingerprint):
+                _, paths = notebook.router_paths.run(
+                    Path=Path, WORKSPACE=workspace,
+                    mode_rounds=SimpleNamespace(
+                        verdicts_path=rounds.verdicts_path,
+                        shared_dir=lambda root, s0, tag: root / "shared" / tag,
+                    ),
+                    mode_verdicts=SimpleNamespace(VerdictStore=lambda path: path),
+                    router_dir_control=SimpleNamespace(value=workspace / "router"),
+                    s0={}, splits={"manifest": {"fingerprint": fingerprint}},
+                )
+                return paths["shared"]
+
+            stale = shared("split-a") / "eprime_split.json"
+            storage.write_json(stale, {
+                "fn": [], "split": {},
+                "fp": [{
+                    "row": make_row("old-fp", 0, "round one of split b", "unharmful"),
+                    "blocking": ["piguard", "adasteer"],
+                }],
+            })
+            self.assertTrue((shared("split-a") / stale.name).exists())
+            self.assertFalse((shared("split-b") / stale.name).exists())
+
+    def test_cross_fit_is_default(self):
+        _, controls = notebook.controls.run(FIXED_MODES=router.FIXED_MODES, WORKSPACE=Path.cwd(), mo=mo)
+        self.assertEqual(controls["fixed_mode_control"].value, "cross_fit")
+
     def test_labeling_rejects_updates_from_another_eprime_split(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             shared = root / "shared"
             shared.mkdir()
             attacked = {"prompt": "a variant that previously trained the guardrails"}
-            previous = {"split": {"fn": {"update": [attacked], "held_out": []}}}
-            current = {"split": {"fn": {"update": [], "held_out": [attacked]}}}
+            previous = {"s0_fingerprints": S0_FINGERPRINTS, "split": {"fn": {"update": [attacked], "held_out": []}}}
+            current = {"s0_fingerprints": S0_FINGERPRINTS, "split": {"fn": {"update": [], "held_out": [attacked]}}}
             split = shared / "eprime_split.json"
             storage.write_json(split, previous)
-            old_provenance = router.eprime_provenance(split.read_bytes())
+            old_provenance = router.eprime_provenance(split.read_bytes(), "variants")
             storage.write_json(split, current)
             fingerprint = Mock(side_effect=RuntimeError("reached current split labeling"))
             values = {
@@ -54,13 +88,15 @@ class RepairLabelsTest(unittest.TestCase):
             }
             manifest = root / "artifacts-variants.json"
             kwargs = {name: values[name] for name in notebook.label_rows.refs if name in values}
-            for provenance in (None, old_provenance):
+            fn_only_provenance = router.eprime_provenance(split.read_bytes(), "variants")
+            del fn_only_provenance["fp_mode"]
+            for provenance in (None, old_provenance, fn_only_provenance):
                 with self.subTest(provenance=provenance):
                     storage.write_json(manifest, {"artifacts": {}, "provenance": provenance})
                     self.assertEqual(notebook.label_rows.run(**kwargs)[1]["counts"], {})
             fingerprint.assert_not_called()
             storage.write_json(manifest, {
-                "artifacts": {}, "provenance": router.eprime_provenance(split.read_bytes()),
+                "artifacts": {}, "provenance": router.eprime_provenance(split.read_bytes(), "variants"),
             })
             with self.assertRaisesRegex(RuntimeError, "reached current split labeling"):
                 notebook.label_rows.run(**kwargs)
@@ -87,9 +123,11 @@ class RepairLabelsTest(unittest.TestCase):
             data.mkdir()
             (data / "train.jsonl").touch()
             split = root / "eprime_split.json"
-            storage.write_json(split, {"split": {}})
+            storage.write_json(split, {"s0_fingerprints": S0_FINGERPRINTS, "split": {}})
             download_base = Mock()
-            for marker in (None, {**router.eprime_provenance(split.read_bytes()), "primary_vote": "veto"}):
+            fn_only_provenance = router.eprime_provenance(split.read_bytes(), "cross_fit")
+            del fn_only_provenance["fp_mode"]
+            for marker in (None, {**router.eprime_provenance(split.read_bytes(), "cross_fit"), "primary_vote": "veto"}, fn_only_provenance):
                 with self.subTest(marker=marker):
                     if marker:
                         storage.write_json(data / "provenance.json", marker)
@@ -110,10 +148,10 @@ class RepairLabelsTest(unittest.TestCase):
             data.mkdir()
             (data / "train.jsonl").touch()
             split = root / "eprime_split.json"
-            storage.write_json(split, {"split": {"old": {}}})
+            storage.write_json(split, {"s0_fingerprints": S0_FINGERPRINTS, "split": {"old": {}}})
             marker = data / "provenance.json"
-            storage.write_json(marker, router.eprime_provenance(split.read_bytes()))
-            storage.write_json(split, {"split": {"current": {}}})
+            storage.write_json(marker, router.eprime_provenance(split.read_bytes(), "cross_fit"))
+            storage.write_json(split, {"s0_fingerprints": S0_FINGERPRINTS, "split": {"current": {}}})
             download_base = Mock(side_effect=RuntimeError("reached training"))
             values = {
                 **notebook.imports.run(__file__=notebook.__file__)[1],
@@ -137,7 +175,7 @@ class RepairLabelsTest(unittest.TestCase):
             self.assertIn("Saved labels are stale", status.text)
             self.assertNotIn("308", status.text)
             download_base.assert_not_called()
-            storage.write_json(marker, router.eprime_provenance(split.read_bytes()))
+            storage.write_json(marker, router.eprime_provenance(split.read_bytes(), "cross_fit"))
             status, _ = notebook.summary_table.run(**status_kwargs)
             self.assertNotIn("Saved labels are stale", status.text)
             with self.assertRaisesRegex(RuntimeError, "reached training"):
@@ -165,6 +203,109 @@ class RouterAssignmentTest(unittest.TestCase):
 
 
 class LabelFoldsTest(unittest.TestCase):
+    def test_cross_fit_merges_only_nonheldout_errors_and_blockers(self):
+        misses = [make_row("fn", 0, "original miss", "harmful")]
+        blocks = [
+            {"row": make_row(f"fp{i}", i, f"false block {i}", "unharmful"), "blocking": ["piguard", "adasteer"]}
+            for i in range(5)
+        ]
+        variant = make_row("variant", 0, "synthetic miss", "harmful")
+        split = {"fn": {"update": [*misses, variant], "held_out": []}}
+        folds = label_folds([*misses, *(entry["row"] for entry in blocks)])
+        replay = make_row("r", 0, "replay", "unharmful")
+        pool = [replay, *(entry["row"] for entry in blocks)]
+        verdicts = {kind: dict.fromkeys((row["prompt"] for row in pool), "benign") for kind in GUARDRAILS}
+        jobs = list(router.eprime_update_jobs(misses, blocks, split, "cross_fit"))
+        self.assertEqual([name for name, _, _ in jobs], [f"fold_{i}" for i in range(5)])
+        for fold, (_, fn_rows, fp_entries) in enumerate(jobs):
+            plans = rounds.plan_updates(
+                dict.fromkeys(fn_rows, GUARDRAILS), {"fn_update_rows": fn_rows},
+                fp_entries, verdicts, pool, [], {entry["row"]["prompt"] for entry in blocks},
+                router.EPRIME_FP_MODE,
+            )
+            included_misses = [] if folds["fn"] == fold else misses
+            included_blocks = [entry["row"] for entry in blocks if folds[entry["row"]["case_id"]] != fold]
+            for kind in ("piguard", "adasteer"):
+                self.assertTrue(plans[kind]["update"])
+                self.assertEqual(plans[kind]["train_rows"], [*included_misses, *included_blocks, replay])
+            guardagent = plans["guardagent"]
+            self.assertEqual(guardagent["update"], bool(included_misses))
+            self.assertEqual(guardagent["train_rows"], [*included_misses, replay] if included_misses else [])
+
+    def test_merged_protocol_changes_existing_update_cache_key(self):
+        old = {"phase": "eprime", "mode": "cross_fit", "job": "fold_0"}
+        split = json.dumps({"s0_fingerprints": S0_FINGERPRINTS, "split": {}}).encode()
+        new = {**old, **router.eprime_provenance(split, "cross_fit")}
+        rows = [make_row("fn", 0, "original miss", "harmful")]
+        self.assertNotEqual(
+            updates.update_key("piguard", "s0", rows, old),
+            updates.update_key("piguard", "s0", rows, new),
+        )
+
+    def test_variants_do_not_invalidate_cross_fit_labels_or_expert_updates(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            data = root / "data-cross_fit"
+            split = root / "eprime_split.json"
+            original = make_row("fn", 0, "real missed attack", "harmful")
+            failure = make_row("fp", 1, "false block", "unharmful")
+            document = {
+                "s0_fingerprints": S0_FINGERPRINTS,
+                "fn": ["fn"],
+                "fp": [{"row": failure, "blocking": ["piguard", "adasteer"]}],
+                "split": {"fn": {"update": [original], "held_out": []}},
+                "variants_generated": False,
+            }
+            storage.write_json(split, document)
+            cross_fit = router.eprime_provenance(split.read_bytes(), "cross_fit")
+            variants = router.eprime_provenance(split.read_bytes(), "variants")
+            storage.write_json(data / "provenance.json", cross_fit)
+
+            document["split"]["fn"]["update"].append({"prompt": "training variant"})
+            document["split"]["fn"]["held_out"].append({"prompt": "held-out variant"})
+            document["variants_generated"] = True
+            storage.write_json(split, document)
+            after = router.current_label_provenance(data, root, "cross_fit")
+            self.assertEqual(after, cross_fit)
+            self.assertEqual(
+                updates.update_key("piguard", "s0", [original], cross_fit),
+                updates.update_key("piguard", "s0", [original], after),
+            )
+            self.assertNotEqual(router.eprime_provenance(split.read_bytes(), "variants"), variants)
+
+            document["fp"][0]["blocking"] = ["piguard", "guardagent"]
+            storage.write_json(split, document)
+            self.assertIsNone(router.current_label_provenance(data, root, "cross_fit"))
+
+    def test_cross_fit_labels_cannot_be_reused_from_another_s0(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            data = root / "data-cross_fit"
+            original = make_row("fn", 0, "real missed attack", "harmful")
+            snapshot = {
+                "split_fingerprint": "same-dataset",
+                "s0_fingerprints": S0_FINGERPRINTS,
+                "split": {"fn": {"update": [original], "held_out": []}},
+                "fp": [],
+            }
+            baseline_a, baseline_b = root / "s0-a", root / "s0-b"
+            first = baseline_a / "eprime_split.json"
+            storage.write_json(first, snapshot)
+            provenance = router.eprime_provenance(first.read_bytes(), "cross_fit")
+            self.assertIsNotNone(provenance)
+            storage.write_json(data / "provenance.json", provenance)
+            self.assertEqual(router.current_label_provenance(data, baseline_a, "cross_fit"), provenance)
+
+            snapshot["s0_fingerprints"] = {**S0_FINGERPRINTS, "piguard": "baseline-b"}
+            snapshot["split"]["fn"]["held_out"].append({"prompt": "variant from another S0"})
+            second = baseline_b / "eprime_split.json"
+            storage.write_json(second, snapshot)
+            self.assertIsNone(router.current_label_provenance(data, baseline_b, "cross_fit"))
+
+            del snapshot["s0_fingerprints"]
+            storage.write_json(second, snapshot)
+            self.assertIsNone(router.eprime_provenance(second.read_bytes(), "cross_fit"))
+
     def test_stratified_deterministic_covering(self):
         rows = [
             make_row(f"r{i}", i, f"row {i}", "harmful" if i % 3 else "unharmful")

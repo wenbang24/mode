@@ -116,6 +116,7 @@ class FinishStepTest(unittest.TestCase):
                 mode_verdicts=SimpleNamespace(VerdictStore=lambda path: path),
                 router_dir_control=SimpleNamespace(value=workspace / "artifacts/mode/router/majority"),
                 s0={},
+                splits={"manifest": {"fingerprint": "split-a"}},
             )
             root, output = paths["root"], paths["router_dir"]
             for name in ("piguard_cache/bundle.json", "updates/piguard/fold/version/best_model.pth"):
