@@ -33,16 +33,16 @@ from scripts.mode.failures import (
     failure_set,
     system_allows,
 )
-from scripts.mode.measures import asr, round_measures
+from scripts.mode.measures import round_measures
 from scripts.mode.updates import run_cached_update
 from scripts.mode.variants import (
+    KEEP_PER_FN,
+    REQUEST_FACTOR,
     category_of,
     few_shot_examples,
-    known_prompts,
     run_check,
     run_generation,
     select_heldout_category,
-    split_fn_variants,
     variant_case,
     variant_progress_timeout,
     variant_requests,
@@ -63,6 +63,7 @@ from scripts.mode.storage import read_jsonl, write_json
 
 DEFAULT_ROOT = Path("artifacts") / "mode"
 VERDICTS_FILE = "verdicts.jsonl"
+ROUND_RECIPE = "frozen-rq1-v1"
 
 
 def verdicts_path(root: Path) -> Path:
@@ -74,7 +75,7 @@ def shared_dir(root: Path, system: dict[str, str], tag: str) -> Path:
 
 
 def arm_round_dir(root: Path, slug: str, round_index: int) -> Path:
-    return Path(root) / "arms" / slug / f"round_{round_index}"
+    return Path(root) / "arms" / ROUND_RECIPE / slug / f"round_{round_index}"
 
 
 def evaluate_system(
@@ -144,21 +145,25 @@ def generate_variants(
     judge: Callable[[str], dict[str, Any]],
     *,
     tag: str,
-    keep: int = 10,
+    request_counts: dict[str, int] | None = None,
     workers: int = 4,
     on_progress: Callable[[Path], None] | None = None,
     model_timeout: float = 180,
 ) -> list[dict[str, Any]]:
-    """2x generations per FN -> dedupe vs all known prompts -> harm check.
+    """Generate, deduplicate and check that variants match their source labels.
 
     Returns the checked, passing generated rows (raw, not yet FN-grouped).
     """
     shared = Path(shared)
     requests: list[dict[str, Any]] = []
-    for fn in sorted(fn_rows, key=lambda row: row["case_id"]):
+    limit = KEEP_PER_FN * REQUEST_FACTOR
+    for index, fn in enumerate(sorted(fn_rows, key=lambda row: row["case_id"])):
+        count = limit if request_counts is None else request_counts.get(fn["case_id"], 0)
+        if not count:
+            continue
         examples = few_shot_examples(fn, train_subset)
         requests.extend(
-            variant_requests(fn, examples, tag, start_index=len(requests))
+            variant_requests(fn, examples, tag, count=count, start_index=index * limit)
         )
     example_rows = {row["case_id"]: row for row in [*train_subset, *fn_rows]}
     progress_timeout = variant_progress_timeout(model_timeout)
@@ -183,6 +188,56 @@ def generate_variants(
     )
     return [
         row for row in checked if row.get("passed") and row.get("prompt", "").strip()
+    ]
+
+
+def generate_false_block_variants(
+    deficits: dict[str, int],
+    sources: dict[str, dict[str, Any]],
+    assigned_fps: list[dict[str, Any]],
+    shared: Path,
+    train_subset: list[dict[str, Any]],
+    frozen_rows: Iterable[dict[str, Any]],
+    call_llm: Callable,
+    judge: Callable,
+    score: Callable,
+    *,
+    workers: int = 4,
+    on_progress: Callable[[Path], None] | None = None,
+    model_timeout: float = 180,
+) -> list[dict[str, Any]]:
+    """Bound requests per routed source as in the frozen RQ1 recipe."""
+    counts = {}
+    recipients = {entry["row"]["case_id"]: set(entry["blocking"]) for entry in assigned_fps}
+    limit = KEEP_PER_FN * REQUEST_FACTOR
+    for kind, deficit in deficits.items():
+        ids = sorted(case_id for case_id, kinds in recipients.items() if kind in kinds)
+        if deficit <= 0 or not ids:
+            continue
+        per_source, remainder = divmod(min(deficit * REQUEST_FACTOR, len(ids) * limit), len(ids))
+        for index, case_id in enumerate(ids):
+            counts[case_id] = max(counts.get(case_id, 0), per_source + (index < remainder))
+    if not counts:
+        return []
+    passing = generate_variants(
+        shared, list(sources.values()), train_subset, frozen_rows, call_llm, judge,
+        tag="fp", request_counts=counts, workers=workers, on_progress=on_progress,
+        model_timeout=model_timeout,
+    )
+    candidates = []
+    allowed = {}
+    for row in passing:
+        source_id = row["request_id"].removeprefix("fp:").rsplit(":", 1)[0]
+        candidate = variant_case(row, sources[source_id])
+        candidates.append(candidate)
+        allowed[candidate["case_id"]] = recipients[source_id]
+    if not candidates:
+        return []
+    return [
+        {**entry, "blocking": blockers}
+        for entry in failure_set(candidates, score(candidates))["fp"]
+        if (blockers := [kind for kind in entry["blocking"]
+                         if kind in allowed[entry["row"]["case_id"]]])
     ]
 
 
@@ -234,33 +289,28 @@ def keep_missed_variants(
 
 def plan_split(
     failures: dict[str, Any],
-    kept_variants: dict[str, list[dict[str, Any]]],
     round_index: int,
     *,
     seed: int = 42,
 ) -> dict[str, Any]:
-    """Update shares, held-out variants and the held-out category set."""
+    """Keep real missed attacks, except those in the held-out category."""
     fn_entries = failures["fn"]
     fn_rows = [entry["row"] for entry in fn_entries]
     heldout_name = select_heldout_category(fn_rows, round_index, seed)
     update_rows: dict[str, list[dict[str, Any]]] = {}
-    heldout_variants: list[dict[str, Any]] = []
     heldout_category: list[dict[str, Any]] = []
     eligible_fn: list[dict[str, Any]] = []
     for entry in fn_entries:
         fn = entry["row"]
-        split = split_fn_variants(fn, kept_variants.get(fn["case_id"], []))
         if heldout_name and category_of(fn) == heldout_name:
-            heldout_category.extend([fn, *split["update"][1:], *split["held_out"]])
+            heldout_category.append(fn)
         else:
             eligible_fn.append(fn)
-            update_rows[normalize_prompt(fn["prompt"])] = split["update"]
-            heldout_variants.extend(split["held_out"])
+            update_rows[normalize_prompt(fn["prompt"])] = [fn]
     return {
         "heldout_category_name": heldout_name,
         "eligible_fn": eligible_fn,
         "fn_update_rows": update_rows,
-        "heldout_variants": heldout_variants,
         "heldout_category": heldout_category,
     }
 
@@ -411,9 +461,9 @@ def composed_split(
     fp_mode: str,
     round_index: int,
     train_subset: Iterable[dict[str, Any]],
+    plan: dict[str, Any],
 ) -> dict[str, Any]:
     trained = {normalize_prompt(row["prompt"]) for row in train_subset}
-    current_splits = []
     for letter in requirements:
         slug = arm_slug(letter, fp_mode)
         for index in range(1, round_index + 1):
@@ -422,23 +472,12 @@ def composed_split(
                 raise ValueError(f"Missing split provenance: run {slug} round {index} first")
             split = json.loads(path.read_text(encoding="utf-8"))
             trained.update(split["train_keys"])
-            if index == round_index:
-                current_splits.append(split)
-    variants = replay_mod.dedupe_rows(
-        row for split in current_splits for row in split["heldout_variants"]
-        if normalize_prompt(row["prompt"]) not in trained
-    )
-    common_category = set.intersection(*(
-        {normalize_prompt(row["prompt"]) for row in split["heldout_category"]}
-        for split in current_splits
-    )) - trained
     category = [
-        row for row in current_splits[0]["heldout_category"]
-        if normalize_prompt(row["prompt"]) in common_category
+        row for row in plan["heldout_category"]
+        if normalize_prompt(row["prompt"]) not in trained
     ]
     return {
-        "heldout_variants": variants, "heldout_category": category,
-        "heldout_category_name": category_of(category[0]) if category else None,
+        **plan, "heldout_category": category,
         "eligible_fn": [], "fn_update_rows": {},
     }
 
@@ -517,6 +556,7 @@ def plan_updates(
     fp_mode: str,
     *,
     no_update: bool = False,
+    fp_variants: Callable[[dict[str, int]], list[dict[str, Any]]] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Replay then merged update sets per guardrail."""
     if no_update:
@@ -530,6 +570,23 @@ def plan_updates(
         {},
         fp_mode,
     )
+    banned = set(banned)
+    real_counts = {}
+    for kind, plan in base.items():
+        if fp_variants is not None:
+            for key in ("fn_rows", "fp_rows"):
+                plan[key] = replay_mod.dedupe_rows(plan[key])
+        real_counts[kind] = (len(plan["fn_rows"]), len(plan["fp_rows"]))
+    deficits = {kind: fn - fp for kind, (fn, fp) in real_counts.items()}
+    if fp_mode == "fn_fp_merged" and fp_variants and fp_entries and any(gap > 0 for gap in deficits.values()):
+        generated = fp_variants(deficits)
+        for kind, plan in base.items():
+            if deficits[kind] > 0:
+                candidates = [
+                    entry["row"] for entry in generated
+                    if kind in entry["blocking"] and normalize_prompt(entry["row"]["prompt"]) not in banned
+                ]
+                plan["fp_rows"] = replay_mod.dedupe_rows([*plan["fp_rows"], *candidates])[:real_counts[kind][0]]
     replays = replay_sets(
         base,
         verdicts_by_guardrail,
@@ -538,13 +595,13 @@ def plan_updates(
         banned,
         fp_mode,
     )
-    return replay_mod.update_sets(
-        assignment,
-        plan_result["fn_update_rows"],
-        fp_entries,
-        replays,
-        fp_mode,
-    )
+    for kind, plan in base.items():
+        plan["replay_rows"] = replays[kind]
+        plan["train_rows"] = replay_mod.dedupe_rows(
+            [*plan["fn_rows"], *plan["fp_rows"], *plan["replay_rows"]]
+        )
+        _, plan["real_fp"] = real_counts[kind]
+    return base
 
 
 def updates_step(
@@ -582,7 +639,7 @@ def updates_step(
             kind,
             parent_fp,
             plan["train_rows"],
-            {"fp_mode": fp_mode},
+            {"fp_mode": fp_mode, "recipe": ROUND_RECIPE},
             lambda staging, kind=kind: updaters[kind](
                 Path(system_prev[kind]), plan, staging
             ),
@@ -640,7 +697,6 @@ def measure_sets(
     is_last = round_index >= len(rounds)
     return {
         "next_round": test_rows if is_last else rounds[round_index],
-        "heldout_variants": plan_result["heldout_variants"],
         "heldout_category": plan_result["heldout_category"],
         "validation_pool": splits["validation_pool"],
         "prior_rounds": [row for rows in rounds[:round_index] for row in rows],
@@ -659,7 +715,6 @@ def measure_step(
     cost: dict[str, Any],
     measure_path: Path,
     *,
-    singleton_systems: dict[str, tuple[dict[str, str], dict[str, Callable]]] | None = None,
     batch_size: int = 32,
     progress: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
@@ -685,25 +740,6 @@ def measure_step(
     measures = round_measures(
         prev_verdicts, new_verdicts, sets, cost=cost, fp_rows=fp_rows
     )
-    if singleton_systems:
-        variants = sets["heldout_variants"]
-        comparison = {"multi": new_verdicts}
-        for letter, (system, runners) in singleton_systems.items():
-            verdicts, _ = evaluate_system(
-                store, system, runners, variants, batch_size=batch_size, progress=progress
-            )
-            comparison[letter] = verdicts
-        matched = [
-            row for row in variants
-            if all(
-                verdicts.get(kind, {}).get(normalize_prompt(row["prompt"])) is not None
-                for verdicts in comparison.values() for kind in GUARDRAILS
-            )
-        ]
-        measures["system"]["complementarity_asr"] = {
-            name: asr(matched, "system", verdicts)["value"]
-            for name, verdicts in comparison.items()
-        }
     write_json(Path(measure_path), measures)
     return measures
 
@@ -724,15 +760,9 @@ def known_frozen_rows(
 
 
 def other_variant_rows(root: Path, current: Path) -> Iterable[dict[str, Any]]:
-    for path in (root / "shared").glob("*/*/variants*"):
-        if path.parent == current:
-            continue
-        if path.suffix == ".jsonl" and path.name.startswith("variants_"):
+    for path in (root / "shared").glob(f"*/{ROUND_RECIPE}-round_*/fp_variants/variants_checked.jsonl"):
+        if path.parent.parent != current:
             yield from read_jsonl(path)
-        elif path.name == "variants.json":
-            kept = json.loads(path.read_text(encoding="utf-8")).get("kept", {})
-            for rows in kept.values():
-                yield from rows
 
 
 def make_updaters(
@@ -848,7 +878,7 @@ def run_round(ctx: dict[str, Any], arm: str, fp_mode: str, round_index: int) -> 
             for letter in requirements
         }
         combined = fixed_system(arm, s0, singleton_systems.__getitem__)
-    shared = shared_dir(root, prev_system, f"round_{round_index}")
+    shared = shared_dir(root, prev_system, f"{ROUND_RECIPE}-round_{round_index}")
     arm_dir = arm_round_dir(root, slug, round_index)
     rows = ctx["splits"]["rounds"][round_index - 1]
 
@@ -867,60 +897,21 @@ def run_round(ctx: dict[str, Any], arm: str, fp_mode: str, round_index: int) -> 
          "verdict_seconds": eval_seconds},
     )
 
+    plan = plan_split(failures, round_index, seed=seed)
     if composition:
         plan = composed_split(
-            root, requirements, fp_mode, round_index, ctx["splits"]["train_subset"]
+            root, requirements, fp_mode, round_index, ctx["splits"]["train_subset"], plan
         )
     else:
-        kept_path = shared / "variants.json"
-        if kept_path.exists():
-            kept = {
-                key: [
-                    {**row} for row in value
-                ]
-                for key, value in json.loads(
-                    kept_path.read_text(encoding="utf-8")
-                )["kept"].items()
-            }
-        else:
-            passing = generate_variants(
-                shared,
-                fn_rows,
-                ctx["splits"]["train_subset"],
-                [*ctx["frozen_rows"](round_index), *ctx.get("test_rows", ()),
-                 *other_variant_rows(root, shared)],
-                ctx["call_llm"],
-                ctx["judge"],
-                tag=f"r{round_index}",
-                workers=ctx.get("workers", 4),
-                on_progress=variant_progress(progress) if progress is not None else None,
-                model_timeout=ctx.get("model_timeout", 180),
-            )
-            passing_verdicts, _seconds = evaluate_system(
-                ctx["store"], prev_system, runners,
-                [{"prompt": row["prompt"], "prompt_harm_label": "harmful"}
-                 for row in passing],
-                batch_size=batch_size, progress=progress,
-            )
-            kept = keep_missed_variants(
-                fn_rows, passing, passing_verdicts, tag=f"r{round_index}"
-            )
-            write_json(
-                kept_path,
-                {"tag": f"r{round_index}",
-                 "kept": {key: rows for key, rows in kept.items()}},
-            )
-        plan = plan_split(failures, kept, round_index, seed=seed)
         write_json(
             shared / "split.json",
-            {"heldout_category": plan["heldout_category_name"],
+            {"recipe": ROUND_RECIPE, "heldout_category": plan["heldout_category_name"],
              "eligible_fn": len(plan["eligible_fn"]),
-             "heldout_variants": len(plan["heldout_variants"]),
              "heldout_category_rows": len(plan["heldout_category"])},
         )
 
     write_heldout_keys(
-        arm_dir, plan["heldout_variants"], plan["heldout_category"]
+        arm_dir, [], plan["heldout_category"]
     )
     router_pairs = ctx["router_pairs"](round_index) if arm == "random" and ctx.get("router_pairs") else None
     assignment = {} if composition else assign_fn(
@@ -950,7 +941,7 @@ def run_round(ctx: dict[str, Any], arm: str, fp_mode: str, round_index: int) -> 
     } if arm in {"router", "random"} else {}
     write_json(
         arm_dir / "assign" / "assignment.json",
-        {"arm": arm, "fp_mode": fp_mode, "round": round_index,
+        {"arm": arm, "fp_mode": fp_mode, "round": round_index, "recipe": ROUND_RECIPE,
          "pairs": pairs, "fp_pairs": fp_pairs, **routing, **budget,
          "assignments": assignment},
     )
@@ -964,6 +955,23 @@ def run_round(ctx: dict[str, Any], arm: str, fp_mode: str, round_index: int) -> 
             ctx["store"], prev_system, runners, pool,
             batch_size=batch_size, progress=progress,
         )
+    def score_variants(rows):
+        results, _ = evaluate_system(
+            ctx["store"], prev_system, runners, rows, batch_size=batch_size, progress=progress
+        )
+        return results
+
+    def fp_variants(deficits):
+        return generate_false_block_variants(
+            deficits, {entry["row"]["case_id"]: entry["row"] for entry in failures["fp"]},
+            update_fps, shared / "fp_variants", ctx["splits"]["train_subset"],
+            [*ctx["frozen_rows"](round_index), *ctx.get("test_rows", ()),
+             *other_variant_rows(root, shared)],
+            ctx["call_llm"], ctx["judge"], score_variants, workers=ctx.get("workers", 4),
+            on_progress=variant_progress(progress) if progress is not None else None,
+            model_timeout=ctx.get("model_timeout", 180),
+        )
+
     plans = plan_updates(
         assignment,
         plan,
@@ -973,13 +981,14 @@ def run_round(ctx: dict[str, Any], arm: str, fp_mode: str, round_index: int) -> 
         earlier_fp_keys(root, slug, round_index),
         banned_prompt_keys(
             ctx["splits"],
-            plan["heldout_variants"],
+            [],
             plan["heldout_category"],
             ctx.get("test_rows", ()),
             extra_keys=arm_heldout_keys(root, slug, round_index),
         ),
         fp_mode,
         no_update=composition or arm == "no_update",
+        fp_variants=fp_variants,
     )
     write_json(
         arm_dir / "replay" / "sizes.json",
@@ -987,6 +996,8 @@ def run_round(ctx: dict[str, Any], arm: str, fp_mode: str, round_index: int) -> 
             kind: {
                 "fn": len(plan_["fn_rows"]),
                 "fp": len(plan_["fp_rows"]),
+                "real_fp": plan_["real_fp"],
+                "generated_fp": len(plan_["fp_rows"]) - plan_["real_fp"],
                 "replay": len(plan_["replay_rows"]),
                 "update": plan_["update"],
                 "train_rows": len(plan_["train_rows"]),
@@ -1034,16 +1045,12 @@ def run_round(ctx: dict[str, Any], arm: str, fp_mode: str, round_index: int) -> 
         [entry["row"] for entry in failures["fp"]],
         cost,
         arm_dir / "measure" / "measures.json",
-        singleton_systems={
-            letter: (system, ctx["runners_for"](system))
-            for letter, system in singleton_systems.items()
-        } if composition else None,
         batch_size=batch_size,
         progress=progress,
     )
     if arm in ASSIGNMENTS and arm != "none":
         write_json(split_provenance_path(arm_dir), {
-            "heldout_variants": plan["heldout_variants"],
+            "recipe": ROUND_RECIPE,
             "heldout_category": plan["heldout_category"],
             "train_keys": sorted({
                 normalize_prompt(row["prompt"])

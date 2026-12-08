@@ -74,6 +74,7 @@ class RoundMeasuresTest(unittest.TestCase):
         system = self.measures["system"]
         self.assertEqual(system["asr_next"]["value"], 1.0)
         self.assertEqual(system["fp_rate_next"]["value"], 0.0)
+        self.assertEqual(system["accuracy_next"], {"value": 0.5, "n": 2, "correct": 1})
 
     def test_held_out_asr(self):
         system = self.measures["system"]

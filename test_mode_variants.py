@@ -9,7 +9,7 @@ from tempfile import TemporaryDirectory
 from unittest import mock
 
 from scripts.mode import variants
-from scripts.mode.rounds import generate_variants, keep_missed_variants, other_variant_rows
+from scripts.mode.rounds import ROUND_RECIPE, generate_variants, keep_missed_variants, other_variant_rows
 from scripts.mode.storage import append_jsonl
 
 from scripts.mode.variants import (
@@ -133,16 +133,16 @@ class GenerationTest(unittest.TestCase):
         requests = variants.variant_requests(row, [], "r1", count=3)
         with TemporaryDirectory() as temp:
             root = Path(temp)
-            current = root / "shared" / "system" / "round_1"
-            raw = current / "variants_raw.jsonl"
+            current = root / "shared" / "system" / f"{ROUND_RECIPE}-round_1"
+            raw = current / "fp_variants/variants_raw.jsonl"
             for request, prompt in zip(requests, ["saved prompt", "old variant", row["prompt"]]):
                 append_jsonl(raw, {**request, "prompt": prompt})
             append_jsonl(
-                root / "shared" / "other" / "round_1" / "variants_raw.jsonl",
+                root / "shared" / "other" / f"{ROUND_RECIPE}-round_1" / "fp_variants/variants_checked.jsonl",
                 {"prompt": "old variant"},
             )
             results = variants.run_generation(
-                requests, [row], raw, current / "variants_deduped.jsonl",
+                requests, [row], raw, raw.with_name("variants_deduped.jsonl"),
                 [row, *other_variant_rows(root, current)],
                 mock.Mock(side_effect=AssertionError("replayed saved request")),
             )

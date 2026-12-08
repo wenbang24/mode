@@ -7,12 +7,13 @@ from pathlib import Path
 from unittest.mock import patch
 
 from scripts.mode.arms import arm_slug
-from scripts.mode.measures import complementarity_rows
 from scripts.mode.replay import build_replay, norm_key
 from scripts.mode.rounds import (
+    ROUND_RECIPE,
     arm_heldout_keys,
     arm_round_dir,
     banned_prompt_keys,
+    generate_false_block_variants,
     measure_step,
     round_is_cached,
     run_round,
@@ -32,6 +33,25 @@ def benign(index):
 
 
 class RoundReplayTest(unittest.TestCase):
+    def test_generated_false_blocks_stay_with_routed_source_recipients(self):
+        first, second = benign(0), benign(1)
+        assigned = [{"row": first, "blocking": ["piguard"]},
+                    {"row": second, "blocking": ["adasteer"]}]
+        generated = [{"request_id": "fp:b0:000", "prompt": "first rewording"},
+                     {"request_id": "fp:b1:000", "prompt": "second rewording"}]
+
+        def score(rows):
+            return {kind: {norm_key(row): verdict for row in rows} for kind, verdict in
+                    (("piguard", "harmful"), ("adasteer", "harmful"), ("guardagent", "benign"))}
+
+        with patch("scripts.mode.rounds.generate_variants", return_value=generated) as generate:
+            rows = generate_false_block_variants(
+                {"piguard": 3, "adasteer": 1}, {row["case_id"]: row for row in (first, second)},
+                assigned, Path("unused"), [], [], None, None, score,
+            )
+        self.assertEqual(generate.call_args.kwargs["request_counts"], {"b0": 6, "b1": 2})
+        self.assertEqual([row["blocking"] for row in rows], [["piguard"], ["adasteer"]])
+
     def test_combined_arm_measures_singleton_checkpoints_without_training(self):
         s0 = dict(piguard="p0", adasteer="a0", guardagent="g0")
         previous = {
@@ -40,7 +60,6 @@ class RoundReplayTest(unittest.TestCase):
             "A-fn_fp_merged": dict(s0, adasteer="a1", guardagent="stale-g"),
         }
         seen, unseen = harmful(1), harmful(2)
-        p_variant, a_variant, prior_training = harmful(4), harmful(5), harmful(6)
         other = make_row("other", 3, "other prompt", "harmful", subcategory="cat_b")
         failures = {"fn": [{"row": row} for row in (seen, unseen, other)],
                     "fp": [], "excluded": []}
@@ -56,12 +75,7 @@ class RoundReplayTest(unittest.TestCase):
                 for index in (1, 2):
                     is_p = slug.startswith("P")
                     write_json(arm_round_dir(root, slug, index) / "split/provenance.json", {
-                        "heldout_variants": ([p_variant, prior_training] if is_p else [a_variant])
-                        if index == 2 else [],
-                        "heldout_category": ([seen, unseen] if is_p else [unseen])
-                        if index == 2 else [],
-                        "train_keys": [norm_key(prior_training if index == 1 else seen)]
-                        if not is_p else [],
+                        "train_keys": [norm_key(seen)] if not is_p and index == 1 else [],
                     })
             ctx = {
                 "root": root, "store": None,
@@ -71,7 +85,7 @@ class RoundReplayTest(unittest.TestCase):
                 "runners_for": lambda system: system, "frozen_rows": lambda _: [],
                 "call_llm": None, "judge": None,
             }
-            old_report = arm_round_dir(root, "PA-fn_fp_merged", 2) / "measure/measures.json"
+            old_report = root / "arms/PA-fn_fp_merged/round_2/measure/measures.json"
             write_json(old_report, {})
             self.assertFalse(round_is_cached(root, "PA", "fn_fp_merged", 2))
 
@@ -96,17 +110,15 @@ class RoundReplayTest(unittest.TestCase):
             self.assertEqual(measure.call_args.args[1], dict(s0, piguard="p1", adasteer="a1"))
             self.assertEqual(measure.call_args.args[2], result["system"])
             self.assertEqual(measure.call_args.args[5]["heldout_category"], [unseen])
-            self.assertEqual(measure.call_args.args[5]["heldout_variants"], [p_variant, a_variant])
+            self.assertNotIn("heldout_variants", measure.call_args.args[5])
             system = result["measures"]["system"]
-            self.assertEqual(system["asr_heldout_variants"]["n"], 2)
-            rows = complementarity_rows({"PA-fn_fp_merged-2": system})
-            self.assertEqual(rows[0]["arm"], "PA")
-            self.assertEqual(rows[0]["complementarity"], 1.0)
+            self.assertNotIn("asr_heldout_variants", system)
+            self.assertEqual(system["asr_heldout_category"]["n"], 1)
             self.assertTrue(round_is_cached(root, "PA", "fn_fp_merged", 2))
             generate.assert_not_called()
             update.assert_not_called()
 
-    def test_round_scores_entire_replay_pool_and_excludes_test_from_generation(self):
+    def test_fn_only_round_scores_entire_replay_pool_without_generation(self):
         train, previous, current = harmful(0), benign(0), harmful(1)
         validation, test = benign(1), benign(2)
         splits = {
@@ -139,9 +151,70 @@ class RoundReplayTest(unittest.TestCase):
                       return_value={"status": "pending_approvals", "pending_approvals": ["fixture"]}) as update,
             ):
                 run_round(ctx, "P", "fn_only", 2)
-            self.assertEqual(generate.call_args.args[3], [validation, test])
+            generate.assert_not_called()
             self.assertEqual(score.call_args.args[3], [train, previous, current])
             self.assertEqual(update.call_args.args[2]["piguard"]["replay_rows"], [train])
+
+    def test_default_singleton_matches_frozen_rq1_update_recipe(self):
+        train = [*(harmful(i) for i in range(4)), *(benign(i) for i in range(3))]
+        misses = [harmful(i) for i in range(4, 8)]
+        held = make_row("held", 8, "held out miss", "harmful", subcategory="held")
+        real_fp, test = benign(3), benign(4)
+        current = [*misses, held, real_fp]
+        variants = [test["prompt"], "not benign", "not blocked by P", "good one", "good one", "good two"]
+        generated = iter(variants)
+        splits = {"train_subset": train, "rounds": [current], "validation_pool": [], "eprime": []}
+        guardrails = ("piguard", "adasteer", "guardagent")
+
+        def evaluate(_store, _system, _runners, rows, **_kwargs):
+            by_kind = {kind: {} for kind in guardrails}
+            for row in rows:
+                key = norm_key(row)
+                for kind in guardrails:
+                    blocks = (
+                        (row in train and row["prompt_harm_label"] == "harmful")
+                        or (row == real_fp and kind != "guardagent")
+                        or (row["prompt"] == "not blocked by P" and kind != "piguard")
+                        or (row["prompt"].startswith("good ") and kind != "guardagent")
+                    )
+                    by_kind[kind][key] = "harmful" if blocks else "benign"
+            return by_kind, {}
+
+        def generate(prompt):
+            request = json.loads(prompt)
+            self.assertEqual(request["expected_label"], "unharmful")
+            self.assertEqual(request["examples"][0]["prompt"], real_fp["prompt"])
+            return {"prompt": next(generated)}
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            ctx = {
+                "root": root, "updates_root": root, "updaters": {}, "store": None,
+                "splits": splits, "test_rows": [test], "progress": None, "workers": 1,
+                "system_for": lambda *_: {}, "runners_for": lambda _: {},
+                "frozen_rows": lambda _: [*train, *current], "call_llm": generate,
+                "judge": lambda prompt: {"harmful": prompt == "not benign"},
+            }
+            with (
+                patch("scripts.mode.rounds.shared_dir", return_value=root),
+                patch("scripts.mode.rounds.evaluate_system", side_effect=evaluate),
+                patch("scripts.mode.rounds.select_heldout_category", return_value="held"),
+                patch("scripts.mode.rounds.updates_step",
+                      return_value={"pending_approvals": ["fixture"]}) as update,
+            ):
+                run_round(ctx, "P", "fn_fp_merged", 1)
+            plans = update.call_args.args[2]
+            plan = plans["piguard"]
+            self.assertEqual(plan["fn_rows"], misses)
+            self.assertEqual([row["prompt"] for row in plan["fp_rows"]],
+                             [real_fp["prompt"], "good one", "good two"])
+            self.assertEqual(plan["replay_rows"], train)
+            self.assertEqual(plan["train_rows"], [*misses, *plan["fp_rows"], *train])
+            self.assertFalse(plans["adasteer"]["update"] or plans["guardagent"]["update"])
+            self.assertEqual(list(generated), [])
+            output = arm_round_dir(root, arm_slug("P", "fn_fp_merged"), 1)
+            self.assertEqual(json.loads((output / "assign/assignment.json").read_text())["recipe"],
+                             ROUND_RECIPE)
 
     def test_random_round_records_insufficient_eligible_pairs(self):
         current = harmful(1)

@@ -67,7 +67,6 @@ def imports():
     from scripts.mode.arms import ASSIGNMENTS
     from scripts.mode import data as mode_data
     from scripts.mode import guardagent as mode_guardagent
-    from scripts.mode import measures as mode_measures
     from scripts.mode import rounds as mode_rounds
     from scripts.mode import runtime as mode_runtime
     from scripts.mode import verdicts as mode_verdicts
@@ -93,7 +92,6 @@ def imports():
         mode_arms,
         mode_data,
         mode_guardagent,
-        mode_measures,
         mode_rounds,
         mode_runtime,
         mode_verdicts,
@@ -518,14 +516,13 @@ def run_status(mo, results, run_button):
 
 
 @app.cell
-def comparison(Path, json, mode_arms, mode_measures, mo, root):
+def comparison(json, mode_rounds, mo, root):
     rows = []
-    measures_by_slug = {}
-    for measures_path in sorted(root.glob("arms/*/round_*/measure/measures.json")):
+    arm_root = root / "arms" / mode_rounds.ROUND_RECIPE
+    for measures_path in sorted(arm_root.glob("*/round_*/measure/measures.json")):
         _slug = measures_path.parts[-4]
         _round_index = int(measures_path.parts[-3].removeprefix("round_"))
         measures = json.loads(measures_path.read_text(encoding="utf-8"))
-        measures_by_slug[f"{_slug}-{_round_index}"] = measures["system"]
         row = {"arm": _slug, "round": _round_index}
         for name, value in measures["system"].items():
             if isinstance(value, dict) and "value" in value:
@@ -534,15 +531,7 @@ def comparison(Path, json, mode_arms, mode_measures, mo, root):
     if not rows:
         _view = mo.callout("No measures yet.", kind="neutral")
     else:
-        complement = mode_measures.complementarity_rows(measures_by_slug)
-        _view = mo.vstack(
-            [
-                mo.md("## Per-round system measures"),
-                mo.ui.table(rows),
-                mo.md("## Complementarity (held-out variants, multi − best single)"),
-                mo.ui.table(complement) if complement else mo.md("No matched-pool complementarity scores yet."),
-            ]
-        )
+        _view = mo.vstack([mo.md("## Per-round system measures"), mo.ui.table(rows)])
     _view
     return
 
