@@ -265,7 +265,10 @@ def run_generation(requests, rows, output_path, deduped_path, frozen_rows, call_
         }
 
     _save_results(pending, work, done, output_path, workers, on_progress, progress_timeout)
-    records = [done[request["request_id"]] for request in requests if request["request_id"] in done]
+    records = [
+        {**done[request["request_id"]], **request}
+        for request in requests if request["request_id"] in done
+    ]
     if records and all(row.get("generation_error") is not None for row in records):
         raise RuntimeError("All variant-generation requests failed; see saved request errors")
     selected, dropped = deduplicate_generated(records, frozen_rows)
