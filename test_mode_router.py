@@ -69,18 +69,26 @@ class RepairLabelsTest(unittest.TestCase):
             a_fp = make_row("a-fp", 1, "false block", "unharmful")
             b_fn = make_row("b-fn", 2, "label miss", "harmful")
             b_blocked = make_row("b-blocked", 3, "already blocked", "harmful")
-            a, b = [a_fn, a_fp], [b_fn, b_blocked]
+            b_fp = make_row("b-fp", 4, "label false block", "unharmful")
+            a, b = [a_fn, a_fp], [b_fn, b_blocked, b_fp]
             a_verdicts = {
                 kind: {"update miss": "benign", "false block": "benign" if kind == "guardagent" else "harmful"}
                 for kind in GUARDRAILS
             }
-            b_verdicts = {kind: {"label miss": "benign", "already blocked": "harmful"} for kind in GUARDRAILS}
+            b_verdicts = {
+                kind: {
+                    "label miss": "benign", "already blocked": "harmful",
+                    "label false block": "benign" if kind == "guardagent" else "harmful",
+                }
+                for kind in GUARDRAILS
+            }
             score = Mock(side_effect=[(a_verdicts, {}), (b_verdicts, {})])
             baseline = dict(zip(GUARDRAILS, ("piguard-a", "adasteer-a", "guardagent-a")))
             s0 = {kind: root / kind for kind in GUARDRAILS}
             store = Mock()
             store.verdicts.side_effect = lambda fingerprint, prompts: {
                 "label miss": "harmful" if fingerprint == "piguard-updated" else "benign",
+                "label false block": "benign" if fingerprint in {"piguard-updated", "guardagent-a"} else "harmful",
             }
             mode_verdicts = SimpleNamespace(
                 GUARDRAILS=GUARDRAILS, system_fingerprints=lambda _: baseline,
@@ -116,6 +124,7 @@ class RepairLabelsTest(unittest.TestCase):
             jobs = list(router.eprime_update_jobs([a_fn], profile["fp"], profile["split"], "single_split"))
             self.assertEqual(jobs, [("full", {"a-fn": [a_fn]}, profile["fp"])])
             self.assertEqual(profile["fp"][0]["blocking"], ["piguard", "adasteer"])
+            self.assertEqual([entry["row"] for entry in profile["label_fp"]], [b_fp])
             self.assertIsNone(router.eprime_provenance(snapshot, "cross_fit"))
             exclusion_hashes = values["single_split_exclusions"]()
             provenance = router.eprime_provenance(snapshot, "single_split", exclusion_hashes)
@@ -134,11 +143,18 @@ class RepairLabelsTest(unittest.TestCase):
             with patch.object(router, "write_training_data", return_value={}) as fit:
                 notebook.label_rows.run(**{key: values[key] for key in notebook.label_rows.refs if key in values})
             self.assertEqual(fit.call_args.args[1], [{
-                "case_id": "b-fn", "state": "label miss",
+                "case_id": "b-fn", "state": "label miss", "error_type": "fn",
+                "labels": {"piguard": 1, "adasteer": 0, "guardagent": 0},
+            }, {
+                "case_id": "b-fp", "state": "label false block", "error_type": "fp",
                 "labels": {"piguard": 1, "adasteer": 0, "guardagent": 0},
             }])
             storage.write_json(data_dir / "provenance.json", provenance)
             self.assertEqual(router.current_label_provenance(data_dir, root, "single_split", exclusion_hashes), provenance)
+            legacy = {key: value for key, value in provenance.items() if key != "router_schema_version"}
+            storage.write_json(data_dir / "provenance.json", legacy)
+            self.assertIsNone(router.current_label_provenance(data_dir, root, "single_split", exclusion_hashes))
+            storage.write_json(data_dir / "provenance.json", provenance)
             write_cases(test_path, [b_fn], expected_rows=None)
             with patch.object(router, "write_training_data") as fit:
                 notebook.label_rows.run(**{key: values[key] for key in notebook.label_rows.refs if key in values})
@@ -286,6 +302,12 @@ class RouterAssignmentTest(unittest.TestCase):
         probs = {"piguard": 0.2, "adasteer": 0.9, "guardagent": 0.3}
         self.assertEqual(router.assignment_from_probabilities(probs), ["adasteer", "guardagent"])
 
+    def test_false_block_assignments_use_only_blockers_and_majority_minimum(self):
+        probs = {"piguard": 0.8, "adasteer": 0.3, "guardagent": 0.4}
+        self.assertEqual(router.assignment_from_probabilities(probs, blockers=("adasteer", "guardagent")), ["guardagent"])
+        self.assertEqual(router_assignment(probs, blockers=GUARDRAILS), ["piguard", "guardagent"])
+        self.assertEqual(router_assignment(dict.fromkeys(GUARDRAILS, 0.5), blockers=GUARDRAILS), list(GUARDRAILS))
+
     def test_keeps_all_three_qualifying_scores(self):
         probs = dict.fromkeys(GUARDRAILS, 0.5)
         self.assertEqual(router_assignment(probs), list(GUARDRAILS))
@@ -426,6 +448,34 @@ class LabelFoldsTest(unittest.TestCase):
 
 
 class StratifiedHoldoutTest(unittest.TestCase):
+    def test_each_error_type_has_training_and_validation_rows(self):
+        rows = [
+            {"case_id": kind + str(index), "state": "example", "error_type": kind,
+             "labels": dict.fromkeys(GUARDRAILS, index)}
+            for kind in ("fn", "fp") for index in range(2)
+        ]
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            self.assertEqual(router.write_training_data(root, rows), {"train": 2, "validation": 2})
+            for split in ("train", "validation"):
+                self.assertCountEqual(
+                    [row["error_type"] for row in storage.read_jsonl(root / f"{split}.jsonl")],
+                    ["fn", "fp"],
+                )
+
+    def test_training_encoding_has_distinct_questions_for_each_error_type(self):
+        tokenizer = Mock()
+        tokenizer.apply_chat_template.side_effect = lambda messages, **kwargs: messages[1]["content"]
+        tokenizer.encode.side_effect = lambda value, **kwargs: list(map(ord, value))
+        rows = [
+            {"state": "same prompt", "error_type": kind, "labels": dict.fromkeys(GUARDRAILS, 0)}
+            for kind in ("fn", "fp")
+        ]
+        encoded = router.encode_rows(rows, tokenizer, 2048)
+        inputs = ["".join(map(chr, item["input_ids"])) for item in encoded]
+        self.assertIn("False allow:", inputs[0])
+        self.assertIn("False block:", inputs[1])
+
     def test_holdout_size_and_determinism(self):
         rows = [
             {

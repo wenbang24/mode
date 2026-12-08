@@ -65,7 +65,7 @@ def single_split_pools(
     source_rows: Iterable[dict[str, Any]],
     held_out: Iterable[dict[str, Any]],
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int]:
-    """Use E′ for updates and all eligible unused harmful rows for labeling."""
+    """Use E′ for updates and all eligible unused rows for labeling."""
     update_pool = splits["eprime"]
     reserved = [
         *splits["train_subset"], *splits["validation_pool"], *held_out,
@@ -99,10 +99,9 @@ def single_split_pools(
         row for row in eligible
         if row["case_id"] not in excluded_ids and normalize_prompt(row["prompt"]) not in excluded_keys
     ]
-    label_pool = [row for row in unused if row["prompt_harm_label"] == "harmful"]
-    if not update_pool or not label_pool:
-        raise ValueError("single-split labeling requires nonempty E′ and unused harmful Aegis prompts")
-    return update_pool, label_pool, len(unused)
+    if not update_pool or {row["prompt_harm_label"] for row in unused} != {"harmful", "unharmful"}:
+        raise ValueError("single-split labeling requires nonempty E′ and unused harmful and benign Aegis prompts")
+    return update_pool, unused, len(unused)
 
 
 def _validation_pool(

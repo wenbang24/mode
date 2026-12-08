@@ -34,8 +34,9 @@ def title(mo):
     - By default (`fn_fp_merged`), a false positive goes only to updating
       guardrails that blocked the prompt. The explicit `fn_only` option ignores
       false positives.
-    - For RQ2, supply the trained router checkpoint. Random matches the router's
-      per-round assignment budget; all-on updates all three on its own misses.
+    - For RQ2, supply the trained router checkpoint. The router assigns misses
+      and false blocks; random matches each per-round budget separately.
+      All-on uses every guardrail for misses and every blocker for false blocks.
       The no-update control stays frozen, while FP-only handles false blocks
       and requires `fn_fp_merged`.
 
@@ -443,13 +444,14 @@ def run_arms(
                     _checkpoint, device or "auto", checkpoint_sha256=_router_sha256
                 )
 
-                def router_pairs(round_index):
+                def router_budget(round_index):
                     _assignment = mode_rounds.arm_round_dir(
                         root, mode_arms.arm_slug("router", fp_mode, _router_sha256), round_index
                     ) / "assign/assignment.json"
-                    return json.loads(_assignment.read_bytes())["pairs"]
+                    return json.loads(_assignment.read_bytes())
 
-                ctx["router_pairs"] = router_pairs
+                ctx["router_pairs"] = lambda round_index: router_budget(round_index)["pairs"]
+                ctx["router_fp_pairs"] = lambda round_index: router_budget(round_index)["fp_pairs"]
             for arm in _schedule:
                 _slug = mode_arms.arm_slug(arm, fp_mode, _router_sha256)
                 _requirements = [

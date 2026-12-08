@@ -155,6 +155,7 @@ class RoundReplayTest(unittest.TestCase):
             ctx = {
                 "root": root, "updates_root": root, "updaters": {}, "store": None,
                 "splits": splits, "progress": None, "router_pairs": lambda _: 4,
+                "router_fp_pairs": lambda _: 2,
                 "system_for": lambda *_: {}, "runners_for": lambda _: {},
                 "frozen_rows": lambda _: [], "call_llm": None, "judge": None,
             }
@@ -170,6 +171,8 @@ class RoundReplayTest(unittest.TestCase):
             result = json.loads(path.read_text())
             self.assertEqual((result["pairs"], result["requested_pairs"], result["pair_shortfall"]), (3, 4, 1))
             self.assertEqual(result["router_min_assignments"], 2)
+            self.assertEqual((result["fp_pairs"], result["requested_fp_pairs"], result["fp_pair_shortfall"]), (0, 2, 2))
+            self.assertEqual(result["router_fp_minimum"], "blockers_minus_one")
 
 
 class BuildReplayTest(unittest.TestCase):
