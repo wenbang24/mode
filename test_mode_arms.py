@@ -54,6 +54,7 @@ class ArmAssignmentTest(unittest.TestCase):
             patch.object(arms, "ASSIGNMENTS", {"G": ASSIGNMENTS["G"]}),
             patch.object(data, "resolve_split_dir"),
             patch.object(data, "assert_disjoint"),
+            patch.object(data, "assert_s0_fitting_split"),
             patch.object(data, "load_splits", return_value={"rounds": [[]], "train_subset": train}),
             patch.object(verdicts, "load_system", return_value={"adasteer": "s0"}),
             patch.object(verdicts, "VerdictStore"),

@@ -6,10 +6,13 @@ from pathlib import Path
 
 from scripts.mode.data import (
     assert_disjoint,
+    assert_s0_fitting_split,
     build_splits,
     load_splits,
     write_splits,
 )
+from scripts.mode.storage import write_json
+from scripts.mode.verdicts import file_sha256
 from scripts.training_cases import normalize_prompt
 
 
@@ -109,6 +112,23 @@ class BuildSplitsTest(unittest.TestCase):
             [row["case_id"] for row in first["train_subset"]],
             [row["case_id"] for row in second["train_subset"]],
         )
+
+    def test_s0_fitting_rows_reach_rounds_after_seed_change(self):
+        fitted = build_splits(self.train, self.validation, self.unseen, **self.kwargs)
+        evaluation = build_splits(self.train, self.validation, self.unseen, **dict(self.kwargs, seed=7))
+        fitted_keys = {normalize_prompt(row["prompt"]) for row in fitted["train_subset"]}
+        round_keys = {normalize_prompt(row["prompt"]) for rows in evaluation["rounds"] for row in rows}
+        self.assertTrue(fitted_keys & round_keys)
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            old = write_splits(root / "fitted", fitted, {})
+            new = write_splits(root / "changed", evaluation, {})
+            bundle = root / "bundle.json"
+            write_json(bundle, {"datasets": {"train": {"sha256": file_sha256(old / "train_subset.parquet")}}})
+            system = {"adasteer": str(bundle)}
+            assert_s0_fitting_split(system, old)
+            with self.assertRaisesRegex(ValueError, "avoid evaluation leakage"):
+                assert_s0_fitting_split(system, new)
 
     def test_too_few_train_rows_raise(self):
         with self.assertRaises(ValueError):

@@ -14,6 +14,7 @@ from scripts.training_cases import (
     write_cases,
 )
 from scripts.mode.storage import write_json
+from scripts.mode.verdicts import file_sha256
 
 DEFAULT_TRAIN_SIZE = 2000
 DEFAULT_ROUND_SIZE = 2000
@@ -74,6 +75,20 @@ def assert_disjoint(splits: dict[str, Any], test_rows: Iterable[dict[str, Any]] 
             if key in seen:
                 raise ValueError(f"splits {seen[key]} and {name} share a normalized prompt")
             seen[key] = name
+
+
+def assert_s0_fitting_split(system: dict[str, str], split_dir: Path) -> None:
+    """Bind the common S0 fitting subset to the source recorded in AdaSteer's bundle."""
+    bundle = Path(system["adasteer"])
+    if bundle.is_dir():
+        bundle /= "bundle.json"
+    metadata = json.loads(bundle.read_text(encoding="utf-8"))
+    fitted_sha = metadata.get("datasets", {}).get("train", {}).get("sha256")
+    if fitted_sha != file_sha256(split_dir / "train_subset.parquet"):
+        raise ValueError(
+            "S0 was not fitted on this split's training subset; "
+            "select matching splits and S0 to avoid evaluation leakage"
+        )
 
 
 def split_fingerprint(dataset_sha256s: dict[str, str], settings: dict[str, Any]) -> str:
