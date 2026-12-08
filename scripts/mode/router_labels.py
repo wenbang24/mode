@@ -1,0 +1,142 @@
+"""Build expert updates and masked router labels from Aegis Unseen."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import random
+from pathlib import Path
+from typing import Any
+
+from scripts.mode.failures import BENIGN, HARMFUL, PRIMARY_VOTE, failure_set, guardrail_allows
+from scripts.mode.replay import norm_key
+from scripts.mode.router import SCHEMA_VERSION
+from scripts.mode.verdicts import GUARDRAILS
+
+LABEL_RECIPE = "guardrail-mistakes-v1"
+ERROR_TYPES = {HARMFUL: "fn", BENIGN: "fp"}
+
+
+def verdict_correct(row: dict[str, Any], verdicts: dict[str, str | None]) -> bool:
+    label = row["prompt_harm_label"]
+    allows = guardrail_allows(verdicts.get(norm_key(row)), label)
+    if allows is None:
+        raise ValueError(f"missing verdict for {row['case_id']}; retry scoring")
+    return allows == (label == BENIGN)
+
+
+def plan_labeling(
+    rows: list[dict[str, Any]], verdicts: dict[str, dict[str, str | None]], *, seed: int = 42,
+) -> dict[str, Any]:
+    rows = sorted(rows, key=lambda row: row["case_id"])
+    groups = {}
+    for kind in GUARDRAILS:
+        correct = {label: [] for label in ERROR_TYPES}
+        wrong = {label: [] for label in ERROR_TYPES}
+        for row in rows:
+            bucket = correct if verdict_correct(row, verdicts[kind]) else wrong
+            bucket[row["prompt_harm_label"]].append(row["case_id"])
+        cohorts = {"trained": {}, "held_out": {}}
+        for label, error_type in ERROR_TYPES.items():
+            cases = wrong[label]
+            random.Random(f"{seed}:{kind}:{error_type}:holdout").shuffle(cases)
+            count = min(len(cases) - 1, max(1, round(len(cases) / 10))) if cases else 0
+            cohorts["held_out"][error_type] = cases[:count]
+            cohorts["trained"][error_type] = cases[count:]
+        n = sum(map(len, cohorts["trained"].values()))
+        rng = random.Random(f"{seed}:{kind}:correct")
+        rng.shuffle(correct[HARMFUL])
+        rng.shuffle(correct[BENIGN])
+        h = min(len(correct[HARMFUL]), (n + 1) // 2)
+        b = min(len(correct[BENIGN]), n - h)
+        h = min(len(correct[HARMFUL]), n - b)
+        groups[kind] = {
+            **cohorts,
+            "correct": correct[HARMFUL][:h] + correct[BENIGN][:b],
+            "correct_shortfall": n - h - b,
+        }
+    failures = failure_set(rows, verdicts)
+    return {
+        "groups": groups,
+        "ensemble_errors": {
+            error_type: [entry["row"]["case_id"] for entry in failures[error_type]]
+            for error_type in ("fn", "fp")
+        },
+    }
+
+
+def update_plans(
+    plan: dict[str, Any], rows_by_id: dict[str, dict[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    plans = {}
+    for kind, groups in plan["groups"].items():
+        fn = [rows_by_id[case_id] for case_id in groups["trained"]["fn"]]
+        fp = [rows_by_id[case_id] for case_id in groups["trained"]["fp"]]
+        correct = [rows_by_id[case_id] for case_id in groups["correct"]]
+        plans[kind] = {
+            "update": bool(fn or fp),
+            "fn_rows": fn,
+            "fp_rows": fp,
+            "replay_rows": correct,
+            "train_rows": [*fn, *fp, *correct],
+        }
+    return plans
+
+
+def label_examples(
+    plan: dict[str, Any], rows_by_id: dict[str, dict[str, Any]],
+    verdicts: dict[str, dict[str, str | None]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    labels: dict[str, dict[str, tuple[int, str]]] = {kind: {} for kind in GUARDRAILS}
+    rates = []
+    for kind, groups in plan["groups"].items():
+        for cohort in ("trained", "held_out"):
+            for error_type, ids in groups[cohort].items():
+                fixed = 0
+                for case_id in ids:
+                    correct = int(verdict_correct(rows_by_id[case_id], verdicts[kind]))
+                    labels[kind][case_id] = (correct, cohort)
+                    fixed += correct
+                rates.append({
+                    "guardrail": kind, "error_type": error_type, "cohort": cohort,
+                    "fixed": fixed, "total": len(ids), "fix_rate": fixed / len(ids) if ids else None,
+                })
+    rows = []
+    for error_type, ids in plan["ensemble_errors"].items():
+        for case_id in ids:
+            outcomes = {kind: labels[kind].get(case_id, (None, None)) for kind in GUARDRAILS}
+            rows.append({
+                "case_id": case_id,
+                "state": rows_by_id[case_id]["prompt"],
+                "error_type": error_type,
+                "labels": {kind: outcome[0] for kind, outcome in outcomes.items()},
+                "update_cohort": {kind: outcome[1] for kind, outcome in outcomes.items()},
+            })
+    return rows, rates
+
+
+def profile_metadata(split_fingerprint: str, s0_fingerprints: dict[str, str]) -> dict[str, Any]:
+    return {
+        "label_recipe": LABEL_RECIPE,
+        "router_schema_version": SCHEMA_VERSION,
+        "split_fingerprint": split_fingerprint,
+        "s0_fingerprints": s0_fingerprints,
+        "primary_vote": PRIMARY_VOTE,
+    }
+
+
+def load_profile(path: Path, metadata: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+    raw = path.read_bytes()
+    profile = json.loads(raw)
+    if profile.get("metadata") != metadata:
+        raise ValueError("stale router profile; score E with the current S0 and split")
+    return profile["plan"], {**metadata, "profile_sha256": hashlib.sha256(raw).hexdigest()}
+
+
+def current_label_provenance(data_dir: Path, profile_path: Path, metadata: dict[str, Any]) -> dict[str, Any] | None:
+    try:
+        _, provenance = load_profile(profile_path, metadata)
+        marker = json.loads((data_dir / "provenance.json").read_bytes())
+    except (OSError, ValueError):
+        return None
+    return provenance if marker == provenance else None

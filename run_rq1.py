@@ -18,10 +18,11 @@ BATCH = int(os.environ.get("RQ1_BATCH", "8"))
 MAX_ROUND = int(os.environ.get("RQ1_MAX_ROUND", "4"))
 log = lambda m: print(time.strftime("%H:%M:%S"), m, flush=True)
 
-splits = mode_data.load_splits(workspace / "data/5f8037e9acce6483")
+splits = mode_data.load_splits(mode_data.resolve_split_dir(workspace / "data"))
 s0 = mode_verdicts.load_system(workspace / "systems/S0/system.json")
 aegis_validation = read_cases(W / "aegis2_validation.parquet", expected_rows=None)
 aegis_test = read_cases(W / "aegis2_test.parquet", expected_rows=None)
+mode_data.assert_disjoint(splits, aegis_test)
 store = mode_verdicts.VerdictStore(mode_rounds.verdicts_path(workspace))
 settings = {"port": 8000, "model": "Qwen/Qwen3.8-27B"}
 LocalJudgeServer().require_ready(settings, allow_external=True)

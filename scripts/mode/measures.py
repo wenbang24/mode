@@ -112,7 +112,7 @@ def round_measures(
     """All measures at system and per-guardrail scopes.
 
     ``sets`` keys: next_round, heldout_variants, heldout_category,
-    validation_pool, prior_rounds, aegis_test (only after round 4).
+    validation_pool, aegis_test (only after round 4).
     """
     pools = {
         name: list(rows)
@@ -121,7 +121,6 @@ def round_measures(
             ("heldout_variants", sets.get("heldout_variants", [])),
             ("heldout_category", sets.get("heldout_category", [])),
             ("validation_pool", sets.get("validation_pool", [])),
-            ("prior_rounds", sets.get("prior_rounds", [])),
             ("aegis_test", sets.get("aegis_test", [])),
         )
     }
@@ -136,14 +135,8 @@ def round_measures(
             "harmful_regression_validation": regression(
                 pools["validation_pool"], HARMFUL, scope, prev_pg, new_pg
             ),
-            "harmful_regression_rounds": regression(
-                pools["prior_rounds"], HARMFUL, scope, prev_pg, new_pg
-            ),
             "benign_regression_validation": regression(
                 pools["validation_pool"], BENIGN, scope, prev_pg, new_pg
-            ),
-            "benign_regression_rounds": regression(
-                pools["prior_rounds"], BENIGN, scope, prev_pg, new_pg
             ),
         }
         measures["accuracy_next"] = accuracy(measures["asr_next"], measures["fp_rate_next"])
