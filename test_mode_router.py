@@ -101,6 +101,26 @@ class RepairLabelsTest(unittest.TestCase):
             self.assertEqual(router_labels.current_label_provenance(data, profile, meta), provenance)
             self.assertIsNone(router_labels.current_label_provenance(data, profile, {**meta, "split_fingerprint": "split-b"}))
 
+    def test_missing_baseline_verdict_excludes_only_that_prompt(self):
+        prompt = self.by_id["harmful-00"]["prompt"]
+        self.verdicts["guardagent"][prompt] = None
+        plan = router_labels.plan_labeling(self.rows, self.verdicts)
+        self.assertEqual(plan["excluded_baseline"], 1)
+        self.assertEqual(len(plan["ensemble_errors"]["fn"]), 9)
+        self.assertNotIn("harmful-00", plan["ensemble_errors"]["fn"])
+        for update in router_labels.update_plans(plan, self.by_id).values():
+            self.assertNotIn(prompt, [row["prompt"] for row in update["train_rows"]])
+
+    def test_missing_updated_verdict_skips_example_and_reports_cohort_coverage(self):
+        case_id = self.plan["groups"]["piguard"]["held_out"]["fn"][0]
+        self.verdicts["piguard"][self.by_id[case_id]["prompt"]] = None
+        examples, rates = router_labels.label_examples(self.plan, self.by_id, self.verdicts)
+        self.assertEqual(len(examples), 19)
+        self.assertNotIn(case_id, {row["case_id"] for row in examples})
+        rate = next(rate for rate in rates if (rate["guardrail"], rate["error_type"], rate["cohort"])
+                    == ("piguard", "fn", "held_out"))
+        self.assertEqual((rate["total"], rate["skipped"], rate["fix_rate"]), (0, 1, None))
+
 
 class RouterAssignmentTest(unittest.TestCase):
     def test_cutoffs_change_assignment_without_changing_eligibility_or_fill(self):

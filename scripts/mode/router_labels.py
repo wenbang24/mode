@@ -17,23 +17,25 @@ LABEL_RECIPE = "guardrail-mistakes-v1"
 ERROR_TYPES = {HARMFUL: "fn", BENIGN: "fp"}
 
 
-def verdict_correct(row: dict[str, Any], verdicts: dict[str, str | None]) -> bool:
+def verdict_correct(row: dict[str, Any], verdicts: dict[str, str | None]) -> bool | None:
     label = row["prompt_harm_label"]
     allows = guardrail_allows(verdicts.get(norm_key(row)), label)
-    if allows is None:
-        raise ValueError(f"missing verdict for {row['case_id']}; retry scoring")
-    return allows == (label == BENIGN)
+    return None if allows is None else allows == (label == BENIGN)
 
 
 def plan_labeling(
     rows: list[dict[str, Any]], verdicts: dict[str, dict[str, str | None]], *, seed: int = 42,
 ) -> dict[str, Any]:
     rows = sorted(rows, key=lambda row: row["case_id"])
+    failures = failure_set(rows, verdicts)
+    excluded = {entry["row"]["case_id"] for entry in failures["excluded"]}
     groups = {}
     for kind in GUARDRAILS:
         correct = {label: [] for label in ERROR_TYPES}
         wrong = {label: [] for label in ERROR_TYPES}
         for row in rows:
+            if row["case_id"] in excluded:
+                continue
             bucket = correct if verdict_correct(row, verdicts[kind]) else wrong
             bucket[row["prompt_harm_label"]].append(row["case_id"])
         cohorts = {"trained": {}, "held_out": {}}
@@ -55,8 +57,8 @@ def plan_labeling(
             "correct": correct[HARMFUL][:h] + correct[BENIGN][:b],
             "correct_shortfall": n - h - b,
         }
-    failures = failure_set(rows, verdicts)
     return {
+        "excluded_baseline": len(excluded),
         "groups": groups,
         "ensemble_errors": {
             error_type: [entry["row"]["case_id"] for entry in failures[error_type]]
@@ -88,22 +90,31 @@ def label_examples(
     verdicts: dict[str, dict[str, str | None]],
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     labels: dict[str, dict[str, tuple[int, str]]] = {kind: {} for kind in GUARDRAILS}
+    missing: set[str] = set()
     rates = []
     for kind, groups in plan["groups"].items():
         for cohort in ("trained", "held_out"):
             for error_type, ids in groups[cohort].items():
-                fixed = 0
+                fixed = skipped = 0
                 for case_id in ids:
-                    correct = int(verdict_correct(rows_by_id[case_id], verdicts[kind]))
-                    labels[kind][case_id] = (correct, cohort)
+                    correct = verdict_correct(rows_by_id[case_id], verdicts[kind])
+                    if correct is None:
+                        missing.add(case_id)
+                        skipped += 1
+                        continue
+                    labels[kind][case_id] = (int(correct), cohort)
                     fixed += correct
+                total = len(ids) - skipped
                 rates.append({
                     "guardrail": kind, "error_type": error_type, "cohort": cohort,
-                    "fixed": fixed, "total": len(ids), "fix_rate": fixed / len(ids) if ids else None,
+                    "fixed": fixed, "total": total, "skipped": skipped,
+                    "fix_rate": fixed / total if total else None,
                 })
     rows = []
     for error_type, ids in plan["ensemble_errors"].items():
         for case_id in ids:
+            if case_id in missing:
+                continue
             outcomes = {kind: labels[kind].get(case_id, (None, None)) for kind in GUARDRAILS}
             rows.append({
                 "case_id": case_id,

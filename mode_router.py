@@ -270,7 +270,11 @@ def profile_e(
             list(rows_by_id.values()), _verdicts, seed=splits["manifest"]["settings"]["seed"]
         )
         write_json(profile_path, {"metadata": metadata, "plan": _plan})
-        _view = mo.callout(f"Scored {len(rows_by_id):,} prompts and saved the update plan.", kind="success")
+        _view = mo.callout(
+            f"Planned updates from {len(rows_by_id) - _plan['excluded_baseline']:,} scored prompts. "
+            f"Excluded {_plan['excluded_baseline']:,} with missing verdicts.",
+            kind="success",
+        )
     _view
     return
 
@@ -361,7 +365,9 @@ def label_rows(
         _counts = mode_router.write_training_data(_data, _rows, seed=splits["manifest"]["settings"]["seed"])
         write_json(_data / "provenance.json", _provenance)
         write_json(router_dir / "labeling_summary.json", {
-            **_counts, "scored": len(rows_by_id), "labeled": len(_rows), "memorization_check": _rates,
+            **_counts, "attempted": len(rows_by_id), "labeled": len(_rows), "memorization_check": _rates,
+            "excluded_baseline": _plan.get("excluded_baseline", 0),
+            "excluded_router_examples": sum(map(len, _plan["ensemble_errors"].values())) - len(_rows),
             "correct_sample_shortfalls": {kind: group["correct_shortfall"] for kind, group in _plan["groups"].items()},
         })
         _view = mo.vstack([mo.md(f"Labeled {len(_rows):,} ensemble mistakes."), mo.ui.table(_rates)])
