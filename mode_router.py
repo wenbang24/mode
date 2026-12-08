@@ -28,7 +28,7 @@ def title(mo):
     1. Evaluate S0 on E′ (Pool A) and collect its false allows and false blocks.
     2. Update each guardrail once on A's misses, the false blocks it caused,
        and replay.
-    3. Label S0's missed attacks from a disjoint pool of unused Aegis prompts
+    3. Label S0's missed attacks and false blocks from a disjoint pool of unused Aegis prompts
        (Pool B). Five-fold cross-fitting on E′ is available as an alternative.
     4. Train Qwen2.5-3B + LoRA as a 3-option multiple-choice router
        (per-guardrail BCE on the option-letter logit; 10% label-pattern
@@ -430,18 +430,18 @@ def eprime_step(
                     batch_size=int(batch_control.value),
                     progress=lambda message: print(message, flush=True),
                 )
-                _label_fn = [
-                    entry["row"]
-                    for entry in mode_failures.failure_set(_pool_b, _verdicts_b)["fn"]
-                ]
+                _failures_b = mode_failures.failure_set(_pool_b, _verdicts_b)
+                _label_fn = [entry["row"] for entry in _failures_b["fn"]]
                 _document.update({
                     "label_fn": _label_fn,
+                    "label_fp": _failures_b["fp"],
                     "label_pool_size": len(_pool_b),
                     "exclusion_hashes": _exclusions,
                 })
                 stats.update({
                     "pool_a_rows": len(_pool_a), "pool_b_rows": len(_pool_b),
-                    "pool_b_misses": len(_label_fn), "unused_aegis_rows": _unused,
+                    "pool_b_misses": len(_label_fn), "pool_b_false_blocks": len(_failures_b["fp"]),
+                    "unused_aegis_rows": _unused,
                 })
             write_json(_split_path, _document)
     return (stats,)
@@ -729,12 +729,15 @@ def label_rows(
             _split = _eprime["split"]
             if _mode == "single_split":
                 _fn_by_id = {row["case_id"]: row for row in _eprime["label_fn"]}
+                _fp_entries = _eprime["label_fp"]
             else:
                 _fn_by_id = {
                     row["case_id"]: row
                     for row in splits["eprime"]
                     if str(row["case_id"]) in _split
                 }
+                _fp_entries = _eprime.get("fp", [])
+            _fp_by_id = {entry["row"]["case_id"]: entry["row"] for entry in _fp_entries}
             _device = None if device_control.value == "auto" else device_control.value
             piguard_cache = root / "piguard_cache"
             official_root = Path(adasteer_control.value).expanduser().resolve()
@@ -759,7 +762,10 @@ def label_rows(
                 for value in _split.values()
                 for row in value["held_out"]
             ]
-            prompts = variant_prompts if _mode == "variants" else labeled_prompts
+            prompts = [
+                *(variant_prompts if _mode == "variants" else labeled_prompts),
+                *(row["prompt"] for row in _fp_by_id.values()),
+            ]
             baseline_verdicts = {
                 kind: store.verdicts(fingerprint, prompts)
                 for kind, fingerprint in mode_verdicts.system_fingerprints(s0).items()
@@ -786,17 +792,22 @@ def label_rows(
                     )
 
             _folds = (
-                mode_router.label_folds(list(_fn_by_id.values()))
+                mode_router.label_folds([*_fn_by_id.values(), *_fp_by_id.values()])
                 if _mode == "cross_fit"
                 else {}
             )
             _rows = []
             skipped = 0
-            for case_id, row in sorted(_fn_by_id.items(), key=lambda item: str(item[0])):
+            _label_examples = [
+                (error_type, case_id, row)
+                for error_type, examples in (("fn", _fn_by_id), ("fp", _fp_by_id))
+                for case_id, row in sorted(examples.items())
+            ]
+            for error_type, case_id, row in _label_examples:
                 labels = {}
                 try:
                     for _kind in mode_verdicts.GUARDRAILS:
-                        if _mode == "variants":
+                        if _mode == "variants" and error_type == "fn":
                             labels[_kind] = mode_router.labels_from_variants(
                                 _split[str(case_id)]["held_out"],
                                 baseline_verdicts[_kind],
@@ -807,12 +818,13 @@ def label_rows(
                             labels[_kind] = mode_router.labels_from_self(
                                 row["prompt"], baseline_verdicts[_kind],
                                 verdicts_by_job[_kind][job],
+                                error_type=error_type,
                             )
                 except ValueError:
                     skipped += 1
                     continue
                 _rows.append(
-                    {"case_id": case_id, "state": row["prompt"], "labels": labels}
+                    {"case_id": case_id, "state": row["prompt"], "error_type": error_type, "labels": labels}
                 )
             from scripts.mode.storage import append_jsonl
 

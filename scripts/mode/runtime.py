@@ -44,7 +44,7 @@ class LazyRouter:
         self.device = device
         self.checkpoint_sha256 = checkpoint_sha256
 
-    def predict(self, prompt: str) -> Any:
+    def predict(self, prompt: str, **kwargs: Any) -> Any:
         checkpoint_dir = self.checkpoint_dir
         device = self.device
 
@@ -55,7 +55,7 @@ class LazyRouter:
 
         return _lazy_model(
             "router", f"{checkpoint_dir}@{device}@{self.checkpoint_sha256}", load
-        ).predict(prompt)
+        ).predict(prompt, **kwargs)
 
 
 def _lazy_model(kind: str, key: str, load: Callable[[], Any]) -> Any:

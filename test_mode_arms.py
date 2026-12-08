@@ -85,8 +85,11 @@ class ArmAssignmentTest(unittest.TestCase):
             runtime = Mock()
             approval = Mock()
             train = [make_row("a", 0, "alpha", "harmful")]
-            runtime.LazyRouter.return_value.predict.return_value = {
-                "assignment": router.router_assignment({"piguard": 0.2, "adasteer": 0.9, "guardagent": 0.3})
+            fp = [{"row": make_row("b", 1, "beta", "unharmful"), "blocking": ["piguard", "guardagent"]}]
+            runtime.LazyRouter.return_value.predict.side_effect = lambda prompt, blockers=None: {
+                "assignment": router.router_assignment(
+                    {"piguard": 0.2, "adasteer": 0.9, "guardagent": 0.3}, blockers=blockers
+                )
             }
             controls = {
                 "arms_control": ["random", "all_on", "fp_only", "no_update"],
@@ -103,8 +106,11 @@ class ArmAssignmentTest(unittest.TestCase):
                     assignment = rounds.assign_fn(arm, train, router=ctx["router"], round_index=index)
                     pairs = rounds.assignment_pair_count(assignment)
                     self.assertEqual(pairs, 2)
+                    routed_fp = rounds.assign_fp(arm, fp, router=ctx["router"], round_index=index)
+                    self.assertEqual(routed_fp, [{**fp[0], "blocking": ["guardagent"]}])
                     directory = rounds.arm_round_dir(root, arm_slug(arm, fp_mode, ctx["router_sha256"]), index)
-                    for file, data in (("assign/assignment.json", json.dumps({"pairs": pairs})), ("measure/measures.json", "{}")):
+                    budget = {"pairs": pairs, "fp_pairs": sum(len(entry["blocking"]) for entry in routed_fp)}
+                    for file, data in (("assign/assignment.json", json.dumps(budget)), ("measure/measures.json", "{}")):
                         path = directory / file
                         path.parent.mkdir(parents=True)
                         path.write_text(data)
@@ -112,6 +118,10 @@ class ArmAssignmentTest(unittest.TestCase):
                     self.assertEqual(ctx["router_pairs"](index), 2)
                     assignment = rounds.assign_fn(arm, train, router_pairs=ctx["router_pairs"](index), round_index=index)
                     self.assertEqual(rounds.assignment_pair_count(assignment), 2)
+                    self.assertEqual(ctx["router_fp_pairs"](index), 1)
+                    sampled = rounds.assign_fp(arm, fp, router_pairs=ctx["router_fp_pairs"](index), round_index=index)
+                    self.assertEqual(len(sampled[0]["blocking"]), 1)
+                    self.assertLessEqual(set(sampled[0]["blocking"]), set(fp[0]["blocking"]))
                     directory = rounds.arm_round_dir(root, arm_slug(arm, fp_mode, ctx["router_sha256"]), index)
                     path = directory / "measure/measures.json"
                     path.parent.mkdir(parents=True)
@@ -150,6 +160,8 @@ class ArmAssignmentTest(unittest.TestCase):
             self.assertEqual(rounds.assign_fn("all_on", [make_row("a", 0, "alpha", "harmful")], round_index=1),
                              {"alpha": ["piguard", "adasteer", "guardagent"]})
             self.assertEqual(arms.singleton_requirements("all_on"), ())
+            self.assertEqual(rounds.assign_fp("all_on", fp, round_index=1), fp)
+            self.assertEqual(rounds.assign_fp("P", fp, round_index=1), [{**fp[0], "blocking": ["piguard"]}])
 
     def test_legacy_router_and_random_round_caches_are_ignored(self):
         with TemporaryDirectory() as temp:
@@ -160,6 +172,10 @@ class ArmAssignmentTest(unittest.TestCase):
                     old_measures = rounds.arm_round_dir(root, f"{old_slug}-fn_fp_merged", 1) / "measure/measures.json"
                     old_measures.parent.mkdir(parents=True)
                     old_measures.write_text("{}")
+                    self.assertFalse(rounds.round_is_cached(root, arm, "fn_fp_merged", 1, checkpoint))
+                    old_min_two = rounds.arm_round_dir(root, f"{old_slug}-min2-fn_fp_merged", 1) / "measure/measures.json"
+                    old_min_two.parent.mkdir(parents=True)
+                    old_min_two.write_text("{}")
                     self.assertFalse(rounds.round_is_cached(root, arm, "fn_fp_merged", 1, checkpoint))
 
     def test_notebook_schedules_singletons_before_selected_compositions(self):

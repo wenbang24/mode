@@ -23,7 +23,7 @@ When the system misses an attack, the maintainer has to decide which guardrails 
 
 We ask three research questions (RQ1 to RQ3):
 + *RQ1.* When missed attacks are used to update different guardrails, how much unseen harm does each update repair, what correct behaviour does it lose, and how much extra coverage comes from updating several guardrails together (@sec-rq1)?
-+ *RQ2.* Can a learned router send each new missed attack to the guardrails whose update is most likely to repair similar unseen attacks, while keeping benign performance and using less update effort than updating all three (@sec-rq2)?
++ *RQ2.* Can a learned router assign missed attacks and false blocks to guardrails whose updates repair similar unseen errors, using less effort than updating every eligible guardrail (@sec-rq2)?
 + *RQ3.* Do guardrails trained and updated on Aegis chat prompts also work on agentic and Model Context Protocol (MCP) inputs (@sec-rq3)?
 
 = Terms used <sec-terms>
@@ -63,7 +63,7 @@ We ask three research questions (RQ1 to RQ3):
   [Variant], [A generated prompt similar to a missed attack, with the same label (@sec-round).],
 
   [Assignment],
-  [The guardrails a missed attack is used to update, for example PIGuard + GuardAgent.],
+  [The guardrails an error is used to update, for example PIGuard + GuardAgent.],
 
   [Replay set],
   [Prompts mixed into each round's updates so the guardrails keep what they already knew (@sec-update).],
@@ -88,7 +88,7 @@ All three are trained on the round 0 training subset of Aegis train (@sec-round)
 
 Updates run offline between rounds, and each updated guardrail is frozen before it is tested. The two kinds of error are handled differently:
 - *Missed attacks.* Which guardrails learn from each missed attack is the variable RQ1 and RQ2 study. A guardrail assigned any missed attacks is trained on them together with the whole replay set.
-- *False blocks.* The blocking guardrails caused the error, so a false block only ever goes to them. There is no choice to make.
+- *False blocks.* Only the guardrails that voted to block the prompt are eligible. RQ1 uses its named blocker; RQ2 learns which blockers to update.
 
 *Merged updates (RQ1 and RQ2 default).* Each guardrail selected for updates gets one update per evaluation round or router-labeling update set, using the union of its assigned missed attacks (false allows), the false blocks it caused, and replay, with duplicates removed (`fn_fp_merged`). If it receives only missed attacks or only false blocks, it still trains on that class plus replay. A false-block-only update can make an overly restrictive guardrail more permissive. If it receives neither, it stays unchanged. The frozen S0 control never updates. An explicit missed-attacks-only setting (`fn_only`) remains available for evaluation rounds.
 
@@ -144,7 +144,7 @@ Then rerun `_tune_rd` and `_tune_hd`, which try a 3 × 3 grid of slope and offse
     ),
     node(
       (0, 1),
-      [*Assign* \ missed attacks: fixed choice \ (RQ1) or router (RQ2) \ false blocks: blocking guardrails],
+      [*Assign* \ fixed choice (RQ1) or router (RQ2) \ false blocks: blockers only],
       fill: c-gen,
       name: <choose>,
     ),
@@ -227,9 +227,9 @@ Round 1 shows what a single round of updates repairs and breaks. Rounds 2–4 sh
 
 = RQ2: routing the updates <sec-rq2>
 
-*Evaluation rounds.* The router replaces the fixed assignment for missed attacks. It reads each real missed attack in the round's failure set and outputs a separate yes/no probability for each guardrail: "will updating this guardrail repair this attack?" The missed attack goes to every guardrail with probability at least 0.5. If fewer than two qualify, add guardrails in descending probability order until two are assigned. Majority vote needs two blocks; routing to at least two gives more than one guardrail a chance to learn from the miss and reduces the risk of other guardrails receiving only false blocks. It does not guarantee that every guardrail gets misses. Training variants follow the same assignment. False blocks bypass the router and go only to the guardrails that voted to block them. Each updating guardrail merges its assigned errors with replay in a single update (@sec-update).
+*Evaluation rounds.* The router scores each real majority-vote error for each guardrail. For a missed attack, keep every guardrail scoring at least 0.5 and add the highest remaining scores until at least two are assigned: majority vote needs two blocks. Training variants follow the same assignment. For a false block, consider only guardrails that voted to block the benign prompt. Keep eligible scores of at least 0.5 and fill by probability until there is one assignment if two guardrails blocked, or two if all three blocked. That is the minimum number of votes that must change to repair the error. Routing false blocks instead of always sending them to every blocker reduces the risk of making too many guardrails more permissive, just as routing misses to more than one guardrail reduces the risk of concentrating all miss updates in one expert. A guardrail still trains on whatever it receives, including false blocks alone, plus replay; it stays unchanged only if it receives neither kind (@sec-update).
 
-*Model.* The existing router code: Qwen2.5-3B-Instruct with LoRA, given the prompt and the three guardrails as a multiple-choice question. Each guardrail's probability is a sigmoid on the logit for its letter, so two guardrails can both score high. The loss adds up one yes/no cross-entropy term per guardrail:
+*Model.* One Qwen2.5-3B-Instruct LoRA router sees the prompt and its error type (missed attack or false block) in a multiple-choice question. Each guardrail's probability is a sigmoid on the logit for its letter, so more than one can score high. Report validation loss for each error type, and select the checkpoint on their combined validation set. The loss adds up one yes/no cross-entropy term per guardrail:
 
 $ "loss" = - sum_g [y_g log p_g + (1 - y_g) log(1 - p_g)] $
 
@@ -237,18 +237,18 @@ Here $p_g$ is the router's probability for guardrail $g$, and $y_g$ is that guar
 
 *Labels from two disjoint pools (default).* Use the 2,000 E′ prompts as Pool A, the size of one RQ2 round. Score them with S0 under majority vote. Update each guardrail independently from S0 on A's missed attacks, the false blocks it voted to block, and replay. If a guardrail receives just one kind of error, use it plus replay; if it receives neither, leave it at S0. No generated variants are used.
 
-Pool B uses all eligible unused harmful Aegis train prompts after excluding A, the round sets, the test set, and existing guardrail training and validation data. Score B with S0, then score only S0's majority-vote misses with the updated guardrails. For each miss, a guardrail gets a 1 only if it allowed the attack at S0 and blocks it after the update; otherwise it gets a 0. False blocks help train the experts but are not label examples. Keeping B separate from the expert updates avoids labeling examples the experts trained on, and costs only one update per guardrail when unused prompts are available. The router is trained once; neither pool is in the four round sets.
+Pool B uses all eligible unused harmful and benign Aegis train prompts after excluding A, the round sets, the test set, and existing guardrail training and validation data. Score B with S0, then score its majority-vote errors with the same updated guardrails. For a missed attack, a guardrail gets a 1 only if it changes from allow to block. For a false block it gets a 1 only if it changes from block to allow. All other labels are 0. Keeping B separate from the expert updates avoids labeling examples the experts trained on and needs only one update per guardrail. The router is trained once; neither pool is in the four round sets.
 
-*Alternative: five-fold cross-fitting.* Split E′'s missed attacks and false blocks into five folds. For each held-out fold, update the guardrails from S0 on errors in the other four folds using the same assignment and replay rules, then label the held-out misses with that fold's updated guardrails. This uses no extra Aegis pool but requires up to five times as many expert updates.
+*Alternative: five-fold cross-fitting.* Split E′'s missed attacks and false blocks into five folds. For each held-out fold, update the guardrails from S0 on errors in the other four folds using Pool A's assignment and replay rules, then label both error types in the held-out fold with those updated guardrails. This uses no extra Aegis pool but requires up to five times as many expert updates.
 
 *Baselines*, all run from the starting system for the same 4 rounds:
 - frozen S0: score the starting system with no updates;
-- random assignment: the same number of (missed attack, guardrail) pairs as the router, with guardrails picked at random;
+- random assignment: match the router's actual pair counts separately for missed attacks and false blocks; sample false-block pairs only from the blockers and report any budget shortfall;
 - the best fixed single guardrail from RQ1;
 - the other RQ1 assignments;
-- all-on: every missed attack updates all three guardrails.
+- all-on: every missed attack goes to all three guardrails and every false block goes to all its blockers.
 
-We compare on the measures in @sec-measures. Update effort is the number of (missed attack, guardrail) pairs and the cost of the updates they cause, against all-on.
+We compare on the measures in @sec-measures. Update effort is the number of (error, guardrail) pairs of each type and the cost of the updates they cause, against all-on.
 
 = RQ3: agentic and MCP inputs <sec-rq3>
 
@@ -279,7 +279,7 @@ Each guardrail reads the text that holds the attack: the request, the tool outpu
 
 - Each round may yield few real missed attacks, so most of the update data for missed attacks would be generated. Results on real Aegis prompts are the ones to trust.
 - Compared with veto voting, majority voting can allow attacks stopped by only one guardrail.
-- RQ2's labels come from batch updates: whether a guardrail fixes a missed attack also depends on the other missed attacks in the batch.
+- RQ2's labels come from batch updates: whether a guardrail fixes an error also depends on the other errors in the batch.
 - Repeated warm starts may make PIGuard drift.
 - AdaSteer's steering was fitted to make the responder refuse, not to make its verdict correct. Its round 0 verdicts may be weak, and a strength-only refit cannot fix prompts that no allowed strength flips.
 - Tool outputs and tool descriptions can be longer than PIGuard's 512-token limit. We report how many RQ3 inputs are cut.

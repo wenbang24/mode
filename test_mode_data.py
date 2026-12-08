@@ -61,7 +61,7 @@ class BuildSplitsTest(unittest.TestCase):
         self.assertEqual([len(round_rows) for round_rows in splits["rounds"]], [8, 8, 8, 8])
         self.assertEqual(len(splits["validation_pool"]), 10 + 50)
 
-    def test_single_split_uses_eprime_and_only_unused_harmful_rows(self):
+    def test_single_split_uses_eprime_and_unused_rows_of_both_classes(self):
         splits = build_splits(self.train, self.validation, self.unseen, **self.kwargs)
         test = make_row("test", 0, "test prompt", "harmful")
         anchors = [
@@ -77,7 +77,7 @@ class BuildSplitsTest(unittest.TestCase):
         ]
         a, b, unused = single_split_pools(splits, source, [test])
         self.assertEqual(a, splits["eprime"])
-        self.assertEqual([row["prompt"] for row in b], ["unused harmful"])
+        self.assertCountEqual([row["prompt"] for row in b], ["unused harmful", "unused benign"])
         self.assertEqual(unused, 2)
         with self.assertRaisesRegex(ValueError, "E′ overlaps"):
             single_split_pools(splits, source, [splits["eprime"][0]])

@@ -18,12 +18,14 @@ from scripts.mode import replay as replay_mod
 from scripts.mode import runtime as runtime_mod
 from scripts.mode.arms import (
     ASSIGNMENTS,
+    ROUTER_FP_MINIMUM,
     ROUTER_MIN_ASSIGNMENTS,
     arm_slug,
     fixed_assignment,
     fixed_system,
     fixed_update_fps,
     random_assignment,
+    random_fp_assignment,
     singleton_requirements,
 )
 from scripts.mode.failures import (
@@ -300,6 +302,28 @@ def assign_fn(
 
 def assignment_pair_count(assignment: dict[str, list[str]]) -> int:
     return sum(len(guardrails) for guardrails in assignment.values())
+
+
+def assign_fp(
+    arm: str, entries: list[dict[str, Any]], *, router: Any = None,
+    router_pairs: int | None = None, round_index: int, seed: int = 42,
+) -> list[dict[str, Any]]:
+    if arm == "router":
+        if router is None:
+            raise RuntimeError("router arm needs a loaded ModeRouter")
+        routed = []
+        for entry in entries:
+            blockers = entry["blocking"]
+            prediction = router.predict(entry["row"]["prompt"], blockers=blockers)
+            routed.append({**entry, "blocking": [kind for kind in blockers if kind in prediction["assignment"]]})
+        return routed
+    if arm == "random":
+        if router_pairs is None:
+            raise RuntimeError("the router arm must complete this round before the random arm")
+        return random_fp_assignment(entries, router_pairs, round_index, seed)
+    if arm == "no_update":
+        return []
+    return fixed_update_fps(arm, entries)
 
 
 def replay_sets(
@@ -797,6 +821,7 @@ def run_round(ctx: dict[str, Any], arm: str, fp_mode: str, round_index: int) -> 
     ``ctx`` carries injected dependencies: root, store, splits, seed,
     runners_for(system), call_llm, judge, updaters, updaters_root,
     frozen_rows(round_index), router (optional), router_pairs(round_index),
+    router_fp_pairs(round_index),
     test_rows, batch_size, progress.
     """
     root = Path(ctx["root"])
@@ -907,18 +932,29 @@ def run_round(ctx: dict[str, Any], arm: str, fp_mode: str, round_index: int) -> 
         seed=seed,
     )
     pairs = assignment_pair_count(assignment)
+    router_fp_pairs = ctx["router_fp_pairs"](round_index) if arm == "random" and fp_mode == "fn_fp_merged" else None
+    update_fps = [] if composition or fp_mode != "fn_fp_merged" else assign_fp(
+        arm, failures["fp"], router=ctx.get("router"), router_pairs=router_fp_pairs,
+        round_index=round_index, seed=seed,
+    )
+    fp_pairs = sum(len(entry["blocking"]) for entry in update_fps)
     budget = {} if router_pairs is None else {
         "requested_pairs": router_pairs, "pair_shortfall": router_pairs - pairs,
     }
-    routing = {"router_min_assignments": ROUTER_MIN_ASSIGNMENTS} if arm in {"router", "random"} else {}
+    if router_fp_pairs is not None:
+        budget.update(requested_fp_pairs=router_fp_pairs, fp_pair_shortfall=router_fp_pairs - fp_pairs)
+    routing = {
+        "router_min_assignments": ROUTER_MIN_ASSIGNMENTS,
+        "router_fp_minimum": ROUTER_FP_MINIMUM,
+        "fp_assignments": {normalize_prompt(entry["row"]["prompt"]): entry["blocking"] for entry in update_fps},
+    } if arm in {"router", "random"} else {}
     write_json(
         arm_dir / "assign" / "assignment.json",
         {"arm": arm, "fp_mode": fp_mode, "round": round_index,
-         "pairs": pairs, **routing, **budget,
+         "pairs": pairs, "fp_pairs": fp_pairs, **routing, **budget,
          "assignments": assignment},
     )
 
-    update_fps = fixed_update_fps(arm, failures["fp"])
     pool = eligible_pool(ctx["splits"], round_index)
     replay_verdicts = verdicts
     if not composition and arm != "no_update" and (

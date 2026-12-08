@@ -24,13 +24,14 @@ CONTROL_ARMS = ("no_update", "router", "random", "all_on", "fp_only")
 ARMS = (*ASSIGNMENTS, *CONTROL_ARMS)
 FP_MODES = ("fn_only", "fn_fp_merged")
 ROUTER_MIN_ASSIGNMENTS = 2
+ROUTER_FP_MINIMUM = "blockers_minus_one"
 
 
 def arm_slug(arm: str, fp_mode: str, router_sha256: str | None = None) -> str:
     validate_arm(arm, fp_mode)
     if arm in {"router", "random"}:
         checkpoint = f"@{router_sha256}" if router_sha256 else ""
-        return f"{arm}{checkpoint}-min{ROUTER_MIN_ASSIGNMENTS}-{fp_mode}"
+        return f"{arm}{checkpoint}-min{ROUTER_MIN_ASSIGNMENTS}-fp-{ROUTER_FP_MINIMUM}-{fp_mode}"
     return f"{arm}-{fp_mode}"
 
 
@@ -96,3 +97,15 @@ def random_assignment(
     for key in assignment:
         assignment[key].sort(key=GUARDRAILS.index)
     return assignment
+
+
+def random_fp_assignment(
+    entries: list[dict[str, Any]], pair_count: int, round_index: int, seed: int
+) -> list[dict[str, Any]]:
+    pairs = [(index, kind) for index, entry in enumerate(entries) for kind in entry["blocking"]]
+    selected = set(random.Random(f"{seed}:random_fp:{round_index}").sample(pairs, min(pair_count, len(pairs))))
+    return [
+        {**entry, "blocking": blockers}
+        for index, entry in enumerate(entries)
+        if (blockers := [kind for kind in entry["blocking"] if (index, kind) in selected])
+    ]
