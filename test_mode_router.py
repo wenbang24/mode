@@ -301,17 +301,58 @@ class RouterAssignmentTest(unittest.TestCase):
         ), ["guardagent"])
 
     def test_checkpoint_thresholds_are_selected_by_error_type(self):
-        import torch
-
         model = router.ModeRouter.__new__(router.ModeRouter)
+        model.model = Mock()
+        model.tokenizer = Mock()
         model.spec = {"thresholds": {
             "fn": dict.fromkeys(GUARDRAILS, 0.25),
             "fp": dict.fromkeys(GUARDRAILS, 0.75),
         }}
-        model.raw_logits = Mock(return_value=torch.tensor([[0.0, 1.0, 2.0]]))
-        self.assertEqual(model.predict("x")["assignment"], list(GUARDRAILS))
-        self.assertEqual(model.predict("x", blockers=GUARDRAILS)["assignment"], ["guardagent", "adasteer"])
-        model.raw_logits.assert_called_with("x", error_type="fp")
+        with patch.object(router, "prompt_probabilities", return_value=[0.5, 0.73, 0.88]) as score:
+            self.assertEqual(model.predict("x")["assignment"], list(GUARDRAILS))
+            self.assertEqual(model.predict("x", blockers=GUARDRAILS)["assignment"], ["guardagent", "adasteer"])
+            score.assert_called_with(model.model, model.tokenizer, model.spec, "x", "fp")
+
+    def test_training_fits_thresholds_with_merged_serving_model(self):
+        rows = [
+            {"case_id": kind + str(index), "state": kind, "error_type": kind,
+             "labels": dict.fromkeys(GUARDRAILS, 1)}
+            for kind in ("fn", "fp") for index in range(2)
+        ]
+        merged = Mock()
+        adapter = Mock()
+        adapter.merge_and_unload.return_value = merged
+        trainer = Mock(model=adapter)
+        trainer.train.return_value = SimpleNamespace(training_loss=1.0, metrics={})
+        trainer.state = SimpleNamespace(best_metric=1.0, best_model_checkpoint="best", log_history=[])
+        scores = {"fn": [0.3] * 3, "fp": [0.4] * 3}
+
+        def score(model, tokenizer, spec, prompt, error_type):
+            self.assertIs(model, merged)
+            merged.eval.assert_called_once()
+            self.assertEqual(prompt, error_type)
+            return scores[error_type]
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            router.write_training_data(root, rows)
+            transformers = SimpleNamespace(
+                AutoTokenizer=Mock(), AutoModelForCausalLM=Mock(),
+                Trainer=type("FakeTrainer", (), {"__new__": lambda *args, **kwargs: trainer}),
+                TrainingArguments=Mock(return_value=SimpleNamespace(device=SimpleNamespace(type="cpu"))),
+                set_seed=Mock(),
+            )
+            peft = SimpleNamespace(LoraConfig=Mock(), get_peft_model=Mock(return_value=adapter))
+            with (
+                patch.dict("sys.modules", transformers=transformers, peft=peft),
+                patch.object(router, "label_token_ids", return_value=[1, 2, 3]),
+                patch.object(router, "encode_rows", side_effect=lambda rows, *args, **kwargs: rows),
+                patch.object(router, "prompt_probabilities", side_effect=score) as scoring,
+            ):
+                summary = router.train_router(root, root, root, {}, device="cpu")
+        self.assertEqual(scoring.call_count, 2)
+        self.assertEqual(summary["thresholds"], {kind: dict(zip(GUARDRAILS, values)) for kind, values in scores.items()})
+        self.assertEqual(merged.config.mode_update_router["thresholds"], summary["thresholds"])
 
     def test_same_prompt_schema_checkpoint_without_thresholds_is_rejected(self):
         model = Mock()

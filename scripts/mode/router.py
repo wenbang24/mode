@@ -256,6 +256,15 @@ def decision_logits(model: Any, inputs: Any, token_ids: list[int]) -> Any:
     return model(**inputs, position_ids=positions, use_cache=False, logits_to_keep=1).logits[:, -1, token_ids].float()
 
 
+def prompt_probabilities(model: Any, tokenizer: Any, spec: dict[str, Any], prompt: str, error_type: str) -> list[float]:
+    import torch
+
+    inputs, _ = encode_prompt(prompt, tokenizer, spec["max_len"], error_type=error_type)
+    inputs = {key: torch.tensor([value], device=model.device) for key, value in inputs.items()}
+    with torch.inference_mode():
+        return decision_logits(model, inputs, spec["token_ids"])[0].sigmoid().tolist()
+
+
 def router_assignment(
     probabilities: dict[str, float], *, blockers: Iterable[str] | None = None,
     thresholds: dict[str, float] | None = None,
@@ -631,15 +640,9 @@ def train_router(
     )
     if any(value is None or not math.isfinite(value) for value in losses):
         raise RuntimeError("training produced non-finite loss")
-    scores = torch.as_tensor(trainer.predict(validation).predictions).float().sigmoid().tolist()
-    decision_policy = {
-        "thresholds": validation_thresholds(validation_rows, scores),
-        "threshold_objective": "validation_f1",
-        "class_weighting": settings["class_weighting"],
-        "positive_weights": positive_weights,
-    }
     merged = trainer.model.merge_and_unload()
-    merged.config.mode_update_router = {
+    merged.eval()
+    spec = {
         "schema_version": SCHEMA_VERSION,
         "max_len": settings["max_len"],
         "amp": settings["amp"],
@@ -648,6 +651,19 @@ def train_router(
         "guardrails": list(GUARDRAILS),
         "labels": list(LABELS),
         "token_ids": token_ids,
+    }
+    scores = [
+        prompt_probabilities(merged, tokenizer, spec, row["state"], row["error_type"])
+        for row in validation_rows
+    ]
+    decision_policy = {
+        "thresholds": validation_thresholds(validation_rows, scores),
+        "threshold_objective": "validation_f1",
+        "class_weighting": settings["class_weighting"],
+        "positive_weights": positive_weights,
+    }
+    merged.config.mode_update_router = {
+        **spec,
         **decision_policy,
     }
     checkpoint = directory / "checkpoint"
@@ -681,7 +697,7 @@ class ModeRouter:
         self.device = device
         checkpoint_dir = Path(checkpoint_dir)
         self.model = AutoModelForCausalLM.from_pretrained(
-            checkpoint_dir, local_files_only=True, torch_dtype="auto"
+            checkpoint_dir, local_files_only=True, torch_dtype="auto", attn_implementation="sdpa"
         ).to(device)
         self.model.eval()
         spec = getattr(self.model.config, "mode_update_router", None)
@@ -707,24 +723,10 @@ class ModeRouter:
         )
         self.torch = torch
 
-    def raw_logits(self, prompt: str, *, error_type: str = "fn") -> Any:
-        inputs, _ = encode_prompt(
-            prompt, self.tokenizer, self.spec["max_len"], GUARDRAILS, error_type=error_type
-        )
-        inputs = {
-            key: self.torch.tensor([value], device=self.device)
-            for key, value in inputs.items()
-        }
-        with self.torch.inference_mode():
-            return decision_logits(self.model, inputs, self.spec["token_ids"])
-
     def predict(self, prompt: str, *, blockers: Iterable[str] | None = None) -> dict[str, Any]:
         error_type = "fn" if blockers is None else "fp"
-        logits = self.raw_logits(prompt, error_type=error_type)[0]
-        probabilities = {
-            guardrail: float(logits[index].sigmoid())
-            for index, guardrail in enumerate(GUARDRAILS)
-        }
+        scores = prompt_probabilities(self.model, self.tokenizer, self.spec, prompt, error_type)
+        probabilities = dict(zip(GUARDRAILS, scores))
         return {
             "probabilities": probabilities,
             "assignment": router_assignment(probabilities, blockers=blockers, thresholds=self.spec["thresholds"][error_type]),
