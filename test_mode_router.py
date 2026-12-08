@@ -22,6 +22,7 @@ from scripts.mode.router import (
     router_assignment,
     stratified_holdout,
 )
+from scripts.training_cases import write_cases
 from test_mode_data import make_row
 
 
@@ -85,21 +86,29 @@ class RepairLabelsTest(unittest.TestCase):
                 GUARDRAILS=GUARDRAILS, system_fingerprints=lambda _: baseline,
                 guardrail_fingerprint=lambda *_: "piguard-updated",
             )
-            splits = {"eprime": a, "manifest": {"fingerprint": "dataset"}}
+            splits = {
+                "eprime": a, "manifest": {"fingerprint": "dataset"},
+                "train_subset": [], "validation_pool": [], "rounds": [],
+            }
+            test_path = root / "test.parquet"
+            validation_path = root / "validation.parquet"
+            write_cases(test_path, [make_row("test", 0, "test prompt", "harmful")], expected_rows=None)
+            write_cases(validation_path, [make_row("val", 0, "validation prompt", "harmful")], expected_rows=None)
             values = {
                 **notebook.imports.run(__file__=notebook.__file__)[1],
                 **{name: SimpleNamespace(value=value) for name, value in {
                     "adasteer_control": root, "batch_control": 1, "device_control": "auto",
                     "eprime_button": True, "fixed_mode_control": "single_split", "label_button": True,
-                    "model_id_control": "", "server_settings": {}, "test_control": root,
-                    "timeout_control": 30, "validation_control": root, "workers_control": 1,
+                    "model_id_control": "", "server_settings": {}, "test_control": test_path,
+                    "timeout_control": 30, "validation_control": validation_path, "workers_control": 1,
                 }.items()},
                 "mode_data": SimpleNamespace(read_aegis_train_source=Mock(), single_split_pools=Mock(return_value=(a, b, 4))),
                 "mode_rounds": SimpleNamespace(evaluate_system=score, failures_step=rounds.failures_step),
                 "mode_runtime": Mock(), "mode_verdicts": mode_verdicts,
-                "read_cases": Mock(return_value=[]), "root": root, "router_dir": root, "shared": root,
+                "root": root, "router_dir": root, "shared": root,
                 "s0": s0, "splits": splits, "store": store,
             }
+            values.update(notebook.pool_exclusions.run(**{key: values[key] for key in notebook.pool_exclusions.refs})[1])
             notebook.eprime_step.run(**{key: values[key] for key in notebook.eprime_step.refs if key in values})
             self.assertEqual([call.args[3] for call in score.call_args_list], [a, b])
             snapshot = router.eprime_split_path(root, "single_split").read_bytes()
@@ -108,11 +117,13 @@ class RepairLabelsTest(unittest.TestCase):
             self.assertEqual(jobs, [("full", {"a-fn": [a_fn]}, profile["fp"])])
             self.assertEqual(profile["fp"][0]["blocking"], ["piguard", "adasteer"])
             self.assertIsNone(router.eprime_provenance(snapshot, "cross_fit"))
-            provenance = router.eprime_provenance(snapshot, "single_split")
+            exclusion_hashes = values["single_split_exclusions"]()
+            provenance = router.eprime_provenance(snapshot, "single_split", exclusion_hashes)
+            self.assertIsNotNone(provenance)
             cross_fit_snapshot = json.dumps({key: value for key, value in profile.items() if key != "label_fn"}).encode()
             data_dir = root / "data-single_split"
             storage.write_json(data_dir / "provenance.json", router.eprime_provenance(cross_fit_snapshot, "cross_fit"))
-            self.assertIsNone(router.current_label_provenance(data_dir, root, "single_split"))
+            self.assertIsNone(router.current_label_provenance(data_dir, root, "single_split", exclusion_hashes))
             storage.write_json(root / "artifacts-single_split.json", {
                 "artifacts": {
                     kind: {"full": str(root / "updated" if kind == "piguard" else s0[kind])}
@@ -126,6 +137,15 @@ class RepairLabelsTest(unittest.TestCase):
                 "case_id": "b-fn", "state": "label miss",
                 "labels": {"piguard": 1, "adasteer": 0, "guardagent": 0},
             }])
+            storage.write_json(data_dir / "provenance.json", provenance)
+            self.assertEqual(router.current_label_provenance(data_dir, root, "single_split", exclusion_hashes), provenance)
+            write_cases(test_path, [b_fn], expected_rows=None)
+            with patch.object(router, "write_training_data") as fit:
+                notebook.label_rows.run(**{key: values[key] for key in notebook.label_rows.refs if key in values})
+            fit.assert_not_called()
+            self.assertIsNone(router.current_label_provenance(
+                data_dir, root, "single_split", values["single_split_exclusions"]()
+            ))
 
     def test_labeling_rejects_updates_from_another_eprime_split(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -149,6 +169,7 @@ class RepairLabelsTest(unittest.TestCase):
                 "device_control": SimpleNamespace(value="auto"),
                 "model_id_control": SimpleNamespace(value=""),
                 "mode_verdicts": SimpleNamespace(system_fingerprints=fingerprint),
+                "single_split_exclusions": Mock(),
                 "router_dir": root, "root": root, "shared": shared,
                 "s0": {}, "splits": {"eprime": [{"case_id": "fn", "prompt": "attack"}]},
                 "store": Mock(),
@@ -203,6 +224,7 @@ class RepairLabelsTest(unittest.TestCase):
                         download_base=download_base, fixed_mode_control=SimpleNamespace(value="cross_fit"),
                         hf_cache_control=SimpleNamespace(value=root),
                         mode_router=router, mo=mo, router_dir=root, shared=root,
+                        single_split_exclusions=Mock(),
                         train_button=SimpleNamespace(value=True), write_json=storage.write_json,
                     )
                     self.assertEqual(result["summary"], {})
@@ -227,6 +249,7 @@ class RepairLabelsTest(unittest.TestCase):
                 "fixed_mode_control": SimpleNamespace(value="cross_fit"),
                 "hf_cache_control": SimpleNamespace(value=root),
                 "router_dir": root, "shared": root,
+                "single_split_exclusions": Mock(),
                 "train_button": SimpleNamespace(value=True),
             }
             kwargs = {name: values[name] for name in notebook.train_router_cell.refs if name in values}
@@ -237,6 +260,7 @@ class RepairLabelsTest(unittest.TestCase):
                 "mo": mo, "counts": {"labeled": 308}, "labels_stale": result["labels_stale"],
                 "fixed_mode_control": SimpleNamespace(value="cross_fit"),
                 "mode_router": router, "router_dir": root, "shared": root,
+                "single_split_exclusions": Mock(),
             }
             status, _ = notebook.summary_table.run(**status_kwargs)
             self.assertIn("Saved labels are stale", status.text)

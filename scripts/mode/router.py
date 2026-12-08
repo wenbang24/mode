@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable
 
 from scripts.mode.failures import PRIMARY_VOTE
-from scripts.mode.verdicts import GUARDRAILS
+from scripts.mode.verdicts import GUARDRAILS, file_sha256
 from scripts.training_cases import normalize_prompt
 from scripts.mode.storage import append_jsonl, read_jsonl, write_json
 
@@ -224,12 +224,28 @@ def eprime_split_path(shared: Path, mode: str) -> Path:
     return shared / ("eprime_single_split.json" if mode == "single_split" else "eprime_split.json")
 
 
-def eprime_provenance(split_bytes: bytes, mode: str) -> dict[str, Any] | None:
+def single_split_exclusion_hashes(
+    splits: dict[str, Any], test_path: Path, validation_path: Path
+) -> dict[str, str] | None:
+    try:
+        hashes = {"test": file_sha256(test_path), "validation": file_sha256(validation_path)}
+    except OSError:
+        return None
+    for name in ("eprime", "train_subset", "validation_pool", "rounds"):
+        hashes[name] = hashlib.sha256(json.dumps(splits[name], sort_keys=True).encode()).hexdigest()
+    return hashes
+
+
+def eprime_provenance(
+    split_bytes: bytes, mode: str, exclusion_hashes: dict[str, str] | None = None
+) -> dict[str, Any] | None:
     split = json.loads(split_bytes)
     s0_fingerprints = split.get("s0_fingerprints")
     if not isinstance(s0_fingerprints, dict) or set(s0_fingerprints) != set(GUARDRAILS):
         return None
     if ("label_fn" in split) != (mode == "single_split"):
+        return None
+    if mode == "single_split" and (not exclusion_hashes or split.get("exclusion_hashes") != exclusion_hashes):
         return None
     if mode == "cross_fit":
         cross_fit_input = {
@@ -248,12 +264,14 @@ def eprime_provenance(split_bytes: bytes, mode: str) -> dict[str, Any] | None:
     }
 
 
-def current_label_provenance(data_dir: Path, shared: Path, mode: str) -> dict[str, Any] | None:
+def current_label_provenance(
+    data_dir: Path, shared: Path, mode: str, exclusion_hashes: dict[str, str] | None = None
+) -> dict[str, Any] | None:
     marker = data_dir / "provenance.json"
     split_path = eprime_split_path(shared, mode)
     if not marker.is_file() or not split_path.is_file():
         return None
-    provenance = eprime_provenance(split_path.read_bytes(), mode)
+    provenance = eprime_provenance(split_path.read_bytes(), mode, exclusion_hashes)
     return provenance if json.loads(marker.read_bytes()) == provenance else None
 
 

@@ -265,6 +265,16 @@ def eprime_controls(mo):
 
 
 @app.cell
+def pool_exclusions(Path, mode_router, splits, test_control, validation_control):
+    def single_split_exclusions():
+        return mode_router.single_split_exclusion_hashes(
+            splits, Path(test_control.value).expanduser(), Path(validation_control.value).expanduser()
+        )
+
+    return (single_split_exclusions,)
+
+
+@app.cell
 def eprime_step(
     GENERATION_SYSTEM_PROMPT,
     HARM_SYSTEM_PROMPT,
@@ -294,6 +304,7 @@ def eprime_step(
     s0,
     server_settings,
     shared,
+    single_split_exclusions,
     splits,
     store,
     test_control,
@@ -317,6 +328,7 @@ def eprime_step(
         else:
             _pool_a = splits["eprime"]
             if _mode == "single_split":
+                _exclusions = single_split_exclusions()
                 _held_out = [
                     row for control in (validation_control, test_control)
                     for row in read_cases(Path(control.value).expanduser(), expected_rows=None)
@@ -422,7 +434,11 @@ def eprime_step(
                     entry["row"]
                     for entry in mode_failures.failure_set(_pool_b, _verdicts_b)["fn"]
                 ]
-                _document.update({"label_fn": _label_fn, "label_pool_size": len(_pool_b)})
+                _document.update({
+                    "label_fn": _label_fn,
+                    "label_pool_size": len(_pool_b),
+                    "exclusion_hashes": _exclusions,
+                })
                 stats.update({
                     "pool_a_rows": len(_pool_a), "pool_b_rows": len(_pool_b),
                     "pool_b_misses": len(_label_fn), "unused_aegis_rows": _unused,
@@ -465,6 +481,7 @@ def updates_step(
     s0,
     server_settings,
     shared,
+    single_split_exclusions,
     splits,
     store,
     timeout_control,
@@ -496,7 +513,8 @@ def updates_step(
         if _split_path is not None:
             _split_bytes = _split_path.read_bytes()
             _eprime = json.loads(_split_bytes)
-            _provenance = mode_router.eprime_provenance(_split_bytes, _mode)
+            _exclusions = single_split_exclusions() if _mode == "single_split" else None
+            _provenance = mode_router.eprime_provenance(_split_bytes, _mode, _exclusions)
             if _provenance is None or "fp" not in _eprime or (
                 _mode in ("variants", "self") and not _eprime.get("variants_generated")
             ):
@@ -686,6 +704,7 @@ def label_rows(
     router_dir,
     s0,
     shared,
+    single_split_exclusions,
     splits,
     store,
     write_json,
@@ -698,7 +717,8 @@ def label_rows(
         _split_path = mode_router.eprime_split_path(shared, _mode)
         _manifest = json.loads(artifacts_path.read_bytes()) if artifacts_path.is_file() else None
         _split_bytes = _split_path.read_bytes() if _split_path.is_file() else None
-        _provenance = mode_router.eprime_provenance(_split_bytes, _mode) if _split_bytes is not None else None
+        _exclusions = single_split_exclusions() if _mode == "single_split" else None
+        _provenance = mode_router.eprime_provenance(_split_bytes, _mode, _exclusions) if _split_bytes is not None else None
         if _manifest is None or _split_bytes is None:
             _view = mo.callout("Run the S′₁ updates first.", kind="warn")
         elif _provenance is None or _manifest.get("provenance") != _provenance:
@@ -830,6 +850,7 @@ def train_router_cell(
     mo,
     router_dir,
     shared,
+    single_split_exclusions,
     train_button,
     write_json,
 ):
@@ -838,10 +859,11 @@ def train_router_cell(
     _view = None
     if train_button.value:
         _mode = fixed_mode_control.value
+        _exclusions = single_split_exclusions() if _mode == "single_split" else None
         data_dir = router_dir / f"data-{_mode}"
         if not (data_dir / "train.jsonl").exists():
             _view = mo.callout("Run the labeling step first.", kind="warn")
-        elif (_provenance := mode_router.current_label_provenance(data_dir, shared, _mode)) is None:
+        elif (_provenance := mode_router.current_label_provenance(data_dir, shared, _mode, _exclusions)) is None:
             labels_stale = True
             _view = mo.callout("Rebuild the labels for the current majority-vote E′ split before training.", kind="warn")
         else:
@@ -876,11 +898,16 @@ def train_router_cell(
 
 
 @app.cell
-def summary_table(mo, counts, fixed_mode_control, labels_stale, mode_router, router_dir, shared):
+def summary_table(mo, counts, fixed_mode_control, labels_stale, mode_router, router_dir, shared, single_split_exclusions):
     _rows = [{"metric": key, "value": value} for key, value in counts.items()]
     _mode = fixed_mode_control.value
     _data_dir = router_dir / f"data-{_mode}"
-    if (labels_stale or _rows) and mode_router.current_label_provenance(_data_dir, shared, _mode) is None:
+    if labels_stale or _rows:
+        _exclusions = single_split_exclusions() if _mode == "single_split" else None
+        _stale = mode_router.current_label_provenance(_data_dir, shared, _mode, _exclusions) is None
+    else:
+        _stale = False
+    if _stale:
         _status = mo.callout("Saved labels are stale. Rebuild labels for the current E′ split.", kind="warn")
     else:
         _status = mo.ui.table(_rows) if _rows else mo.md("No labels written yet.")
