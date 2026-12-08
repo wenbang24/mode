@@ -60,7 +60,7 @@ We ask three research questions (RQ1 to RQ3):
   [Router pool],
   [Two disjoint pools for expert updates and router labels (@sec-rq2).],
 
-  [Rewording], [A generated version of a benign prompt that the system blocked (@sec-round).],
+  [Balancing prompt], [A new benign prompt in the same category as a false block (@sec-round).],
 
   [Assignment],
   [The guardrails an error is used to update, for example PIGuard + GuardAgent.],
@@ -150,7 +150,7 @@ Then rerun `_tune_rd` and `_tune_hd`, which try a 3 × 3 grid of slope and offse
     ),
     node(
       (0, 2),
-      [*Update offline* \ with benign rewordings \ as needed, plus replay (@sec-update)],
+      [*Update offline* \ with extra benign prompts \ as needed, plus replay (@sec-update)],
       fill: c-model,
       name: <upd>,
     ),
@@ -202,7 +202,7 @@ Training the starting system on a subset of Aegis train makes it weaker, so roun
 
 *Missed attacks.* Train only on real missed attacks. If the round has misses from at least two Aegis categories, pick one category using the round seed and keep its misses out of training.
 
-*False blocks.* Use the real false blocks assigned to each guardrail. If a guardrail gets fewer false blocks than missed attacks, Qwen3.8-27B tries to close the gap by rewording its assigned false blocks. Remove duplicates and check that the rewordings are benign. Keep only rewordings that the current majority and the receiving guardrail still block. Stop adding them once the counts match or no eligible rewordings remain.
+*False blocks.* Use the real false blocks assigned to each guardrail. If a guardrail gets fewer false blocks than missed attacks, use its assigned false blocks as examples for Qwen3.8-27B. Ask for new benign prompts in the same category, not paraphrases. Remove duplicates and check that the new prompts are benign. A guardrail can train on a new prompt only if both it and the current majority block that prompt. Stop adding prompts once the counts match or no eligible prompts remain.
 
 = Measures <sec-measures>
 
@@ -225,7 +225,7 @@ Round 1 shows what a single round of updates repairs and breaks. Rounds 2–4 sh
 
 = RQ2: routing the updates <sec-rq2>
 
-*Evaluation rounds.* RQ2 runs the same round as RQ1, but a router assigns errors instead of a fixed arm. The round uses the same rules for real misses, false-block rewordings, replay, and scoring. The router assigns enough guardrails that their updates could change the majority vote. That is a minimum for training assignments, not a guarantee that the verdict will change.
+*Evaluation rounds.* RQ2 runs the same round as RQ1, but a router assigns errors instead of a fixed arm. The round uses the same rules for real misses, balancing false blocks, replay, and scoring. The router assigns enough guardrails that their updates could change the majority vote. That is a minimum for training assignments, not a guarantee that the verdict will change.
 
 For each error that can be used for training, the router keeps every eligible guardrail that meets its own threshold. If too few qualify, it adds the remaining eligible guardrails in order of highest score.
 
