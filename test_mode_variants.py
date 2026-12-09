@@ -181,7 +181,7 @@ class GenerationTest(unittest.TestCase):
             raw = Path(temp) / "variants_raw.jsonl"
             deduped = Path(temp) / "variants_deduped.jsonl"
             results = variants.run_generation(requests, [row], raw, deduped, [], call, workers=1)
-            saved = {record["request_id"]: record for record in map(json.loads, raw.read_text().splitlines())}
+            saved = {record["request_id"]: record for record in map(json.loads, raw.read_text().strip().split("\n"))}
             self.assertEqual(len(saved), 2)
             self.assertEqual(saved[requests[0]["request_id"]]["generation_error"], "invalid JSON")
             self.assertEqual([r["prompt"] for r in results], ["usable variant"])

@@ -1191,7 +1191,7 @@ def _load_cache(path: Path, fingerprint: str) -> dict[str, dict[str, Any]]:
     if not path.exists():
         return {}
     cached: dict[str, dict[str, Any]] = {}
-    for line_number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+    for line_number, line in enumerate(path.read_text(encoding="utf-8").split("\n"), 1):
         if not line.strip():
             continue
         try:
