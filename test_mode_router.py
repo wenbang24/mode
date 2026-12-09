@@ -289,6 +289,14 @@ class StratifiedHoldoutTest(unittest.TestCase):
                     ["fn", "fp"],
                 )
 
+    def test_jsonl_round_trip_preserves_unicode_line_separators_in_a_prompt(self):
+        rows = [{"prompt": "first\u2028second\u0085third"}, {"prompt": "another prompt"}]
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "train.jsonl"
+            for row in rows:
+                storage.append_jsonl(path, row)
+            self.assertEqual(storage.read_jsonl(path), rows)
+
     def test_training_encoding_has_distinct_questions_for_each_error_type(self):
         tokenizer = Mock()
         tokenizer.apply_chat_template.side_effect = lambda messages, **kwargs: messages[1]["content"]

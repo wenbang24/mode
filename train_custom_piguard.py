@@ -324,7 +324,7 @@ def _():
             return []
         rows = []
         for line_number, line in enumerate(
-            path.read_text(encoding="utf-8").splitlines(), 1
+            path.read_text(encoding="utf-8").split("\n"), 1
         ):
             if line.strip():
                 try:
