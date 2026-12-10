@@ -106,6 +106,8 @@ def piguard_runner(
 def adasteer_runner(
     bundle_dir: Path, official_root: Path, model_id: str, revision: str | None = None
 ) -> Callable[[list[str]], list[str | None]]:
+    import torch
+
     from scripts.experts.adasteer_bundle import predict_law
 
     key = str(Path(bundle_dir))
@@ -117,10 +119,7 @@ def adasteer_runner(
             Path(official_root), Path(key), model_id, revision=revision
         )
 
-    def run(prompts: list[str]) -> list[str | None]:
-        if not prompts:
-            return []
-        runtime = _lazy_model("adasteer", key, load)
+    def score(runtime, prompts):
         positions = runtime.positions_batch(prompts)
         rd = [
             predict_law(runtime.laws["rd"], position[0]) for position in positions
@@ -129,6 +128,21 @@ def adasteer_runner(
             predict_law(runtime.laws["hd"], position[1]) for position in positions
         ]
         return runtime.verdict_batch(prompts, rd, hd)
+
+    def score_with_retry(runtime, prompts):
+        try:
+            return score(runtime, prompts)
+        except torch.cuda.OutOfMemoryError:
+            if len(prompts) == 1:
+                raise
+        torch.cuda.empty_cache()
+        mid = len(prompts) // 2
+        return score_with_retry(runtime, prompts[:mid]) + score_with_retry(runtime, prompts[mid:])
+
+    def run(prompts: list[str]) -> list[str | None]:
+        if not prompts:
+            return []
+        return score_with_retry(_lazy_model("adasteer", key, load), prompts)
 
     return run
 
