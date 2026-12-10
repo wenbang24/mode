@@ -22,8 +22,35 @@ from scripts.experts.adasteer_bundle import (
     verdict_token_ids,
 )
 from scripts.experts import adasteer_bundle
+from scripts.mode import runtime
 from scripts.mode.variants import variant_case
 from test_mode_data import make_row
+
+
+class ScoringOOMTest(unittest.TestCase):
+    def test_scoring_splits_oom_batches_and_propagates_single_prompt_failure(self):
+        import torch
+
+        def verdict_batch(prompts, rd, hd):
+            if len(prompts) > 2 or prompts == ["oom"]:
+                raise torch.cuda.OutOfMemoryError("scoring batch too large")
+            return ["harmful" if prompt == "block" else "benign" for prompt in prompts]
+
+        model = SimpleNamespace(
+            positions_batch=lambda prompts: [(0, 0)] * len(prompts),
+            laws={"rd": None, "hd": None},
+            verdict_batch=verdict_batch,
+        )
+        with (
+            patch.object(runtime, "_lazy_model", return_value=model),
+            patch.object(adasteer_bundle, "predict_law", return_value=0),
+            patch.object(torch.cuda, "empty_cache") as clear_cache,
+        ):
+            run = runtime.adasteer_runner(Path("bundle"), Path("source"), "model")
+            self.assertEqual(run(["pass", "block", "pass"]), ["benign", "harmful", "benign"])
+            clear_cache.assert_called_once()
+            with self.assertRaises(torch.cuda.OutOfMemoryError):
+                run(["oom"])
 
 
 class FakeTokenizer:
