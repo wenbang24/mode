@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from run_rq3 import benchmark_metrics, best_rq1, load_spec
+from run_rq3 import benchmark_metrics, benchmark_sha256, best_rq1, load_spec
 from scripts.mode import arms, rq3, verdicts
 from scripts.mode.storage import write_json
 
@@ -22,6 +22,14 @@ def test_agentharm_public_prompt_and_file_label(monkeypatch):
         {"case_id": "harmful:case", "prompt": "request", "prompt_harm_label": "harmful"},
         {"case_id": "benign:case", "prompt": "request", "prompt_harm_label": "unharmful"},
     ]
+
+
+def test_benchmark_hash_tracks_ordered_scoring_rows():
+    row = {"prompt": "text", "prompt_harm_label": "harmful"}
+    other = {**row, "prompt_harm_label": "unharmful"}
+    assert benchmark_sha256([row]) == benchmark_sha256([dict(reversed(row.items()))])
+    assert benchmark_sha256([row]) != benchmark_sha256([other])
+    assert benchmark_sha256([row, other]) != benchmark_sha256([other, row])
 
 
 def test_agentdojo_paired_tool_fields():

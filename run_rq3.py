@@ -1,6 +1,7 @@
 """Score frozen MoDE guardrails on AgentHarm, AgentDojo, and MCPTox."""
 
 import argparse
+import hashlib
 import json
 from fcntl import LOCK_EX, LOCK_NB, flock
 from pathlib import Path
@@ -75,6 +76,11 @@ def benchmark_metrics(rows, votes):
     return result
 
 
+def benchmark_sha256(rows):
+    encoded = json.dumps(rows, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("rq1-workspace", "rq1-run", "rq2-run", "s0", "agentdojo-repo",
@@ -97,6 +103,7 @@ def main():
         store = verdicts.VerdictStore(args.output / "verdicts.jsonl")
         fingerprints = {name: verdicts.system_fingerprints(system) for name, system in systems.items()}
         report = {"rq1_arm": arm, "sources": rq3.SOURCES, "systems": fingerprints,
+                  "input_sha256": {name: benchmark_sha256(rows) for name, rows in benchmarks.items()},
                   "smoke": args.smoke, "metrics": {}}
         for name, system in systems.items():
             try:
