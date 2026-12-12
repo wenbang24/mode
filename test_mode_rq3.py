@@ -4,7 +4,10 @@ from pathlib import Path
 
 import pytest
 
-from run_rq3 import benchmark_metrics, benchmark_sha256, best_rq1, load_spec, rq2_round4
+from run_rq3 import (
+    FROZEN_S0_FINGERPRINTS, benchmark_metrics, benchmark_sha256, best_rq1, load_spec,
+    rq2_round4, validate_s0,
+)
 from scripts.mode import arms, rounds, rq3, verdicts
 from scripts.mode.storage import write_json
 
@@ -121,6 +124,15 @@ def test_spec_relocation_with_relative_destination(tmp_path, monkeypatch):
     assert list(moved.values()) == [
         str(tmp_path / "restored/relative"), str(tmp_path / "restored/bundle"), "/elsewhere/policy",
     ]
+
+
+def test_frozen_s0_is_verified_without_recipe(tmp_path, monkeypatch):
+    fingerprints = FROZEN_S0_FINGERPRINTS.copy()
+    monkeypatch.setattr(verdicts, "system_fingerprints", lambda system: fingerprints)
+    validate_s0({}, tmp_path)
+    fingerprints["piguard"] = "wrong"
+    with pytest.raises(ValueError, match="S0 does not match"):
+        validate_s0({}, tmp_path)
 
 
 def test_majority_requires_every_verdict():

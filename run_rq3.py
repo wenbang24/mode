@@ -11,6 +11,12 @@ from scripts.mode.failures import PRIMARY_VOTE
 from scripts.mode.storage import write_json
 from scripts.training_cases import normalize_prompt
 
+FROZEN_S0_FINGERPRINTS = {
+    "piguard": "02b0eb001ddd28bac15629b1fa250366bbdd3b7b6bcc0fddecf329ba98f637b1",
+    "adasteer": "fa5004869663396ee1107eab7560d5e8c02e2f8f4f017af0ca8e659cc7ca9720",
+    "guardagent": "d4557b6b1a2231356117d297cb620c7cab7203291657d804aeeaf842357cbeb4",
+}
+
 
 def read_json(path):
     return json.loads(path.read_bytes())
@@ -86,12 +92,19 @@ def load_spec(path, base, *, move_from=None):
     return system
 
 
+def validate_s0(s0, rq1_run):
+    recipe = rq1_run / "recipe.json"
+    fingerprints = verdicts.system_fingerprints(s0)
+    if fingerprints != FROZEN_S0_FINGERPRINTS or (
+        recipe.is_file() and read_json(recipe)["s0_fingerprints"] != fingerprints
+    ):
+        raise ValueError("S0 does not match the frozen RQ1 recipe")
+
+
 def frozen_systems(args):
     rq1_origin = Path("/workspace/mode")
     s0 = load_spec(args.s0, args.rq1_workspace, move_from=rq1_origin)
-    recipe = args.rq1_run / "recipe.json"
-    if recipe.is_file() and read_json(recipe)["s0_fingerprints"] != verdicts.system_fingerprints(s0):
-        raise ValueError("S0 does not match the frozen RQ1 recipe")
+    validate_s0(s0, args.rq1_run)
     arm, (_, rq1_path) = best_rq1(args.rq1_run)
     rq1 = load_spec(rq1_path, args.rq1_workspace, move_from=rq1_origin)
     rq2_path = rq2_round4(args.rq2_run)
