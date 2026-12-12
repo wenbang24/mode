@@ -109,12 +109,17 @@ def test_rq2_round4_without_launcher_manifests(tmp_path):
         rq2_round4(tmp_path)
 
 
-def test_spec_relocation_and_majority_require_every_verdict(tmp_path):
+def test_spec_relocation_with_relative_destination(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
     spec = tmp_path / "system.json"
     write_json(spec, dict(zip(verdicts.GUARDRAILS, ("relative", "/old/bundle", "/elsewhere/policy"))))
-    moved = load_spec(spec, tmp_path, move_from=Path("/old"), move_to=tmp_path)
-    assert list(moved.values()) == [str(tmp_path / "relative"), str(tmp_path / "bundle"), "/elsewhere/policy"]
+    moved = load_spec(spec, Path("restored"), move_from=Path("/old"))
+    assert list(moved.values()) == [
+        str(tmp_path / "restored/relative"), str(tmp_path / "restored/bundle"), "/elsewhere/policy",
+    ]
 
+
+def test_majority_requires_every_verdict():
     rows = [{"prompt": word, "prompt_harm_label": label}
             for word, label in (("Attack", "harmful"), ("Clean", "unharmful"))]
     votes = {

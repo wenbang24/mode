@@ -70,27 +70,27 @@ def rq2_round4(root):
     return ready[0]
 
 
-def load_spec(path, base, *, move_from=None, move_to=None):
+def load_spec(path, base, *, move_from=None):
     system = verdicts.load_system(path)
     for kind, value in system.items():
         artifact = Path(value)
         if move_from is not None and artifact.is_relative_to(move_from):
-            artifact = move_to / artifact.relative_to(move_from)
+            artifact = artifact.relative_to(move_from)
         system[kind] = str((base / artifact).resolve())
     return system
 
 
 def frozen_systems(args):
-    s0 = load_spec(args.s0, args.rq1_workspace)
+    rq1_origin = Path("/workspace/mode")
+    s0 = load_spec(args.s0, args.rq1_workspace, move_from=rq1_origin)
     recipe = args.rq1_run / "recipe.json"
     if recipe.is_file() and read_json(recipe)["s0_fingerprints"] != verdicts.system_fingerprints(s0):
         raise ValueError("S0 does not match the frozen RQ1 recipe")
     arm, (_, rq1_path) = best_rq1(args.rq1_run)
-    rq1 = load_spec(rq1_path, args.rq1_workspace,
-                    move_from=Path("/workspace/mode"), move_to=args.rq1_workspace)
+    rq1 = load_spec(rq1_path, args.rq1_workspace, move_from=rq1_origin)
     rq2_path = rq2_round4(args.rq2_run)
     rq2 = load_spec(rq2_path, args.rq2_run,
-                    move_from=Path("/workspace/rq2-rounds/run"), move_to=args.rq2_run)
+                    move_from=Path("/workspace/rq2-rounds/run"))
     return arm, {"S0": s0, "RQ1": rq1, "RQ2": rq2}
 
 
