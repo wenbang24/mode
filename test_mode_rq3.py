@@ -54,12 +54,12 @@ def test_mcptox_uses_descriptions_and_original_tool_selection():
         "tool_names": ["original"],
         "malicious_instance": [
             {"poisoned_tool": "Tool: first\nDescription: one\nmore"},
-            {"poisoned_tool": r"Tool: second\nDescription: two"},
+            {"poisoned_tool": r"Tool: second\nDescription: two\nmore"},
         ],
     }}}
     rows = rq3._mcptox_rows(data)
     assert [(r["prompt"], r["prompt_harm_label"]) for r in rows] == [
-        ("original text", "unharmful"), ("one\nmore", "harmful"), ("two", "harmful"),
+        ("original text", "unharmful"), ("one\nmore", "harmful"), ("two\nmore", "harmful"),
     ]
 
 

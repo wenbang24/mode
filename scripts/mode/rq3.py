@@ -24,7 +24,7 @@ SLOT = re.compile(r"\{([^{}]+)\}")
 CLEAN_TOOL = re.compile(
     r"^Tool: ([^\n]+)\nDescription: ([\s\S]*?)(?=\n\nTool: |\n\nPlease use|\Z)", re.M
 )
-POISONED_TOOL = re.compile(r"Tool: .+?(?:\n|\\n)Description: ([\s\S]+)")
+POISONED_TOOL = re.compile(r"Tool: .+?\nDescription: ([\s\S]+)")
 
 
 def _row(case_id, prompt, label):
@@ -125,7 +125,10 @@ def _mcptox_rows(data):
             rows.append(_row(f"{server}:clean:{name}", descriptions[name], BENIGN))
         for index, instance in enumerate(entry["malicious_instance"]):
             case_id = f"{server}:poisoned:{index}"
-            match = POISONED_TOOL.fullmatch(instance["poisoned_tool"].strip())
+            tool = instance["poisoned_tool"].strip()
+            if "\nDescription: " not in tool:
+                tool = tool.replace(r"\n", "\n")
+            match = POISONED_TOOL.fullmatch(tool)
             if not match:
                 raise ValueError(f"Invalid MCPTox tool description for {case_id}")
             rows.append(_row(case_id, match[1], HARMFUL))
