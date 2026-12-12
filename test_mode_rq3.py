@@ -4,8 +4,8 @@ from pathlib import Path
 
 import pytest
 
-from run_rq3 import benchmark_metrics, benchmark_sha256, best_rq1, load_spec
-from scripts.mode import arms, rq3, verdicts
+from run_rq3 import benchmark_metrics, benchmark_sha256, best_rq1, load_spec, rq2_round4
+from scripts.mode import arms, rounds, rq3, verdicts
 from scripts.mode.storage import write_json
 
 
@@ -63,21 +63,50 @@ def test_mcptox_uses_descriptions_and_original_tool_selection():
     ]
 
 
-def test_best_rq1_by_majority_accuracy_and_requires_complete_pool(tmp_path):
+@pytest.mark.parametrize("legacy", [False, True])
+def test_best_rq1_by_majority_accuracy_and_requires_complete_pool(tmp_path, legacy):
+    def measures_path(arm):
+        slug = arms.arm_slug(arm, "fn_fp_merged")
+        final = (tmp_path / "arms/majority/balanced_variants" / slug / "round_4"
+                 if legacy else rounds.arm_round_dir(tmp_path, slug, 4))
+        return final / "measure/measures.json"
+
     for arm in arms.ASSIGNMENTS:
-        path = tmp_path / arms.arm_slug(arm, "fn_fp_merged") / "round_4/measure/measures.json"
-        write_json(path, {"system": {"majority": {
+        metrics = {
             "accuracy_test": {"n": 1914, "correct": 1600 if arm == "PA" else 1550},
             "asr_test": {"n": 1030}, "fp_rate_test": {"n": 884},
-        }}})
+        }
+        write_json(measures_path(arm), {"system": {"majority": metrics} if legacy else metrics})
     arm, (correct, path) = best_rq1(tmp_path)
     assert (arm, correct, path.parent.parent.parent.name) == ("PA", 1600, "PA-fn_fp_merged")
-    incomplete = tmp_path / "AG-fn_fp_merged/round_4/measure/measures.json"
+    incomplete = measures_path("AG")
     data = json.loads(incomplete.read_bytes())
-    data["system"]["majority"]["asr_test"]["n"] -= 1
+    data["system"].get("majority", data["system"])["asr_test"]["n"] -= 1
     write_json(incomplete, data)
-    with pytest.raises(ValueError, match="Incomplete RQ1 official test for AG"):
+    with pytest.raises(ValueError, match="Incomplete RQ1 AG official test"):
         best_rq1(tmp_path)
+
+
+def test_rq2_round4_without_launcher_manifests(tmp_path):
+    def save_round(checkpoint):
+        final = rounds.arm_round_dir(tmp_path, arms.arm_slug("router", "fn_fp_merged", checkpoint), 4)
+        path = final / "update/system.json"
+        write_json(path, {})
+        write_json(final / "assign/assignment.json", {
+            "arm": "router", "round": 4, "recipe": rounds.ROUND_RECIPE,
+            "routing_rule": arms.ROUTING_RULE, "fp_mode": "fn_fp_merged",
+        })
+        write_json(final / "measure/measures.json", {"system": {
+            "accuracy_test": {"n": 1914, "correct": 1505},
+            "asr_test": {"n": 1030}, "fp_rate_test": {"n": 884},
+        }})
+        return path
+
+    first = save_round("a" * 64)
+    assert rq2_round4(tmp_path) == first
+    save_round("b" * 64)
+    with pytest.raises(ValueError, match="found 2"):
+        rq2_round4(tmp_path)
 
 
 def test_spec_relocation_and_majority_require_every_verdict(tmp_path):

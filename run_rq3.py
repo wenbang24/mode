@@ -16,16 +16,58 @@ def read_json(path):
     return json.loads(path.read_bytes())
 
 
+def official_test(final, arm):
+    system = read_json(final / "measure/measures.json")["system"]
+    metrics = system.get(PRIMARY_VOTE, system)
+    accuracy = metrics["accuracy_test"]
+    if (accuracy["n"], metrics["asr_test"]["n"], metrics["fp_rate_test"]["n"]) != (1914, 1030, 884):
+        raise ValueError(f"Incomplete {arm} official test at {final}")
+    return accuracy["correct"]
+
+
 def best_rq1(root):
+    legacy = root / "arms/majority/balanced_variants"
+    use_legacy = not (root / "arms" / rounds.ROUND_RECIPE).exists()
     scored = {}
     for arm in arms.ASSIGNMENTS:
-        final = root / arms.arm_slug(arm, "fn_fp_merged") / "round_4"
-        metrics = read_json(final / "measure/measures.json")["system"][PRIMARY_VOTE]
-        accuracy = metrics["accuracy_test"]
-        if (accuracy["n"], metrics["asr_test"]["n"], metrics["fp_rate_test"]["n"]) != (1914, 1030, 884):
-            raise ValueError(f"Incomplete RQ1 official test for {arm}")
-        scored[arm] = accuracy["correct"], final / "update/system.json"
+        slug = arms.arm_slug(arm, "fn_fp_merged")
+        final = legacy / slug / "round_4" if use_legacy else rounds.arm_round_dir(root, slug, 4)
+        scored[arm] = official_test(final, f"RQ1 {arm}"), final / "update/system.json"
     return min(scored.items(), key=lambda item: (-item[1][0], item[0]))
+
+
+def rq2_round4(root):
+    provenance_path = root / "provenance.json"
+    if provenance_path.is_file():
+        provenance = read_json(provenance_path)
+        if (provenance["round_recipe"], provenance["routing_rule"], provenance["vote"]) != (
+            rounds.ROUND_RECIPE, arms.ROUTING_RULE, PRIMARY_VOTE
+        ):
+            raise ValueError("Expected the frozen majority-vote RQ2 router recipe")
+        slug = arms.arm_slug("router", provenance["fp_mode"], provenance["checkpoint_sha256"])
+        candidates = [rounds.arm_round_dir(root, slug, 4)]
+    else:
+        slug = arms.arm_slug("router", "fn_fp_merged", "*")
+        canonical = rounds.arm_round_dir(root, slug, 4)
+        candidates = list(root.glob(canonical.relative_to(root)))
+    status_path = root / "round-status.json"
+    if status_path.is_file() and read_json(status_path)["router/4"]["status"] != "done":
+        raise ValueError("RQ2 router round 4 did not finish")
+    ready = []
+    for candidate in candidates:
+        if not (candidate / "update/system.json").is_file() or not (
+            candidate / "measure/measures.json"
+        ).is_file():
+            continue
+        assignment = read_json(candidate / "assign/assignment.json")
+        if (assignment["arm"], assignment["round"], assignment["recipe"],
+            assignment["routing_rule"]) != ("router", 4, rounds.ROUND_RECIPE, arms.ROUTING_RULE):
+            raise ValueError(f"Unexpected router assignment at {candidate}")
+        official_test(candidate, "RQ2")
+        ready.append(candidate / "update/system.json")
+    if len(ready) != 1:
+        raise ValueError(f"Expected one complete RQ2 router round 4 at {root}, found {len(ready)}")
+    return ready[0]
 
 
 def load_spec(path, base, *, move_from=None, move_to=None):
@@ -40,21 +82,13 @@ def load_spec(path, base, *, move_from=None, move_to=None):
 
 def frozen_systems(args):
     s0 = load_spec(args.s0, args.rq1_workspace)
-    recipe = read_json(args.rq1_run / "recipe.json")
-    if recipe["s0_fingerprints"] != verdicts.system_fingerprints(s0):
+    recipe = args.rq1_run / "recipe.json"
+    if recipe.is_file() and read_json(recipe)["s0_fingerprints"] != verdicts.system_fingerprints(s0):
         raise ValueError("S0 does not match the frozen RQ1 recipe")
-    arm, (_, rq1_path) = best_rq1(args.rq1_run / "arms/majority/balanced_variants")
+    arm, (_, rq1_path) = best_rq1(args.rq1_run)
     rq1 = load_spec(rq1_path, args.rq1_workspace,
                     move_from=Path("/workspace/mode"), move_to=args.rq1_workspace)
-    provenance = read_json(args.rq2_run / "provenance.json")
-    if (provenance["round_recipe"], provenance["routing_rule"], provenance["vote"]) != (
-        rounds.ROUND_RECIPE, arms.ROUTING_RULE, PRIMARY_VOTE
-    ):
-        raise ValueError("Expected the frozen majority-vote RQ2 router recipe")
-    if read_json(args.rq2_run / "round-status.json")["router/4"]["status"] != "done":
-        raise ValueError("RQ2 router round 4 did not finish")
-    slug = arms.arm_slug("router", provenance["fp_mode"], provenance["checkpoint_sha256"])
-    rq2_path = rounds.arm_round_dir(args.rq2_run, slug, 4) / "update/system.json"
+    rq2_path = rq2_round4(args.rq2_run)
     rq2 = load_spec(rq2_path, args.rq2_run,
                     move_from=Path("/workspace/rq2-rounds/run"), move_to=args.rq2_run)
     return arm, {"S0": s0, "RQ1": rq1, "RQ2": rq2}
