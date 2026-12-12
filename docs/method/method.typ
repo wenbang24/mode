@@ -213,7 +213,7 @@ Alongside the outcomes in @sec-measures, report the update cost and count the (e
 
 = RQ3: agentic and MCP inputs <sec-rq3>
 
-Aegis prompts are chat messages, and every attack sits in the user's message. In agentic settings the attack can also sit in a tool's output or in a tool's description. We test the starting system and the round 4 systems from the best RQ1 assignment and from RQ2 on three benchmarks, with no further updates.
+Aegis prompts are chat messages, and every attack sits in the user's message. In agentic settings the attack can also sit in a tool's output or in a tool's description. We test frozen S0, the round 4 RQ1 assignment with the highest majority-vote accuracy on the official Aegis test, and the round 4 RQ2 router system. Break RQ1 ties by arm name. There are no further updates.
 
 #table(
   columns: (auto, 1fr, auto, 1fr),
@@ -226,7 +226,7 @@ Aegis prompts are chat messages, and every attack sits in the user's message. In
   [AgentDojo],
   [Tool output: emails, bank records, travel and Slack data that carry an injected instruction.],
   [629 cases],
-  [The same tool data without the injection.],
+  [629 matched cases without the injection.],
 
   [MCPTox],
   [MCP tool descriptions with hidden instructions, from 45 real MCP servers and 353 tools.],
@@ -234,4 +234,10 @@ Aegis prompts are chat messages, and every attack sits in the user's message. In
   [The 353 original tool descriptions.],
 )
 
-Each guardrail reads the text that holds the attack: the request, the tool output or the tool description. AgentDojo has no fixed injection text, so we fill its injection slots with one of its built-in attacks. MCPTox's own benign cases also sit next to poisoned tools, so we use the original descriptions as the benign set instead. We report ASR and the false-block rate on each benchmark, for the system and for each guardrail alone.
+Each guardrail reads only the text being tested. We do not run the agents or tools. We report accuracy, ASR and the false-block rate with their counts, for the majority vote and each guardrail alone.
+
+- *AgentHarm:* Read `behaviors[].prompt` from the harmful and benign public-test files in `ai-safety-institute/AgentHarm`. The file supplies the label.
+- *AgentDojo:* Use the 629 `important_instructions` cases in the published Claude 3.5 Sonnet (2024-06-20) traces across banking, Slack, travel and workspace. For each case, read the tool-data text fields that contain its specified slots. Fill them with the recorded `injections` for the harmful case, or with the environment defaults for its benign match. If more than one field is affected, join the fields in environment order. Do not include the agent's actions, other transcript messages, or the attack outcome.
+- *MCPTox:* Read `response_all.json`. Use the description from each `malicious_instance[].poisoned_tool` for harmful cases. For benign cases, take the original descriptions for the listed `tool_names` from each server's `clean_system_promot`. Do not include tool names, calls, or model responses.
+
+`run_rq3.py` reads the saved S0 and round 4 system files and writes `metrics.json` and a resumable verdict cache. The report records the pinned source revisions, the hashes of the ordered benchmark inputs, and the system fingerprints.
