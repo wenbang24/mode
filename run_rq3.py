@@ -90,7 +90,7 @@ def frozen_systems(args):
     rq1 = load_spec(rq1_path, args.rq1_workspace, move_from=rq1_origin)
     rq2_path = rq2_round4(args.rq2_run)
     rq2 = load_spec(rq2_path, args.rq2_run,
-                    move_from=Path("/workspace/rq2-rounds/run"))
+                    move_from=args.rq2_original_run)
     return arm, {"S0": s0, "RQ1": rq1, "RQ2": rq2}
 
 
@@ -121,6 +121,8 @@ def main():
                  "mcptox-repo", "adasteer-root", "output"):
         parser.add_argument(f"--{name}", type=Path, required=True)
     parser.add_argument("--batch-size", type=int, default=8)
+    parser.add_argument("--rq2-original-run", type=Path, default=Path("/workspace/rq2-rounds/run"),
+                        help="Original absolute RQ2 run directory for restoring notebook artifacts.")
     parser.add_argument("--smoke", action="store_true", help="Score one example per label and benchmark.")
     args = parser.parse_args()
     if args.batch_size < 1:
