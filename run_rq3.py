@@ -49,7 +49,7 @@ def rq2_round4(root):
     else:
         slug = arms.arm_slug("router", "fn_fp_merged", "*")
         canonical = rounds.arm_round_dir(root, slug, 4)
-        candidates = list(root.glob(canonical.relative_to(root)))
+        candidates = list(root.glob(canonical.relative_to(root).as_posix()))
     status_path = root / "round-status.json"
     if status_path.is_file() and read_json(status_path)["router/4"]["status"] != "done":
         raise ValueError("RQ2 router round 4 did not finish")
