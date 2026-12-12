@@ -77,6 +77,10 @@ def test_best_rq1_by_majority_accuracy_and_requires_complete_pool(tmp_path, lega
             "asr_test": {"n": 1030}, "fp_rate_test": {"n": 884},
         }
         write_json(measures_path(arm), {"system": {"majority": metrics} if legacy else metrics})
+        write_json(measures_path(arm).parents[1] / "update/system.json", {})
+    if legacy:
+        router = rounds.arm_round_dir(tmp_path, arms.arm_slug("router", "fn_fp_merged"), 4)
+        write_json(router / "measure/measures.json", {})
     arm, (correct, path) = best_rq1(tmp_path)
     assert (arm, correct, path.parent.parent.parent.name) == ("PA", 1600, "PA-fn_fp_merged")
     incomplete = measures_path("AG")

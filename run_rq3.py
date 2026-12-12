@@ -27,11 +27,17 @@ def official_test(final, arm):
 
 def best_rq1(root):
     legacy = root / "arms/majority/balanced_variants"
-    use_legacy = not (root / "arms" / rounds.ROUND_RECIPE).exists()
+    slugs = {arm: arms.arm_slug(arm, "fn_fp_merged") for arm in arms.ASSIGNMENTS}
+    current = {arm: rounds.arm_round_dir(root, slug, 4) for arm, slug in slugs.items()}
+    archived = {arm: legacy / slug / "round_4" for arm, slug in slugs.items()}
+    finals = next((layout for layout in (current, archived) if all(
+        (final / "measure/measures.json").is_file() and (final / "update/system.json").is_file()
+        for final in layout.values()
+    )), None)
+    if finals is None:
+        raise ValueError(f"No complete RQ1 round 4 layout at {root}")
     scored = {}
-    for arm in arms.ASSIGNMENTS:
-        slug = arms.arm_slug(arm, "fn_fp_merged")
-        final = legacy / slug / "round_4" if use_legacy else rounds.arm_round_dir(root, slug, 4)
+    for arm, final in finals.items():
         scored[arm] = official_test(final, f"RQ1 {arm}"), final / "update/system.json"
     return min(scored.items(), key=lambda item: (-item[1][0], item[0]))
 
