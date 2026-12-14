@@ -291,7 +291,6 @@ def adasteer_build(
             from scripts.experts.adasteer_bundle import (
                 DEFAULT_MODEL_ID,
                 build_bundle,
-                verify_bundle,
             )
 
             train_path = split_dir / "train_subset.parquet"
@@ -316,7 +315,6 @@ def adasteer_build(
         except Exception as exc:
             build_view = mo.callout(f"AdaSteer build failed: {exc}", kind="danger")
     else:
-        existing = mode_root / "adasteer_builds"
         build_view = mo.callout(
             "Press **3 · Build AdaSteer verdict bundle** (GPU + model weights required)."
         )

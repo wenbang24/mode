@@ -505,9 +505,6 @@ def build_policy(
     }
 
 def evaluate_classifier(source, rows, output_mode="Boolean"):
-    import hashlib
-    import math
-
     results = []
     load_error = None
     try:

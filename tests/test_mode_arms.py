@@ -117,10 +117,10 @@ class ArmAssignmentTest(unittest.TestCase):
                     self.assertEqual(routed_fp, [{**fp[0], "blocking": ["adasteer"]}])
                     directory = rounds.arm_round_dir(root, arm_slug(arm, fp_mode, ctx["router_sha256"]), index)
                     budget = {"pairs": pairs, "fp_pairs": sum(len(entry["blocking"]) for entry in routed_fp)}
-                    for file, data in (("assign/assignment.json", json.dumps(budget)), ("measure/measures.json", "{}")):
+                    for file, content in (("assign/assignment.json", json.dumps(budget)), ("measure/measures.json", "{}")):
                         path = directory / file
                         path.parent.mkdir(parents=True)
-                        path.write_text(data)
+                        path.write_text(content)
                 elif arm == "random":
                     self.assertEqual(ctx["router_pairs"](index), 1)
                     assignment = rounds.assign_fn(arm, missed, router_pairs=ctx["router_pairs"](index), round_index=index)
@@ -409,7 +409,7 @@ class UpdateSetsTest(unittest.TestCase):
         )
 
     def test_dedupe_rows_helper(self):
-        rows = [self.fn_a, dup2 := make_row("x", 9, "SHARED ATTACK", "harmful")]
+        rows = [self.fn_a, make_row("x", 9, "SHARED ATTACK", "harmful")]
         self.assertEqual(len(dedupe_rows(rows)), 1)
 
 

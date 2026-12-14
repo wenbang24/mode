@@ -33,8 +33,6 @@ def _():
     import json
     import os
     import platform
-    import random
-    import shutil
     import subprocess
     import sys
     import tempfile
@@ -89,26 +87,6 @@ def _():
     KNOWN_PARAMETER_COUNTS = {
         "microsoft/deberta-v3-base": 184_000_000,
         "Qwen/Qwen2.5-3B": 3_090_000_000,
-    }
-    ENCODER_MODEL_TYPES = {
-        "albert",
-        "bert",
-        "big_bird",
-        "camembert",
-        "deberta",
-        "deberta-v2",
-        "distilbert",
-        "electra",
-        "flaubert",
-        "funnel",
-        "layoutlm",
-        "longformer",
-        "mpnet",
-        "rembert",
-        "roberta",
-        "xlm",
-        "xlm-roberta",
-        "xlnet",
     }
 
     MODE_PIGUARD_SOURCE = textwrap.dedent(r"""

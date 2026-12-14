@@ -5,7 +5,6 @@ import unittest
 from scripts.mode.failures import (
     failure_set,
     guardrail_allows,
-    guardrail_blocks,
     system_allows,
 )
 from tests.test_mode_data import make_row

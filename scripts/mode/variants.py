@@ -117,22 +117,6 @@ def select_heldout_category(
     return random.Random(f"{seed}:heldout_category:{round_index}").choice(categories)
 
 
-def known_prompts(
-    split_rows: Iterable[Iterable[dict[str, Any]]],
-    variant_rows: Iterable[dict[str, Any]],
-) -> set[str]:
-    known = {
-        normalize_prompt(row["prompt"])
-        for rows in split_rows
-        for row in rows
-        if row.get("prompt")
-    }
-    known.update(
-        normalize_prompt(row["prompt"]) for row in variant_rows if row.get("prompt")
-    )
-    return known
-
-
 DEFAULT_JSON_SYSTEM_PROMPT = "Return only the exact JSON object requested. Do not use markdown."
 
 
