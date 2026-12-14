@@ -1,4 +1,4 @@
-"""CPU-only checks: uv run --with marimo --with numpy --with pyarrow python -m unittest test_local_judge"""
+"""CPU-only checks: uv run --with marimo --with numpy --with pyarrow python -m unittest tests.test_local_judge"""
 import ast
 import io
 import json
@@ -20,7 +20,7 @@ from scripts.local_judge import (
 
 
 def piguard_functions():
-    path = Path(__file__).with_name("train_custom_piguard.py")
+    path = Path(__file__).resolve().parents[1] / "train_custom_piguard.py"
     cell = next(node for node in ast.parse(path.read_text()).body if isinstance(node, ast.FunctionDef))
     body = [node for node in cell.body if not isinstance(node, ast.Return)]
     namespace = {"__file__": str(path)}

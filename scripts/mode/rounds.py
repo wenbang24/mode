@@ -62,7 +62,6 @@ from scripts.mode.verdicts import (
 from scripts.training_cases import normalize_prompt
 from scripts.mode.storage import read_jsonl, write_json
 
-DEFAULT_ROOT = Path("artifacts") / "mode"
 VERDICTS_FILE = "verdicts.jsonl"
 ROUND_RECIPE = "frozen-rq1-v4"
 

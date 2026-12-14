@@ -48,7 +48,3 @@ def release_cuda() -> None:
             torch.cuda.empty_cache()
     except ImportError:
         pass
-
-
-def error_text(exc: BaseException) -> str:
-    return f"{type(exc).__name__}: {exc}"[:1_000]

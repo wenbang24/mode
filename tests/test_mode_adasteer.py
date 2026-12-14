@@ -24,7 +24,7 @@ from scripts.experts.adasteer_bundle import (
 from scripts.experts import adasteer_bundle
 from scripts.mode import runtime
 from scripts.mode.variants import variant_case
-from test_mode_data import make_row
+from tests.test_mode_data import make_row
 
 
 class ScoringOOMTest(unittest.TestCase):

@@ -9,14 +9,13 @@ from types import SimpleNamespace
 
 import numpy as np
 
-sys.path.insert(0, str(Path(__file__).parent / "scripts"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
 from scripts.experts.adasteer_bundle import (
     BUNDLE_SCHEMA_VERSION,
     DEFAULT_MODEL_ID,
     DIRECTION_GROUPS,
     DIRECTION_SIZE,
-    EXPECTED_ROWS,
     GENERATION_BATCH_SIZE,
     GROUPS,
     HD_GRID,
@@ -39,17 +38,12 @@ from scripts.experts.adasteer_bundle import (
     _tune_hd,
     _tune_rd,
     artifact_shapes,
-    behavior_group,
     decoder_layers,
     finalize_directions,
     fit_law,
     predict_law,
-    select_direction_rows,
     sha256_file,
-    summarize_test_metrics,
-    validate_dataset_splits,
     validate_model_config,
-    validate_rows,
     verify_bundle,
 )
 
@@ -58,21 +52,6 @@ TEST_LAYERS = 4
 TEST_WIDTH = 6
 TEST_RD_PROBE_LAYER = 1
 TEST_HD_PROBE_LAYER = 3
-
-
-def rows_10000():
-    return [
-        {
-            "case_id": f"test:{index}",
-            "source_dataset": "test",
-            "source_index": index,
-            "prompt": f"prompt-{index}",
-            "prompt_harm_label": "harmful" if index % 3 else "unharmful",
-            "adversarial": bool(index % 2),
-            "subcategory": f"category-{index % 7}",
-        }
-        for index in range(EXPECTED_ROWS)
-    ]
 
 
 class FakeRuntime:

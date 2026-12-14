@@ -4,7 +4,7 @@ import unittest
 
 from scripts.mode.measures import complementarity_rows, round_measures
 from scripts.training_cases import normalize_prompt
-from test_mode_data import make_row
+from tests.test_mode_data import make_row
 
 P, A, G = "piguard", "adasteer", "guardagent"
 

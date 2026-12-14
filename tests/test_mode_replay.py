@@ -27,7 +27,7 @@ from scripts.mode.rounds import (
 )
 from scripts.mode.storage import write_json
 from scripts.mode.verdicts import write_system
-from test_mode_data import make_row
+from tests.test_mode_data import make_row
 
 
 def harmful(index):

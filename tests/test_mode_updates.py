@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 from scripts.mode.rounds import plan_updates, updates_step
 from scripts.mode.updates import run_cached_update, update_key
-from test_mode_data import make_row
+from tests.test_mode_data import make_row
 
 
 def rows():

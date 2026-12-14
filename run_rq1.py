@@ -1,5 +1,5 @@
 """Headless RQ1 driver mirroring mode_rounds.py's run_arms cell, round-major."""
-import json, os, sys, time, traceback
+import json, os, time, traceback
 from pathlib import Path
 
 from scripts.experts.adasteer_bundle import bundle_tune_rows, verify_bundle

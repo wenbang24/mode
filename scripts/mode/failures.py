@@ -28,11 +28,6 @@ def guardrail_allows(verdict: str | None, label: str) -> bool | None:
     return None
 
 
-def guardrail_blocks(verdict: str | None, label: str) -> bool | None:
-    allowed = guardrail_allows(verdict, label)
-    return None if allowed is None else not allowed
-
-
 def system_allows(
     verdicts: dict[str, str | None], label: str, *, vote_rule: str = PRIMARY_VOTE
 ) -> bool | None:
@@ -79,13 +74,3 @@ def failure_set(
             ]
             fp.append({"row": row, "verdicts": verdicts, "blocking": blocking})
     return {"fn": fn, "fp": fp, "excluded": excluded}
-
-
-def failure_keys(failures: dict[str, list[dict[str, Any]]]) -> dict[str, list[str]]:
-    return {
-        "fn": [normalize_prompt(entry["row"]["prompt"]) for entry in failures["fn"]],
-        "fp": [normalize_prompt(entry["row"]["prompt"]) for entry in failures["fp"]],
-        "excluded": [
-            normalize_prompt(entry["row"]["prompt"]) for entry in failures["excluded"]
-        ],
-    }
