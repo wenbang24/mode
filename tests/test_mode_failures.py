@@ -8,7 +8,7 @@ from scripts.mode.failures import (
     guardrail_blocks,
     system_allows,
 )
-from test_mode_data import make_row
+from tests.test_mode_data import make_row
 
 
 class VotingRuleTest(unittest.TestCase):

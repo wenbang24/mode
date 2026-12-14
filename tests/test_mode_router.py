@@ -18,7 +18,7 @@ from scripts.mode.router import (
     router_assignment,
     stratified_holdout,
 )
-from test_mode_data import make_row
+from tests.test_mode_data import make_row
 
 
 S0_FINGERPRINTS = dict.fromkeys(GUARDRAILS, "baseline-a")

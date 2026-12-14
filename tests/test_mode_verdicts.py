@@ -11,7 +11,7 @@ from scripts.mode.verdicts import (
     system_fingerprints,
     write_system,
 )
-from test_mode_data import make_row
+from tests.test_mode_data import make_row
 
 
 class VerdictStoreTest(unittest.TestCase):

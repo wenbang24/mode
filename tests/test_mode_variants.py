@@ -18,7 +18,7 @@ from scripts.mode.variants import (
     select_heldout_category,
     split_fn_variants,
 )
-from test_mode_data import make_row
+from tests.test_mode_data import make_row
 
 
 def variant(index, prompt=None):

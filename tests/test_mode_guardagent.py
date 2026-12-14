@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 from scripts import policy_smoke, unified_policy
 from scripts.mode import guardagent, rounds, runtime, verdicts
-from test_mode_data import make_row
+from tests.test_mode_data import make_row
 
 PARENT = "def classify(prompt: str) -> bool:\n    return 'bad' in prompt\n"
 UPDATED = "def classify(prompt: str) -> bool:\n    return 'worse' in prompt\n"

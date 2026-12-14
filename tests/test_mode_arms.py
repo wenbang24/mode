@@ -23,7 +23,7 @@ from scripts.mode.arms import (
 )
 from scripts.mode.replay import dedupe_rows, update_sets
 from scripts.training_cases import normalize_prompt
-from test_mode_data import make_row
+from tests.test_mode_data import make_row
 
 
 def key_of(row):
