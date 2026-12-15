@@ -92,11 +92,11 @@ def load_spec(path, base, *, move_from=None):
     return system
 
 
-def validate_s0(s0, rq1_run):
-    recipe = rq1_run / "recipe.json"
+def validate_s0(s0, rq1_run=None):
+    recipe = rq1_run / "recipe.json" if rq1_run is not None else None
     fingerprints = verdicts.system_fingerprints(s0)
     if fingerprints != FROZEN_S0_FINGERPRINTS or (
-        recipe.is_file() and read_json(recipe)["s0_fingerprints"] != fingerprints
+        recipe is not None and recipe.is_file() and read_json(recipe)["s0_fingerprints"] != fingerprints
     ):
         raise ValueError("S0 does not match the frozen RQ1 recipe")
 
@@ -105,12 +105,15 @@ def frozen_systems(args):
     rq1_origin = Path("/workspace/mode")
     s0 = load_spec(args.s0, args.rq1_workspace, move_from=rq1_origin)
     validate_s0(s0, args.rq1_run)
-    arm, (_, rq1_path) = best_rq1(args.rq1_run)
+    if args.rq1_system is None:
+        arm, (_, rq1_path) = best_rq1(args.rq1_run)
+    else:
+        arm, rq1_path = None, args.rq1_system
     rq1 = load_spec(rq1_path, args.rq1_workspace, move_from=rq1_origin)
     rq2_path = rq2_round4(args.rq2_run)
     rq2 = load_spec(rq2_path, args.rq2_run,
                     move_from=args.rq2_original_run)
-    return arm, {"S0": s0, "RQ1": rq1, "RQ2": rq2}
+    return arm, rq1_path, {"S0": s0, "RQ1": rq1, "RQ2": rq2}
 
 
 def benchmark_metrics(rows, votes):
@@ -134,11 +137,31 @@ def benchmark_sha256(rows):
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
 
+def one_guardrail_at_a_time(runners):
+    active = None
+
+    def wrap(kind, runner):
+        def run(prompts):
+            nonlocal active
+            if active != kind:
+                if active is not None:
+                    runtime.release_models()
+                active = kind
+            return runner(prompts)
+
+        return run
+
+    return {kind: wrap(kind, runner) for kind, runner in runners.items()}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("rq1-workspace", "rq1-run", "rq2-run", "s0", "agentdojo-repo",
+    for name in ("rq1-workspace", "rq2-run", "s0", "agentdojo-repo",
                  "mcptox-repo", "adasteer-root", "output"):
         parser.add_argument(f"--{name}", type=Path, required=True)
+    rq1 = parser.add_mutually_exclusive_group(required=True)
+    rq1.add_argument("--rq1-run", type=Path, help="Select the highest-scoring RQ1 arm from this run.")
+    rq1.add_argument("--rq1-system", type=Path, help="Evaluate this RQ1 system.json directly.")
     parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument("--rq2-original-run", type=Path, default=Path("/workspace/rq2-rounds/run"),
                         help="Original absolute RQ2 run directory for restoring notebook artifacts.")
@@ -146,7 +169,7 @@ def main():
     args = parser.parse_args()
     if args.batch_size < 1:
         parser.error("--batch-size must be positive")
-    arm, systems = frozen_systems(args)
+    arm, rq1_path, systems = frozen_systems(args)
     benchmarks = rq3.load_benchmarks(args.agentdojo_repo, args.mcptox_repo)
     if args.smoke:
         benchmarks = {name: [next(row for row in rows if row["prompt_harm_label"] == label)
@@ -157,16 +180,17 @@ def main():
         flock(lock, LOCK_EX | LOCK_NB)
         store = verdicts.VerdictStore(args.output / "verdicts.jsonl")
         fingerprints = {name: verdicts.system_fingerprints(system) for name, system in systems.items()}
-        report = {"rq1_arm": arm, "sources": rq3.SOURCES, "systems": fingerprints,
+        report = {"rq1_arm": arm, "rq1_system": str(rq1_path.resolve()),
+                  "sources": rq3.SOURCES, "systems": fingerprints,
                   "input_sha256": {name: benchmark_sha256(rows) for name, rows in benchmarks.items()},
                   "smoke": args.smoke, "metrics": {}}
         for name, system in systems.items():
             try:
-                runners = runtime.build_runners(
+                runners = one_guardrail_at_a_time(runtime.build_runners(
                     system, piguard_cache_root=args.output / "piguard_cache",
                     official_root=args.adasteer_root, adasteer_model_id="Qwen/Qwen2.5-3B-Instruct",
                     device="cuda",
-                )
+                ))
                 report["metrics"][name] = {}
                 for benchmark, rows in benchmarks.items():
                     print(f"{name} - {benchmark}", flush=True)
