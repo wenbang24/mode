@@ -4,6 +4,7 @@ from pathlib import Path
 
 import pytest
 
+import run_rq3
 from run_rq3 import (
     FROZEN_S0_FINGERPRINTS, benchmark_metrics, benchmark_sha256, best_rq1, load_spec,
     rq2_round4, validate_s0,
@@ -133,6 +134,56 @@ def test_frozen_s0_is_verified_without_recipe(tmp_path, monkeypatch):
     fingerprints["piguard"] = "wrong"
     with pytest.raises(ValueError, match="S0 does not match"):
         validate_s0({}, tmp_path)
+
+
+def test_explicit_rq1_system_records_provenance_and_reuses_verdicts(tmp_path, monkeypatch):
+    s0, ag, router = (tmp_path / name / "system.json" for name in ("S0", "AG", "router"))
+    baseline = {}
+    for guardrail in verdicts.GUARDRAILS:
+        artifact = tmp_path / guardrail
+        artifact.write_text(guardrail)
+        baseline[guardrail] = str(artifact)
+    updated = tmp_path / "updated-adasteer"
+    updated.write_text("updated")
+    write_json(s0, baseline)
+    write_json(ag, {**baseline, "adasteer": updated.name})
+    write_json(router, baseline)
+    monkeypatch.setattr(run_rq3, "FROZEN_S0_FINGERPRINTS", verdicts.system_fingerprints(baseline))
+    monkeypatch.setattr(run_rq3, "rq2_round4", lambda root: router)
+    rows = [{"prompt": label, "prompt_harm_label": label} for label in ("harmful", "unharmful")]
+    monkeypatch.setattr(rq3, "load_benchmarks", lambda *paths: {"fixture": rows})
+    calls = []
+
+    loaded = set()
+
+    def build_runners(*args, **kwargs):
+        def runner(guardrail):
+            def score(prompts):
+                loaded.add(guardrail)
+                assert loaded == {guardrail}
+                calls.append(prompts)
+                return ["harmful" if prompt == "harmful" else "benign" for prompt in prompts]
+            return score
+        return {guardrail: runner(guardrail) for guardrail in baseline}
+
+    monkeypatch.setattr(run_rq3.runtime, "build_runners", build_runners)
+    monkeypatch.setattr(run_rq3.runtime, "release_models", loaded.clear)
+    output = tmp_path / "output"
+    args = ["run_rq3.py", "--rq1-workspace", str(tmp_path), "--rq1-system", str(ag),
+            "--rq2-run", str(tmp_path), "--s0", str(s0), "--agentdojo-repo", str(tmp_path),
+            "--mcptox-repo", str(tmp_path), "--adasteer-root", str(tmp_path), "--output", str(output)]
+    monkeypatch.setattr("sys.argv", args + ["--rq1-run", str(tmp_path)])
+    with pytest.raises(SystemExit, match="2"):
+        run_rq3.main()
+    monkeypatch.setattr("sys.argv", args)
+    run_rq3.main()
+    report = json.loads((output / "metrics.json").read_bytes())
+    assert report["rq1_arm"] is None
+    assert report["rq1_system"] == str(ag)
+    assert report["systems"]["RQ1"]["adasteer"] == verdicts.file_sha256(updated)
+    assert len(calls) == 4
+    run_rq3.main()
+    assert len(calls) == 4
 
 
 def test_majority_requires_every_verdict():
