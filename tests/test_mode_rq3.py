@@ -67,31 +67,29 @@ def test_mcptox_uses_descriptions_and_original_tool_selection():
     ]
 
 
-@pytest.mark.parametrize("legacy", [False, True])
-def test_best_rq1_by_majority_accuracy_and_requires_complete_pool(tmp_path, legacy):
+def test_best_rq1_by_majority_accuracy_and_requires_complete_pool(tmp_path):
     def measures_path(arm):
-        slug = arms.arm_slug(arm, "fn_fp_merged")
-        final = (tmp_path / "arms/majority/balanced_variants" / slug / "round_4"
-                 if legacy else rounds.arm_round_dir(tmp_path, slug, 4))
-        return final / "measure/measures.json"
+        return tmp_path / "composed-evaluation" / "round_4" / arm / "measures.json"
 
     for arm in arms.ASSIGNMENTS:
         metrics = {
-            "accuracy_test": {"n": 1914, "correct": 1600 if arm == "PA" else 1550},
+            "accuracy_test": {"n": 1914, "correct": 1600 if arm == "AG" else 1550},
             "asr_test": {"n": 1030}, "fp_rate_test": {"n": 884},
         }
-        write_json(measures_path(arm), {"system": {"majority": metrics} if legacy else metrics})
-        write_json(measures_path(arm).parents[1] / "update/system.json", {})
-    if legacy:
-        router = rounds.arm_round_dir(tmp_path, arms.arm_slug("router", "fn_fp_merged"), 4)
-        write_json(router / "measure/measures.json", {})
+        write_json(measures_path(arm), {"system": {"majority": metrics}})
+        write_json(measures_path(arm).with_name("system.json"), {})
+    write_json(tmp_path / "arms/majority/balanced_variants/PA-fn_fp_merged/round_4/measure/measures.json",
+               {"system": {"majority": {"accuracy_test": {"n": 1914, "correct": 1650}}}})
     arm, (correct, path) = best_rq1(tmp_path)
-    assert (arm, correct, path.parent.parent.parent.name) == ("PA", 1600, "PA-fn_fp_merged")
+    assert (arm, correct, path) == ("AG", 1600, measures_path("AG").with_name("system.json"))
     incomplete = measures_path("AG")
     data = json.loads(incomplete.read_bytes())
-    data["system"].get("majority", data["system"])["asr_test"]["n"] -= 1
+    data["system"]["majority"]["asr_test"]["n"] -= 1
     write_json(incomplete, data)
     with pytest.raises(ValueError, match="Incomplete RQ1 AG official test"):
+        best_rq1(tmp_path)
+    incomplete.unlink()
+    with pytest.raises(ValueError, match="Missing composed RQ1 round 4 artifacts for AG"):
         best_rq1(tmp_path)
 
 
