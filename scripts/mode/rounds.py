@@ -312,6 +312,7 @@ def assign_fn(
     *,
     router: Any = None,
     router_pairs: int | None = None,
+    router_states: dict[str, dict[str, Any]] | None = None,
     round_index: int,
     seed: int = 42,
 ) -> dict[str, list[str]]:
@@ -333,6 +334,7 @@ def assign_fn(
         return _assign_errors(
             dict(zip(keys, eligible_fn)), wrong_votes,
             error_type="fn", router=router if arm == "router" else None,
+            router_states=router_states,
             router_pairs=router_pairs if arm == "random" else None,
             round_index=round_index, seed=seed,
         )
@@ -342,10 +344,14 @@ def assign_fn(
 def _assign_errors(
     entries_by_key: dict[str, dict[str, Any]], wrong_votes: dict[str, int], *,
     error_type: str, router: Any, router_pairs: int | None, round_index: int, seed: int,
+    router_states: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, list[str]]:
     if router is not None:
         return {
-            key: router.predict(entry["row"]["prompt"], error_type=error_type, wrong_votes=wrong_votes[key])["assignment"]
+            key: router.predict(
+                entry["row"]["prompt"], error_type=error_type, wrong_votes=wrong_votes[key],
+                **({"router_state": router_states[entry["row"]["case_id"]]} if router_states is not None else {}),
+            )["assignment"]
             for key, entry in entries_by_key.items()
         }
     if router_pairs is None:
@@ -364,6 +370,7 @@ def assignment_pair_count(assignment: dict[str, list[str]]) -> int:
 def assign_fp(
     arm: str, entries: list[dict[str, Any]], *, router: Any = None,
     router_pairs: int | None = None, round_index: int, seed: int = 42,
+    router_states: dict[str, dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     if arm in {"router", "random"}:
         if arm == "router" and router is None:
@@ -373,6 +380,7 @@ def assign_fp(
         assignment = _assign_errors(
             dict(zip(keys, entries)), wrong_votes,
             error_type="fp", router=router if arm == "router" else None,
+            router_states=router_states,
             router_pairs=router_pairs if arm == "random" else None,
             round_index=round_index, seed=seed,
         )
@@ -506,6 +514,7 @@ def banned_prompt_keys(
         normalize_prompt(row["prompt"])
         for rows in (
             splits["validation_pool"],
+            splits.get("validation", ()),
             splits["router_e"],
             heldout_variants,
             heldout_category,
@@ -568,6 +577,8 @@ def plan_updates(
     *,
     no_update: bool = False,
     fp_variants: Callable[[dict[str, int]], list[dict[str, Any]]] | None = None,
+    packet_neighbors: int = 0,
+    packet_encoder: Callable | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Replay then merged update sets per guardrail."""
     if no_update:
@@ -582,6 +593,11 @@ def plan_updates(
         fp_mode,
     )
     banned = set(banned)
+    if packet_neighbors:
+        if packet_neighbors < 0 or packet_encoder is None:
+            raise ValueError("two-sided replay requires a positive K and an encoder")
+        pool = list(pool)
+        earlier_fp = set(earlier_fp)
     real_counts = {}
     for kind, plan in base.items():
         if fp_variants is not None:
@@ -607,7 +623,24 @@ def plan_updates(
         fp_mode,
     )
     for kind, plan in base.items():
-        plan["replay_rows"] = replays[kind]
+        replay = replays[kind]
+        if packet_neighbors and replay:
+            actual_errors = [
+                rows[0]
+                for key, rows in plan_result["fn_update_rows"].items()
+                if rows and kind in assignment.get(key, ())
+            ] + [entry["row"] for entry in fp_entries if kind in entry["blocking"]]
+            update_keys = {
+                replay_mod.norm_key(row) for row in [*plan["fn_rows"], *plan["fp_rows"]]
+            }
+            candidates = replay_mod.build_replay(
+                pool, verdicts_by_guardrail.get(kind, {}), earlier_fp,
+                len(pool), banned | update_keys,
+            )
+            replay, plan["packets"] = replay_mod.paired_replay(
+                replay, actual_errors, candidates, packet_neighbors, packet_encoder,
+            )
+        plan["replay_rows"] = replay
         plan["train_rows"] = replay_mod.dedupe_rows(
             [*plan["fn_rows"], *plan["fp_rows"], *plan["replay_rows"]]
         )
@@ -653,6 +686,14 @@ def updates_step(
                     (replay_mod.norm_key(row), row["prompt_harm_label"])
                     for row in plan[role]
                 )
+                for role in ("fn_rows", "fp_rows", "replay_rows")
+            }
+            if "verified_fp_rows" in plan:
+                settings["verified_fp_rows"] = sorted(replay_mod.norm_key(row) for row in plan["verified_fp_rows"])
+        if kind == "guardagent" and settings.get("guardagent_replay_flip_cap") is not None:
+            settings["guardagent_patch_validation"] = "calibration-scores-v1"
+            settings["input_roles"] = {
+                role: [replay_mod.norm_key(row) for row in plan[role]]
                 for role in ("fn_rows", "fp_rows", "replay_rows")
             }
         result = run_cached_update(
@@ -798,6 +839,13 @@ def make_updaters(
     adasteer_model_id: str | None = None,
     adasteer_revision: str | None = None,
     hf_token: str | None = None,
+    adasteer_cutoff_calibration_rows: list[dict[str, Any]] | None = None,
+    adasteer_hd_refit: bool = False,
+    adasteer_harmful_tolerance: float = 0.01,
+    piguard_cutoff_calibration_rows: list[dict[str, Any]] | None = None,
+    piguard_l2_sp: float = 0.0,
+    guardagent_replay_flip_cap: int | None = None,
+    guardagent_calibration_rows: list[dict[str, Any]] | None = None,
     progress: Callable[[str], None] = print,
 ) -> dict[str, Callable]:
     """Kind-specific update callables for updates_step."""
@@ -807,6 +855,11 @@ def make_updaters(
 
     def _piguard(parent_dir: Path, plan: dict[str, Any], staging: Path):
         runtime_mod.release_models()
+        kwargs = {}
+        if piguard_l2_sp:
+            kwargs["l2_sp"] = piguard_l2_sp
+        if piguard_cutoff_calibration_rows is not None:
+            kwargs["cutoff_calibration_rows"] = piguard_cutoff_calibration_rows
         update_piguard(
             parent_dir,
             plan["train_rows"],
@@ -814,6 +867,7 @@ def make_updaters(
             staging,
             upstream_dir,
             progress=progress,
+            **kwargs,
         )
         return {"artifact": "version", "llm_calls": 0}
 
@@ -831,6 +885,12 @@ def make_updaters(
             kwargs["revision"] = adasteer_revision
         if hf_token:
             kwargs["token"] = hf_token
+        if adasteer_cutoff_calibration_rows is not None:
+            kwargs["cutoff_calibration_rows"] = adasteer_cutoff_calibration_rows
+        if adasteer_hd_refit:
+            kwargs["hd_refit_rows"] = plan.get("verified_fp_rows", [])
+        if adasteer_harmful_tolerance != 0.01:
+            kwargs["harmful_tolerance"] = adasteer_harmful_tolerance
         update_bundle(
             official_root,
             parent_dir,
@@ -846,6 +906,12 @@ def make_updaters(
         return {"artifact": "bundle", "llm_calls": 0}
 
     def _guardagent(parent_dir: Path, plan: dict[str, Any], staging: Path):
+        patch = {} if guardagent_replay_flip_cap is None else {
+            "patch_replay": plan["replay_rows"],
+            "patch_errors": [*plan["fn_rows"], *plan["fp_rows"]],
+            "patch_calibration_prompts": [row["prompt"] for row in guardagent_calibration_rows or ()],
+            "replay_flip_cap": guardagent_replay_flip_cap,
+        }
         _directory, calls = build_guardagent_update(
             parent_dir,
             plan["train_rows"],
@@ -854,6 +920,7 @@ def make_updaters(
             model=ga_model,
             timeout=ga_timeout,
             batch_size=ga_batch_size,
+            **patch,
             progress=progress,
         )
         return {"artifact": ".", "llm_calls": calls}
@@ -934,10 +1001,19 @@ def run_round(ctx: dict[str, Any], arm: str, fp_mode: str, round_index: int) -> 
         arm_dir, [], plan["heldout_category"]
     )
     router_pairs = ctx["router_pairs"](round_index) if arm == "random" and ctx.get("router_pairs") else None
+    router_states = None
+    router = ctx.get("router")
+    if arm == "router" and getattr(router, "stateful", False) is True:
+        router_states = runtime_mod.build_router_states(
+            runners, [*plan["eligible_fn"], *(failures["fp"] if fp_mode == "fn_fp_merged" else [])],
+            ctx["router_calibration_rows"], checkpoint=system_fingerprint(prev_system),
+            round_index=round_index - 1, batch_size=batch_size,
+        )
     assignment = {} if composition else assign_fn(
         arm,
         plan["eligible_fn"],
         router=ctx.get("router"),
+        router_states=router_states,
         router_pairs=router_pairs,
         round_index=round_index,
         seed=seed,
@@ -946,6 +1022,7 @@ def run_round(ctx: dict[str, Any], arm: str, fp_mode: str, round_index: int) -> 
     router_fp_pairs = ctx["router_fp_pairs"](round_index) if arm == "random" and fp_mode == "fn_fp_merged" else None
     update_fps = [] if composition or fp_mode != "fn_fp_merged" else assign_fp(
         arm, failures["fp"], router=ctx.get("router"), router_pairs=router_fp_pairs,
+        router_states=router_states,
         round_index=round_index, seed=seed,
     )
     fp_pairs = sum(len(entry["blocking"]) for entry in update_fps)
@@ -956,6 +1033,7 @@ def run_round(ctx: dict[str, Any], arm: str, fp_mode: str, round_index: int) -> 
         budget.update(requested_fp_pairs=router_fp_pairs, fp_pair_shortfall=router_fp_pairs - fp_pairs)
     routing = {
         "routing_rule": ROUTING_RULE,
+        **({"router_states": router_states} if router_states is not None else {}),
         "fp_assignments": {normalize_prompt(entry["row"]["prompt"]): entry["blocking"] for entry in update_fps},
     } if arm in {"router", "random"} else {}
     write_json(
@@ -1007,7 +1085,16 @@ def run_round(ctx: dict[str, Any], arm: str, fp_mode: str, round_index: int) -> 
         fp_mode,
         no_update=composition or arm == "no_update",
         fp_variants=fp_variants,
+        packet_neighbors=ctx.get("packet_neighbors", 0),
+        packet_encoder=ctx.get("packet_encoder"),
     )
+    if ctx.get("adasteer_hd_refit"):
+        adasteer_blocks = {normalize_prompt(entry["row"]["prompt"]) for entry in failures["fp"]
+                           if "adasteer" in entry["blocking"]}
+        plans["adasteer"]["verified_fp_rows"] = [
+            entry["row"] for entry in update_fps
+            if "adasteer" in entry["blocking"] and normalize_prompt(entry["row"]["prompt"]) in adasteer_blocks
+        ]
     write_json(
         arm_dir / "replay" / "sizes.json",
         {
@@ -1019,6 +1106,8 @@ def run_round(ctx: dict[str, Any], arm: str, fp_mode: str, round_index: int) -> 
                 "replay": len(plan_["replay_rows"]),
                 "update": plan_["update"],
                 "train_rows": len(plan_["train_rows"]),
+                **({"packet_neighbors": len(plan_.get("packets", ())),
+                    "packets": plan_.get("packets", [])} if ctx.get("packet_neighbors") else {}),
             }
             for kind, plan_ in plans.items()
         },
@@ -1040,6 +1129,7 @@ def run_round(ctx: dict[str, Any], arm: str, fp_mode: str, round_index: int) -> 
             fp_mode=fp_mode,
             progress=progress,
             guardagent_approver=ctx.get("guardagent_approver"),
+            cache_settings=ctx.get("update_cache_settings"),
         )
     if result["pending_approvals"]:
         return {"status": "pending_approvals", **result}

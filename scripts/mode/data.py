@@ -79,6 +79,24 @@ def assert_disjoint(splits: dict[str, Any], test_rows: Iterable[dict[str, Any]] 
             seen[key] = name
 
 
+def reserve_cutoff_calibration(
+    splits: dict[str, Any], tune_rows: Iterable[dict[str, Any]], *,
+    size: int = 200, seed: int = SEED,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Reserve validation prompts outside the existing AdaSteer grid sample."""
+    tune_keys = _norm_keys(tune_rows)
+    rows = splits["validation"]
+    eligible = sorted(
+        (row for row in rows if normalize_prompt(row["prompt"]) not in tune_keys),
+        key=lambda row: row["case_id"],
+    )
+    calibration, _, _ = stratified_sample(eligible, size, seed, key=_label)
+    if {_label(row) for row in calibration} != {"harmful", "unharmful"}:
+        raise ValueError("cutoff calibration requires both classes")
+    keys = _norm_keys(calibration)
+    return calibration, [row for row in rows if normalize_prompt(row["prompt"]) not in keys]
+
+
 def assert_s0_fitting_split(
     system: dict[str, str], split_dir: Path, train_rows: list[dict[str, Any]],
 ) -> None:

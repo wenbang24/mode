@@ -109,12 +109,13 @@ def drive_filesystem(**kwargs):
     return _DriveFileSystem(**options)
 
 
-def upload_tree(fs, local_dir, remote_dir):
+def upload_tree(fs, local_dir, remote_dir, *, exclude_top_level=()):
     if fs is None:
         return False
     local_dir = Path(local_dir)
     fs.makedirs(remote_dir, exist_ok=True)
     files = [path for path in local_dir.rglob("*") if path.is_file()
+             and path.relative_to(local_dir).parts[0] not in exclude_top_level
              and not _excluded_path(path.relative_to(local_dir))]
     files.sort(key=lambda path: (
         path.name == "done.json",

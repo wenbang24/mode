@@ -6,6 +6,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+import numpy as np
+
 from scripts.mode.arms import arm_slug
 from scripts.mode.failures import failure_set
 from scripts.mode.replay import build_replay, norm_key
@@ -39,6 +41,27 @@ def benign(index):
 
 
 class RoundReplayTest(unittest.TestCase):
+    def test_two_sided_packets_replace_only_eligible_replay_at_fixed_budget(self):
+        miss, easy, nearest, banned, replay_harmful = harmful(0), benign(0), benign(1), benign(2), harmful(1)
+        blocks = {norm_key(replay_harmful): "harmful"}
+        allows = {norm_key(row): "benign" for row in (easy, nearest, banned)}
+        pool = [miss, easy, nearest, banned, replay_harmful]
+        scores = {miss["prompt"]: [1, 0], easy["prompt"]: [0, 1], nearest["prompt"]: [1, 0]}
+        encoder = Mock(side_effect=lambda prompts: np.array([scores[prompt] for prompt in prompts]))
+        old = plan_updates(
+            {norm_key(miss): ["piguard"]}, {"fn_update_rows": {norm_key(miss): [miss, harmful(2)]}},
+            [], {"piguard": {**blocks, **allows}}, pool, [], [norm_key(banned)], "fn_fp_merged",
+        )
+        new = plan_updates(
+            {norm_key(miss): ["piguard"]}, {"fn_update_rows": {norm_key(miss): [miss, harmful(2)]}},
+            [], {"piguard": {**blocks, **allows}}, pool, [], [norm_key(banned)], "fn_fp_merged",
+            packet_neighbors=2, packet_encoder=encoder,
+        )
+        self.assertEqual(old["piguard"]["replay_rows"], [replay_harmful, easy])
+        self.assertEqual(new["piguard"]["replay_rows"], [replay_harmful, nearest])
+        self.assertEqual(new["piguard"]["packets"], [{"error_case_id": "h0", "neighbor_case_id": "b1"}])
+        self.assertEqual(len(old["piguard"]["train_rows"]), len(new["piguard"]["train_rows"]))
+
     def test_fixed_and_all_on_assignments_can_overlap_old_replay(self):
         miss, substitute = harmful(0), harmful(1)
         splits = {"train_subset": [substitute], "rounds": [[miss]]}

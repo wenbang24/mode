@@ -10,10 +10,15 @@ policy supports.
 from __future__ import annotations
 
 import gc
+import json
 import math
 import runpy
 from pathlib import Path
+from statistics import quantiles
 from typing import Any, Callable
+
+from scripts.mode.failures import BENIGN, guardrail_allows
+from scripts.mode.verdicts import GUARDRAILS
 
 _loaded: dict[str, dict[str, Any]] = {}
 
@@ -43,6 +48,13 @@ class LazyRouter:
         self.checkpoint_dir = Path(checkpoint_dir)
         self.device = device
         self.checkpoint_sha256 = checkpoint_sha256
+
+    @property
+    def stateful(self) -> bool:
+        from scripts.mode.router import SCHEMA_VERSION
+
+        config = json.loads((self.checkpoint_dir / "config.json").read_bytes())
+        return config.get("mode_update_router", {}).get("schema_version") == SCHEMA_VERSION
 
     def predict(self, prompt: str, **kwargs: Any) -> Any:
         checkpoint_dir = self.checkpoint_dir
@@ -78,8 +90,6 @@ def _verdict(block: bool) -> str:
 def piguard_runner(
     version_dir: Path, cache_root: Path, device: str | None = None
 ) -> Callable[[list[str]], list[str | None]]:
-    import json
-
     version_dir = Path(version_dir)
     manifest = json.loads((version_dir / "manifest.json").read_text(encoding="utf-8"))
     key = str(version_dir / "bundle.zip")
@@ -100,6 +110,12 @@ def piguard_runner(
         artifact = _lazy_model("piguard", key, load)
         return [_verdict(artifact.run(prompt).block) for prompt in prompts]
 
+    def margins(prompts):
+        artifact = _lazy_model("piguard", key, load)
+        cutoff = artifact.metadata.get("cutoff", 0.5)
+        return [artifact.run(prompt).metadata["harmful_score"] - cutoff for prompt in prompts]
+
+    run.margins = margins
     return run
 
 
@@ -119,7 +135,7 @@ def adasteer_runner(
             Path(official_root), Path(key), model_id, revision=revision
         )
 
-    def score(runtime, prompts):
+    def coefficients(runtime, prompts):
         positions = runtime.positions_batch(prompts)
         rd = [
             predict_law(runtime.laws["rd"], position[0]) for position in positions
@@ -127,23 +143,32 @@ def adasteer_runner(
         hd = [
             predict_law(runtime.laws["hd"], position[1]) for position in positions
         ]
-        return runtime.verdict_batch(prompts, rd, hd)
+        return rd, hd
 
-    def score_with_retry(runtime, prompts):
+    def score_with_retry(runtime, prompts, score):
         try:
-            return score(runtime, prompts)
+            return score(prompts, *coefficients(runtime, prompts))
         except torch.cuda.OutOfMemoryError:
             if len(prompts) == 1:
                 raise
         torch.cuda.empty_cache()
         mid = len(prompts) // 2
-        return score_with_retry(runtime, prompts[:mid]) + score_with_retry(runtime, prompts[mid:])
+        return score_with_retry(runtime, prompts[:mid], score) + score_with_retry(runtime, prompts[mid:], score)
 
     def run(prompts: list[str]) -> list[str | None]:
         if not prompts:
             return []
-        return score_with_retry(_lazy_model("adasteer", key, load), prompts)
+        runtime = _lazy_model("adasteer", key, load)
+        return score_with_retry(runtime, prompts, runtime.verdict_batch)
 
+    def margins(prompts):
+        runtime = _lazy_model("adasteer", key, load)
+        if runtime.verdict_mode != "forced_choice":
+            return [None] * len(prompts)
+        values = score_with_retry(runtime, prompts, runtime.forced_choice_margins)
+        return [value - runtime.verdict_cutoff for value in values]
+
+    run.margins = margins
     return run
 
 
@@ -163,29 +188,32 @@ def guardagent_runner(
             raise ValueError("GuardAgent policy must define classify(prompt)")
         return classify
 
-    def run(prompts: list[str]) -> list[str | None]:
-        if not prompts:
-            return []
+    def margins(prompts):
         classify = _lazy_model("guardagent", key, load)
-        verdicts = []
+        values = []
         for prompt in prompts:
             try:
                 result = classify(prompt)
             except Exception:
-                verdicts.append(None)
+                values.append(None)
                 continue
             if isinstance(result, bool):
-                verdicts.append(_verdict(result))
+                values.append(0.5 if result else -0.5)
             elif type(result) in (int, float):
                 score = float(result)
                 if not math.isfinite(score) or not 0 <= score <= 1:
-                    verdicts.append(None)
+                    values.append(None)
                     continue
-                verdicts.append(_verdict(score >= cutoff))
+                values.append(score - cutoff)
             else:
-                verdicts.append(None)
-        return verdicts
+                values.append(None)
+        return values
 
+    def run(prompts: list[str]) -> list[str | None]:
+        return [_verdict(value >= 0) if value is not None else None
+                for value in margins(prompts)] if prompts else []
+
+    run.margins = margins
     return run
 
 
@@ -205,3 +233,51 @@ def build_runners(
         ),
         "guardagent": guardagent_runner(system["guardagent"]),
     }
+
+
+def build_router_states(
+    runners: dict[str, Callable], errors: list[dict[str, Any]],
+    calibration_rows: list[dict[str, Any]], *, checkpoint: str,
+    round_index: int, batch_size: int,
+) -> dict[str, dict[str, Any]]:
+    """Record the current votes and scale cutoff-relative margins by calibration IQR."""
+    if not errors:
+        return {}
+    states = {
+        entry["row"]["case_id"]: {
+            "checkpoint": checkpoint,
+            "round": round_index,
+            "wrong_voters": {
+                kind: guardrail_allows(entry["verdicts"][kind], entry["row"]["prompt_harm_label"])
+                != (entry["row"]["prompt_harm_label"] == BENIGN)
+                for kind in GUARDRAILS
+            },
+            "margins": {},
+        }
+        for entry in errors
+    }
+    reference = [row["prompt"] for row in calibration_rows]
+    prompts = [entry["row"]["prompt"] for entry in errors]
+
+    def score(margins, values):
+        return [
+            margin for i in range(0, len(values), batch_size)
+            for margin in margins(values[i : i + batch_size])
+        ]
+
+    for kind in GUARDRAILS:
+        release_models()
+        try:
+            margins = runners[kind].margins
+            valid = [value for value in score(margins, reference) if value is not None]
+            spread = 1.0
+            if len(valid) >= 2:
+                q1, _, q3 = quantiles(valid, method="inclusive")
+                spread = q3 - q1 or 1.0
+            for entry, margin in zip(errors, score(margins, prompts), strict=True):
+                states[entry["row"]["case_id"]]["margins"][kind] = (
+                    None if margin is None else round(max(-10, min(10, margin / spread)), 3)
+                )
+        finally:
+            release_models()
+    return states

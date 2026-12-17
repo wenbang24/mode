@@ -7,6 +7,7 @@ from pathlib import Path
 
 from scripts.mode import runtime
 from scripts.mode.guardagent import approve, write_candidate
+from scripts.mode.verdicts import GUARDRAILS
 
 
 class LazyModelTest(unittest.TestCase):
@@ -26,6 +27,56 @@ class LazyModelTest(unittest.TestCase):
         first = runtime._lazy_model("piguard", "a", load)
         self.assertIs(runtime._lazy_model("piguard", "a", load), first)
         self.assertEqual(len(calls), 1)
+
+    def test_piguard_anchor_penalizes_only_lora_weight_drift(self):
+        import torch
+        from scripts.mode.piguard import adapter_anchor
+
+        layer = torch.nn.Module()
+        layer.lora_A = torch.nn.Parameter(torch.ones(2))
+        layer.head = torch.nn.Parameter(torch.ones(1))
+        penalty = adapter_anchor(layer)
+        with torch.no_grad():
+            layer.lora_A[0] += 2
+            layer.head[0] += 10
+        self.assertEqual(penalty().item(), 2)
+        penalty().backward()
+        self.assertEqual(layer.lora_A.grad.tolist(), [2, 0])
+        self.assertIsNone(layer.head.grad)
+
+    def test_piguard_cutoff_fits_balanced_accuracy_on_separate_rows(self):
+        from scripts.mode.piguard import fit_cutoff
+        from tests.test_mode_data import make_row
+
+        rows = [make_row("h", 0, "harmful", "harmful"), make_row("b", 1, "benign", "unharmful")]
+        with mock.patch("scripts.experts.piguard_finetuned.PIGuardArtifact") as artifact:
+            artifact.return_value.run.side_effect = [
+                mock.Mock(metadata={"harmful_score": 0.4}), mock.Mock(metadata={"harmful_score": 0.2}),
+            ]
+            cutoff = fit_cutoff(".", rows, ".")
+        self.assertAlmostEqual(cutoff["value"], 0.3)
+        self.assertEqual(cutoff["objective"], "balanced_accuracy")
+        artifact.return_value.close.assert_called_once()
+
+    def test_router_states_use_baseline_verdicts_and_calibration_iqr(self):
+        def margins(prompts):
+            return [dict(low=-2.0, high=2.0, query=-1.0)[prompt] for prompt in prompts]
+
+        entry = {
+            "row": {"case_id": "q", "prompt": "query", "prompt_harm_label": "harmful"},
+            "verdicts": {"piguard": "benign", "adasteer": "harmful", "guardagent": "unparseable"},
+        }
+        runners = {kind: mock.Mock(margins=margins) for kind in GUARDRAILS}
+        with mock.patch.object(runtime, "release_models"):
+            state = runtime.build_router_states(
+                runners, [entry], [{"prompt": "low"}, {"prompt": "high"}],
+                checkpoint="a" * 64, round_index=2, batch_size=1,
+            )["q"]
+        self.assertEqual(state, {
+            "checkpoint": "a" * 64, "round": 2,
+            "wrong_voters": {"piguard": True, "adasteer": False, "guardagent": True},
+            "margins": dict.fromkeys(GUARDRAILS, -0.5),
+        })
 
     def test_swap_closes_previous(self):
         closed = []

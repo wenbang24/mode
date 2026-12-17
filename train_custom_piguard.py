@@ -401,6 +401,22 @@ def _():
             ),
             ("    best_accuracy = 0", "    best_accuracy = -1"),
             (
+                "    optimizer = torch.optim.Adam",
+                "    l2_sp = float(os.environ.get('PIGUARD_L2_SP', '0'))\n"
+                "    if l2_sp:\n"
+                "        if not args.resume:\n"
+                "            raise ValueError('L2-SP requires a parent checkpoint')\n"
+                "        from scripts.mode.piguard import adapter_anchor\n"
+                "        anchor = adapter_anchor(model)\n\n"
+                "    optimizer = torch.optim.Adam",
+            ),
+            (
+                "            loss.backward()",
+                "            if l2_sp:\n"
+                "                loss = loss + l2_sp * anchor()\n"
+                "            loss.backward()",
+            ),
+            (
                 "                            torch.save(model.state_dict(), best_model_path)\n"
                 '                            print(f"Saved to {best_model_path}.")',
                 "                            torch.save(model.state_dict(), best_model_path)\n"

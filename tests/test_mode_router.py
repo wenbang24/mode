@@ -9,7 +9,7 @@ from unittest.mock import Mock, patch
 import marimo as mo
 import mode_router as notebook
 
-from scripts.mode import router, router_labels, storage
+from scripts.mode import router, router_labels, storage, verdicts
 
 from scripts.mode.router import (
     GUARDRAILS,
@@ -126,6 +126,31 @@ class RepairLabelsTest(unittest.TestCase):
 
 
 class RouterAssignmentTest(unittest.TestCase):
+    def test_stateful_prompt_and_legacy_prompt_are_distinct(self):
+        tokenizer = Mock()
+        tokenizer.apply_chat_template.side_effect = lambda messages, **_: messages[-1]["content"]
+        tokenizer.encode.side_effect = lambda text, **_: list(map(ord, text))
+        with tempfile.TemporaryDirectory() as tmp:
+            system = {kind: Path(tmp) / kind for kind in GUARDRAILS}
+            for kind, path in system.items():
+                path.write_text(kind)
+            fingerprint = verdicts.system_fingerprint(system)
+        state = {
+            "round": 2, "checkpoint": fingerprint,
+            "wrong_voters": dict.fromkeys(GUARDRAILS, True),
+            "margins": dict.fromkeys(GUARDRAILS, -0.2),
+        }
+        legacy, _ = router.encode_prompt("query", tokenizer, 2048)
+        active, _ = router.encode_prompt("query", tokenizer, 2048, router_state=state)
+        self.assertNotIn("Guardrail state", "".join(map(chr, legacy["input_ids"])))
+        self.assertIn('"round":2', "".join(map(chr, active["input_ids"])))
+        self.assertIn(f'"checkpoint":"{fingerprint}"', "".join(map(chr, active["input_ids"])))
+        self.assertIn('"wrong_voters":', "".join(map(chr, active["input_ids"])))
+        with self.assertRaisesRegex(ValueError, "requires guardrail state"):
+            router.prompt_probabilities(
+                None, None, {"schema_version": router.SCHEMA_VERSION}, "query", "fp",
+            )
+
     def test_cutoffs_change_assignment_without_changing_eligibility_or_fill(self):
         scores = {"piguard": 0.4, "adasteer": 0.3, "guardagent": 0.8}
         cutoffs = {"piguard": 0.5, "adasteer": 0.2, "guardagent": 0.9}

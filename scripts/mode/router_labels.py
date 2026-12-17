@@ -10,7 +10,7 @@ from typing import Any
 
 from scripts.mode.failures import BENIGN, HARMFUL, PRIMARY_VOTE, failure_set, guardrail_allows
 from scripts.mode.replay import norm_key
-from scripts.mode.router import SCHEMA_VERSION
+from scripts.mode.router import LEGACY_SCHEMA_VERSION, SCHEMA_VERSION
 from scripts.mode.verdicts import GUARDRAILS, file_sha256
 
 LABEL_RECIPE = "guardrail-mistakes-v1"
@@ -88,6 +88,7 @@ def update_plans(
 def label_examples(
     plan: dict[str, Any], rows_by_id: dict[str, dict[str, Any]],
     verdicts: dict[str, dict[str, str | None]],
+    *, router_states: dict[str, dict[str, Any]] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     labels: dict[str, dict[str, tuple[int, str]]] = {kind: {} for kind in GUARDRAILS}
     missing: set[str] = set()
@@ -122,14 +123,17 @@ def label_examples(
                 "error_type": error_type,
                 "labels": {kind: outcome[0] for kind, outcome in outcomes.items()},
                 "update_cohort": {kind: outcome[1] for kind, outcome in outcomes.items()},
+                **({"router_state": router_states[case_id]} if router_states is not None else {}),
             })
     return rows, rates
 
 
-def profile_metadata(split_fingerprint: str, s0_fingerprints: dict[str, str]) -> dict[str, Any]:
+def profile_metadata(
+    split_fingerprint: str, s0_fingerprints: dict[str, str], *, stateful: bool = False,
+) -> dict[str, Any]:
     return {
         "label_recipe": LABEL_RECIPE,
-        "router_schema_version": SCHEMA_VERSION,
+        "router_schema_version": SCHEMA_VERSION if stateful else LEGACY_SCHEMA_VERSION,
         "split_fingerprint": split_fingerprint,
         "s0_fingerprints": s0_fingerprints,
         "primary_vote": PRIMARY_VOTE,
