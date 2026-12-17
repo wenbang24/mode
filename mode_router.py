@@ -442,7 +442,7 @@ def train_router_cell(
 
 
 @app.cell
-def upload(drive_control, fs, json, mo, mode_failures, router_dir, mode_storage, router_labels, stateful_router_control):
+def upload(drive_control, fs, json, mo, mode_failures, router_dir, mode_storage, router_labels):
     _view = None
     if drive_control.value and (router_dir / "done.json").exists():
         done = json.loads((router_dir / "done.json").read_text(encoding="utf-8"))
@@ -451,7 +451,7 @@ def upload(drive_control, fs, json, mo, mode_failures, router_dir, mode_storage,
         elif not router_labels.completed_label_dataset(router_dir, done):
             _view = mo.callout("Train on the current labels before uploading results.", kind="warn")
         elif mode_storage.upload_tree(
-            fs, router_dir, "MoDE/rq2/guardrail-mistakes-v1" + ("/stateful" if stateful_router_control.value else ""),
+            fs, router_dir, "MoDE/rq2/guardrail-mistakes-v1" + ("/stateful" if router_dir.name == "stateful" else ""),
         ):
             _view = mo.callout("Router artifacts uploaded to Drive.", kind="success")
     _view

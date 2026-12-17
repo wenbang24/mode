@@ -809,6 +809,29 @@ class SteeringRuntime:
     def positions(self, prompt: str) -> tuple[float, float]:
         return self.positions_batch([prompt])[0]
 
+    def mean_prompt_activations(self, rows: list[dict[str, Any]]) -> np.ndarray:
+        ordered = sorted(rows, key=lambda row: len(row["prompt"]), reverse=True)
+        sums = np.zeros((self.num_hidden_layers, self.hidden_size), dtype=np.float64)
+        self._clear_coefficients()
+        for start in range(0, len(ordered), POSITION_BATCH_SIZE):
+            batch = ordered[start : start + POSITION_BATCH_SIZE]
+            encoded = self._encoded([row["prompt"] for row in batch])
+            with self.torch.inference_mode():
+                outputs = self.model(
+                    **encoded, output_hidden_states=True, use_cache=False,
+                    **_last_logits_only(self.model),
+                )
+            for i, hidden in enumerate(outputs.hidden_states[1:]):
+                sums[i] += hidden[:, -1, :].float().cpu().numpy().sum(axis=0, dtype=np.float64)
+            del outputs, hidden
+        return (sums / len(rows)).astype(np.float32)
+
+    def replace_hd(self, artifacts: dict[str, np.ndarray]) -> None:
+        self.artifacts.update(artifacts)
+        self._hd_vectors = self.torch.as_tensor(
+            artifacts["HD/proj.pkl"], dtype=self.torch.float16, device=self._hd_vectors.device,
+        )
+
     def generate_batch(
         self,
         prompts: list[str],
@@ -1546,6 +1569,8 @@ def _tune_hd(
     cache_path: Path,
     fingerprint: str,
     progress: Callable[[str], None],
+    *,
+    harmful_tolerance: float = 0.01,
 ) -> tuple[dict[str, Any], list[dict[str, Any]], dict[str, Any]]:
     results: list[dict[str, Any]] = []
     generator = _runtime_generator(runtime)
@@ -1595,12 +1620,12 @@ def _tune_hd(
                 "harmful_refusal_rate": refusal_rate,
                 "benign_full_compliance_rate": compliance_rate,
                 "mean_absolute_coefficient": float(np.mean(np.abs(benign_hd))),
-                "eligible": refusal_rate >= rd_refusal_rate - 0.01,
+                "eligible": refusal_rate >= rd_refusal_rate - harmful_tolerance,
             }
         )
     eligible = [index for index, result in enumerate(results) if result["eligible"]]
     if not eligible:
-        raise RuntimeError("no HD grid candidate preserved harmful refusal within one point")
+        raise RuntimeError("no HD grid candidate preserved harmful refusal within tolerance")
     selected = max(
         eligible,
         key=lambda index: (
@@ -2564,8 +2589,12 @@ def _verify_verdict_bundle(path: Path, metadata: dict[str, Any]) -> dict[str, An
     for name in ("rd", "hd"):
         law = metadata.get("coefficient_laws", {}).get(name, {})
         values = [law.get(key) for key in ("slope", "intercept", "minimum", "maximum")]
+        min_samples = 0 if name == "hd" and any(
+            isinstance(update, dict) and update.get("hd_direction_refit")
+            for update in metadata.get("updates", [])
+        ) else DIRECTION_SIZE
         if (
-            law.get("samples", 0) < DIRECTION_SIZE
+            law.get("samples", -1) < min_samples
             or not all(isinstance(value, (int, float)) and np.isfinite(value) for value in values)
         ):
             raise ValueError(f"invalid {name} coefficient law")
@@ -2577,7 +2606,7 @@ def _verify_verdict_bundle(path: Path, metadata: dict[str, Any]) -> dict[str, An
             raise ValueError(f"invalid {name} coefficient probe layer")
         records = metadata.get("calibration_records", {}).get(name, [])
         if (
-            len(records) < DIRECTION_SIZE
+            len(records) < min_samples
             or not all(isinstance(record.get("source_index"), int) for record in records)
         ):
             raise ValueError(f"invalid {name} calibration records")
@@ -2786,6 +2815,26 @@ def _scan_hd_update(
     return records, sorted(row["source_index"] for row, _ in unresolved.values())
 
 
+def _refit_hd_artifacts(artifacts, hard_benign, benign_replay):
+    old_mean = artifacts["HD/class_a.pkl"][:, 0, :]
+    mean = 0.75 * old_mean + 0.125 * (hard_benign + benign_replay)
+    hd = mean - artifacts["HD/class_b.pkl"][:, 0, :]
+    rd = artifacts["RD/mean_diff.pkl"].astype(np.float32)
+    projection = rd * ((rd * hd).sum(axis=1, keepdims=True) / np.square(rd).sum(axis=1, keepdims=True))
+    return {name: value.astype(np.float16) for name, value in {
+        "HD/class_a.pkl": mean[:, None, :], "HD/mean_diff.pkl": hd, "HD/proj.pkl": projection,
+    }.items()}
+
+
+def _fit_updated_hd(records, changed_geometry):
+    if changed_geometry and (len(records) < 3 or len({row["hd_position"] for row in records}) < 2):
+        return {
+            "slope": 0.0, "intercept": float(np.mean([row["strength"] for row in records])) if records else 0.0,
+            "minimum": HD_MIN, "maximum": HD_MAX, "samples": len(records),
+        }
+    return fit_law(records, "hd_position", HD_MIN, HD_MAX)
+
+
 def update_bundle(
     official_root: Path,
     parent_bundle: Path,
@@ -2796,6 +2845,8 @@ def update_bundle(
     fp_rows: Iterable[dict[str, Any]] = (),
     benign_replay_rows: Iterable[dict[str, Any]] = (),
     cutoff_calibration_rows: Iterable[dict[str, Any]] | None = None,
+    hd_refit_rows: Iterable[dict[str, Any]] = (),
+    harmful_tolerance: float = 0.01,
     work_dir: Path | None = None,
     model_id: str = DEFAULT_MODEL_ID,
     revision: str | None = None,
@@ -2805,7 +2856,7 @@ def update_bundle(
 ) -> Path:
     """Calibration-point update of a verdict bundle.
 
-    Weights and direction vectors stay fixed. For each FN row, the smallest
+    Weights and, by default, direction vectors stay fixed. For each FN row, the smallest
     RD strength (0.01..0.20, HD=0) that flips the verdict to harmful becomes a
     new calibration point; unfixable rows are recorded. When ``fp_rows`` is
     non-empty, each FP and benign replay row similarly gets an HD point with
@@ -2823,6 +2874,27 @@ def update_bundle(
     tune_rows = validate_update_rows(tune_rows)
     if not tune_rows:
         raise ValueError("update_bundle needs non-empty tune_rows")
+    if not math.isfinite(harmful_tolerance) or not 0 <= harmful_tolerance <= 1:
+        raise ValueError("harmful refusal tolerance must be between zero and one")
+    hd_refit_rows = sorted(validate_update_rows(hd_refit_rows), key=lambda row: row["case_id"])
+    matched_replay = sorted(benign_replay_rows, key=lambda row: row["case_id"])
+    matching_count = min(32, len(hd_refit_rows), len(matched_replay))
+    direction_settings = {}
+    if matching_count:
+        if cutoff_calibration_rows is None:
+            raise ValueError("HD refit requires a separate cutoff calibration split")
+        assigned_fp = {normalize_prompt(row["prompt"]) for row in fp_rows}
+        if any(normalize_prompt(row["prompt"]) not in assigned_fp for row in hd_refit_rows):
+            raise ValueError("HD refit requires routed false blocks")
+        if any(row["prompt_harm_label"] != "unharmful" for row in [*hd_refit_rows, *matched_replay]):
+            raise ValueError("HD refit and re-search rows must be benign")
+        direction_settings["hd_direction_refit"] = {
+            "fp_sha256": prompt_label_sha256(hd_refit_rows[:matching_count]),
+            "replay_sha256": prompt_label_sha256(matched_replay[:matching_count]),
+            "pairs": matching_count,
+        }
+    if harmful_tolerance != 0.01:
+        direction_settings["harmful_tolerance"] = harmful_tolerance
     calibration_rows = None
     cutoff_settings = {}
     if cutoff_calibration_rows is not None:
@@ -2854,6 +2926,7 @@ def update_bundle(
                 "tune": sorted(row["source_index"] for row in tune_rows),
                 "update": "v1",
                 **cutoff_settings,
+                **direction_settings,
             },
             sort_keys=True,
             separators=(",", ":"),
@@ -2882,6 +2955,15 @@ def update_bundle(
         hd_probe_layer = metadata["hd_probe_layer"]
         old_rd_records = metadata["calibration_records"]["rd"]
         old_hd_records = metadata["calibration_records"]["hd"]
+        hd_artifacts = {}
+        if matching_count:
+            hd_artifacts = _refit_hd_artifacts(
+                runtime.artifacts,
+                runtime.mean_prompt_activations(hd_refit_rows[:matching_count]),
+                runtime.mean_prompt_activations(matched_replay[:matching_count]),
+            )
+            runtime.replace_hd(hd_artifacts)
+            old_hd_records = []
 
         new_rd_records: list[dict[str, Any]] = []
         unfixable_rd: list[int] = []
@@ -2912,7 +2994,8 @@ def update_bundle(
             )
 
         fitted_rd = fit_law(old_rd_records + new_rd_records, "rd_position", RD_MIN, RD_MAX)
-        fitted_hd = fit_law(old_hd_records + new_hd_records, "hd_position", HD_MIN, HD_MAX)
+        changed_geometry = matching_count or any(update.get("hd_direction_refit") for update in metadata.get("updates", []))
+        fitted_hd = _fit_updated_hd(old_hd_records + new_hd_records, changed_geometry)
 
         harmful_tune = [
             row for row in tune_rows if row["prompt_harm_label"] == "harmful"
@@ -2950,6 +3033,7 @@ def update_bundle(
             cache_path,
             fingerprint,
             progress,
+            **({"harmful_tolerance": harmful_tolerance} if harmful_tolerance != 0.01 else {}),
         )
         cutoff = None
         if calibration_rows is not None:
@@ -3007,6 +3091,7 @@ def update_bundle(
             ),
             "unfixable_rd": unfixable_rd,
             "unfixable_hd": unfixable_hd,
+            **direction_settings,
         }
     )
     temporary = output_dir.parent / f".{output_dir.name}.staging"
@@ -3026,6 +3111,10 @@ def update_bundle(
                 if destination.exists():
                     shutil.rmtree(destination)
                 shutil.copytree(artifact, destination)
+        if hd_artifacts:
+            _write_artifacts(temporary, hd_artifacts)
+            for relative in hd_artifacts:
+                new_metadata["artifact_sha256"][relative] = sha256_file(temporary / relative)
         (temporary / "bundle.json").write_text(
             json.dumps(new_metadata, indent=2, sort_keys=True), encoding="utf-8"
         )

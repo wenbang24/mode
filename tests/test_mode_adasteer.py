@@ -7,6 +7,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import numpy as np
+
 from scripts.experts.adasteer_bundle import (
     _calibrate_rd,
     _position_records,
@@ -526,6 +528,17 @@ class VerdictCutoffTest(unittest.TestCase):
 
 
 class FitLawRefitTest(unittest.TestCase):
+    def test_refit_changes_only_hd_geometry_and_keeps_projection_on_rd(self):
+        artifacts = {
+            "HD/class_a.pkl": np.array([[[0, 0]]], dtype=np.float16),
+            "HD/class_b.pkl": np.array([[[0, 0]]], dtype=np.float16),
+            "RD/mean_diff.pkl": np.array([[1, 0]], dtype=np.float16),
+        }
+        update = adasteer_bundle._refit_hd_artifacts(artifacts, np.array([[8, 0]]), np.array([[0, 8]]))
+        np.testing.assert_array_equal(update["HD/mean_diff.pkl"], [[1, 1]])
+        np.testing.assert_array_equal(update["HD/proj.pkl"], [[1, 0]])
+        self.assertEqual(adasteer_bundle._fit_updated_hd([], True)["samples"], 0)
+
     def test_refit_merges_old_and_new_records(self):
         old = [
             {"source_index": i, "rd_position": float(i), "hd_position": 0.0, "strength": 0.1 + 0.01 * i}

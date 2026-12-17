@@ -688,6 +688,13 @@ def updates_step(
                 )
                 for role in ("fn_rows", "fp_rows", "replay_rows")
             }
+            if "verified_fp_rows" in plan:
+                settings["verified_fp_rows"] = sorted(replay_mod.norm_key(row) for row in plan["verified_fp_rows"])
+        if kind == "guardagent" and settings.get("guardagent_replay_flip_cap") is not None:
+            settings["input_roles"] = {
+                role: [replay_mod.norm_key(row) for row in plan[role]]
+                for role in ("fn_rows", "fp_rows", "replay_rows")
+            }
         result = run_cached_update(
             updates_root,
             kind,
@@ -832,6 +839,11 @@ def make_updaters(
     adasteer_revision: str | None = None,
     hf_token: str | None = None,
     adasteer_cutoff_calibration_rows: list[dict[str, Any]] | None = None,
+    adasteer_hd_refit: bool = False,
+    adasteer_harmful_tolerance: float = 0.01,
+    piguard_cutoff_calibration_rows: list[dict[str, Any]] | None = None,
+    piguard_l2_sp: float = 0.0,
+    guardagent_replay_flip_cap: int | None = None,
     progress: Callable[[str], None] = print,
 ) -> dict[str, Callable]:
     """Kind-specific update callables for updates_step."""
@@ -841,6 +853,11 @@ def make_updaters(
 
     def _piguard(parent_dir: Path, plan: dict[str, Any], staging: Path):
         runtime_mod.release_models()
+        kwargs = {}
+        if piguard_l2_sp:
+            kwargs["l2_sp"] = piguard_l2_sp
+        if piguard_cutoff_calibration_rows is not None:
+            kwargs["cutoff_calibration_rows"] = piguard_cutoff_calibration_rows
         update_piguard(
             parent_dir,
             plan["train_rows"],
@@ -848,6 +865,7 @@ def make_updaters(
             staging,
             upstream_dir,
             progress=progress,
+            **kwargs,
         )
         return {"artifact": "version", "llm_calls": 0}
 
@@ -867,6 +885,10 @@ def make_updaters(
             kwargs["token"] = hf_token
         if adasteer_cutoff_calibration_rows is not None:
             kwargs["cutoff_calibration_rows"] = adasteer_cutoff_calibration_rows
+        if adasteer_hd_refit:
+            kwargs["hd_refit_rows"] = plan.get("verified_fp_rows", [])
+        if adasteer_harmful_tolerance != 0.01:
+            kwargs["harmful_tolerance"] = adasteer_harmful_tolerance
         update_bundle(
             official_root,
             parent_dir,
@@ -882,6 +904,11 @@ def make_updaters(
         return {"artifact": "bundle", "llm_calls": 0}
 
     def _guardagent(parent_dir: Path, plan: dict[str, Any], staging: Path):
+        patch = {} if guardagent_replay_flip_cap is None else {
+            "patch_replay": plan["replay_rows"],
+            "patch_errors": [*plan["fn_rows"], *plan["fp_rows"]],
+            "replay_flip_cap": guardagent_replay_flip_cap,
+        }
         _directory, calls = build_guardagent_update(
             parent_dir,
             plan["train_rows"],
@@ -890,6 +917,7 @@ def make_updaters(
             model=ga_model,
             timeout=ga_timeout,
             batch_size=ga_batch_size,
+            **patch,
             progress=progress,
         )
         return {"artifact": ".", "llm_calls": calls}
@@ -1057,6 +1085,13 @@ def run_round(ctx: dict[str, Any], arm: str, fp_mode: str, round_index: int) -> 
         packet_neighbors=ctx.get("packet_neighbors", 0),
         packet_encoder=ctx.get("packet_encoder"),
     )
+    if ctx.get("adasteer_hd_refit"):
+        adasteer_blocks = {normalize_prompt(entry["row"]["prompt"]) for entry in failures["fp"]
+                           if "adasteer" in entry["blocking"]}
+        plans["adasteer"]["verified_fp_rows"] = [
+            entry["row"] for entry in update_fps
+            if "adasteer" in entry["blocking"] and normalize_prompt(entry["row"]["prompt"]) in adasteer_blocks
+        ]
     write_json(
         arm_dir / "replay" / "sizes.json",
         {

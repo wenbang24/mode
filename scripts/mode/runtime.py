@@ -112,7 +112,8 @@ def piguard_runner(
 
     def margins(prompts):
         artifact = _lazy_model("piguard", key, load)
-        return [artifact.run(prompt).metadata["harmful_score"] - 0.5 for prompt in prompts]
+        cutoff = artifact.metadata.get("cutoff", 0.5)
+        return [artifact.run(prompt).metadata["harmful_score"] - cutoff for prompt in prompts]
 
     run.margins = margins
     return run

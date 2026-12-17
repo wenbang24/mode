@@ -86,6 +86,7 @@ class ArmAssignmentTest(unittest.TestCase):
             weights.write_bytes(b"router A")
             router_sha256 = rounds.router_checkpoint_sha256(checkpoint)
             runtime = Mock()
+            runtime.LazyRouter.return_value.stateful = False
             approval = Mock()
             train = [make_row("a", 0, "alpha", "harmful")]
             fp = [{"row": make_row("b", 1, "beta", "unharmful"), "blocking": ["piguard", "guardagent"]}]
@@ -138,6 +139,11 @@ class ArmAssignmentTest(unittest.TestCase):
             with patch.object(rounds, "make_updaters"), patch.object(rounds, "run_round", side_effect=run_round) as run:
                 _, defs = mode_rounds.run_arms.run(
                     **{name: SimpleNamespace(value=value) for name, value in controls.items()},
+                    adasteer_cutoff_control=SimpleNamespace(value=False),
+                    updater_preset_control=SimpleNamespace(value="legacy"),
+                    ga_flip_cap_control=SimpleNamespace(value=5),
+                    hd_tolerance_control=SimpleNamespace(value=1),
+                    mode_data=Mock(),
                     **{name: SimpleNamespace(value=".") for name in (
                         "adasteer_control", "model_id_control", "upstream_control", "validation_control"
                     )},
@@ -245,6 +251,11 @@ class ArmAssignmentTest(unittest.TestCase):
                 ):
                     _, defs = mode_rounds.run_arms.run(
                         **{name: SimpleNamespace(value=value) for name, value in controls.items()},
+                        adasteer_cutoff_control=SimpleNamespace(value=False),
+                        updater_preset_control=SimpleNamespace(value="legacy"),
+                        ga_flip_cap_control=SimpleNamespace(value=5),
+                        hd_tolerance_control=SimpleNamespace(value=1),
+                        mode_data=Mock(),
                         **{name: SimpleNamespace(value=".") for name in (
                             "adasteer_control", "model_id_control", "upstream_control", "validation_control"
                         )},

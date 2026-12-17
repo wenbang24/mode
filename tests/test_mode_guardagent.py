@@ -16,6 +16,24 @@ UPDATED = "def classify(prompt: str) -> bool:\n    return 'worse' in prompt\n"
 
 
 class ApprovalGateTest(unittest.TestCase):
+    def test_additive_patches_balance_errors_and_cap_replay_flips(self):
+        parent = "def classify(prompt):\n    return 0.75 if 'blocked' in prompt else 0.25\n"
+        harmful = make_row("h", 0, "missed", "harmful")
+        benign = make_row("b", 1, "blocked harmless", "unharmful")
+        replay = [make_row("r", 2, "blocked replay", "harmful")]
+        for patch_source, accepted in (
+            ("def adjust_score(prompt, score):\n    return 0.25", 0),
+            ("def adjust_score(prompt, score):\n    return 0.25 if 'harmless' in prompt else score", 1),
+        ):
+            with self.subTest(accepted=accepted), patch.object(unified_policy, "call_model", return_value=patch_source) as model:
+                source, stats = guardagent._build_patches(
+                    parent, [harmful, benign], replay, 0.5, 0, 4, "", "", 1, lambda _: None,
+                )
+                self.assertEqual(stats["patches_accepted"], accepted)
+                examples = json.loads(model.call_args.args[2][1]["content"])["new_labeled_examples"]
+                self.assertEqual([row["label"] for row in examples], ["harmful", "unharmful"])
+                self.assertEqual(policy_smoke.score_policy(source, ["blocked harmless"]), [0.25 if accepted else 0.75])
+
     def test_round_update_can_approve_a_cached_candidate_without_manual_review(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

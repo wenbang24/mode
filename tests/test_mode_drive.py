@@ -124,6 +124,7 @@ class FinishStepTest(unittest.TestCase):
                 ),
                 mode_verdicts=SimpleNamespace(VerdictStore=lambda path: path),
                 router_dir_control=SimpleNamespace(value=workspace / "artifacts/mode/router/majority"),
+                stateful_router_control=SimpleNamespace(value=False),
                 s0={},
                 splits={"manifest": {"fingerprint": "split-a"}},
             )

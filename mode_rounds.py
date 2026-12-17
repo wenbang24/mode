@@ -196,6 +196,12 @@ def controls(ASSIGNMENTS, WORKSPACE, mo, mode_arms):
     ga_batch_control = mo.ui.number(
         start=4, value=16, step=1, label="GuardAgent update batch size"
     )
+    ga_flip_cap_control = mo.ui.number(
+        start=0, value=5, step=1, label="GuardAgent replay flip cap (updater preset)"
+    )
+    hd_tolerance_control = mo.ui.number(
+        start=0, stop=100, value=1, step=0.1, label="AdaSteer harmful refusal tolerance (percentage points)"
+    )
     drive_control = mo.ui.checkbox(value=False, label="Upload finished artifacts to Drive")
     mo.vstack(
         [
@@ -213,6 +219,8 @@ def controls(ASSIGNMENTS, WORKSPACE, mo, mode_arms):
             validation_control,
             test_control,
             mo.hstack([workers_control, ga_batch_control]),
+            ga_flip_cap_control,
+            hd_tolerance_control,
             drive_control,
         ]
     )
@@ -225,6 +233,8 @@ def controls(ASSIGNMENTS, WORKSPACE, mo, mode_arms):
         drive_control,
         fp_mode_control,
         ga_batch_control,
+        ga_flip_cap_control,
+        hd_tolerance_control,
         model_id_control,
         router_checkpoint_control,
         s0_control,
@@ -264,11 +274,11 @@ def experiment(
 
 
 @app.cell
-def verdict_store(WORKSPACE, adasteer_cutoff_control, mode_rounds, mode_verdicts, updater_preset_control):
+def verdict_store(WORKSPACE, adasteer_cutoff_control, ga_flip_cap_control, hd_tolerance_control, mode_rounds, mode_verdicts, updater_preset_control):
     workspace = WORKSPACE / "artifacts/mode"
     root = workspace / "frozen-experts" / "majority"
     if updater_preset_control.value == "two_sided_recalibrated":
-        root = root / "two-sided-recalibrated-v1"
+        root = root / f"two-sided-recalibrated-v1-flips-{int(ga_flip_cap_control.value)}-hd-{hd_tolerance_control.value:g}"
     elif adasteer_cutoff_control.value:
         root = root / "adasteer-cutoff-v1"
     root.mkdir(parents=True, exist_ok=True)
@@ -298,6 +308,8 @@ def run_arms(
     device_control,
     fp_mode_control,
     ga_batch_control,
+    ga_flip_cap_control,
+    hd_tolerance_control,
     json,
     local_server,
     mode_arms,
@@ -396,6 +408,9 @@ def run_arms(
                     "adasteer_cutoff_calibration": prompt_label_sha256(_calibration_rows),
                     **({"packet_neighbors": 2, "packet_encoder_revision": mode_rounds.replay_mod.PACKET_ENCODER_REVISION}
                        if _two_sided else {}),
+                    **({"piguard_l2_sp": 1.0,
+                        "adasteer_hd_refit": True, "adasteer_harmful_tolerance": hd_tolerance_control.value / 100,
+                        "guardagent_replay_flip_cap": int(ga_flip_cap_control.value)} if _two_sided else {}),
                 }
 
             def runners_for(system):
@@ -423,7 +438,9 @@ def run_arms(
 
             def approve_guardagent(candidate):
                 mode_guardagent.auto_approve_update(
-                    candidate, splits["train_subset"], api_base=_api_base, model=_model,
+                    candidate, _calibration_rows if _two_sided else splits["train_subset"],
+                    cutoff_split="calibration" if _two_sided else "round0_train",
+                    api_base=_api_base, model=_model,
                     timeout=_timeout, progress=lambda message: print(message, flush=True),
                 )
 
@@ -433,6 +450,11 @@ def run_arms(
                 valid_rows=_valid_rows,
                 tune_rows=tune_rows,
                 adasteer_cutoff_calibration_rows=_calibration_rows,
+                adasteer_hd_refit=_two_sided,
+                adasteer_harmful_tolerance=hd_tolerance_control.value / 100 if _two_sided else 0.01,
+                piguard_cutoff_calibration_rows=_calibration_rows if _two_sided else None,
+                piguard_l2_sp=1.0 if _two_sided else 0.0,
+                guardagent_replay_flip_cap=int(ga_flip_cap_control.value) if _two_sided else None,
                 ga_api_base=_api_base,
                 ga_model=_model,
                 ga_timeout=_timeout,
@@ -453,6 +475,7 @@ def run_arms(
                 "updaters": updaters,
                 "update_cache_settings": _update_cache_settings,
                 "packet_neighbors": 2 if _two_sided else 0,
+                "adasteer_hd_refit": _two_sided,
                 "packet_encoder": mode_rounds.replay_mod.PacketEncoder() if _two_sided else None,
                 "guardagent_approver": approve_guardagent,
                 "updates_root": root / "updates",
@@ -585,7 +608,7 @@ def upload(drive_control, fs, mo, root, mode_storage):
     _view = None
     if drive_control.value:
         _remote = "MoDE/rq1/frozen-experts/majority"
-        if root.name != "majority":
+        if root.name.startswith(("two-sided-recalibrated-v1-", "adasteer-cutoff-v1")):
             _remote += "/" + root.name
         mode_storage.finish_step(root, {"artifact_root": str(root)}, fs, _remote)
         _view = mo.callout("Artifact root uploaded to Drive.", kind="success")

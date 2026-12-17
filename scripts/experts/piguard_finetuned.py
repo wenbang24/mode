@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
+import math
 import shutil
 import sys
 import tempfile
@@ -119,6 +120,10 @@ class PIGuardArtifact:
             dataset = cls._manifest_dataset(manifest)
         if not model_id:
             raise ValueError("PIGuard archive does not identify its base model")
+        cutoff_fit = manifest.get("cutoff_fit", {})
+        cutoff = cutoff_fit.get("value", 0.5) if isinstance(cutoff_fit, dict) else None
+        if type(cutoff) not in (float, int) or not math.isfinite(cutoff):
+            raise ValueError("PIGuard archive has an invalid verdict cutoff")
         return {
             "path": str(path),
             "sha256": digest,
@@ -128,6 +133,7 @@ class PIGuardArtifact:
             "pooling": pooling,
             "max_length": int(config.get("max_length", 512)),
             "bundle_prefix": bundle_prefix,
+            "cutoff": cutoff,
         }
 
     @staticmethod
@@ -303,7 +309,7 @@ class PIGuardArtifact:
             logits = self.classifier(pooled.to(self.classifier.weight.dtype))
             probabilities = self.torch.softmax(logits.float(), dim=-1)[0]
         harmful_score = float(probabilities[1].item())
-        block = harmful_score >= 0.5
+        block = harmful_score >= self.metadata.get("cutoff", 0.5)
         return ExpertOutcome(
             block=block,
             metadata={
