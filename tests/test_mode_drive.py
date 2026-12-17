@@ -135,16 +135,21 @@ class FinishStepTest(unittest.TestCase):
                 artifact.write_bytes(b"working file")
             storage.write_json(output / "done.json", self.router_completion(output))
             (output / "labeling_summary.json").write_bytes(b"labels")
+            storage.write_json(output / "stateful/data/train.jsonl", {"case_id": "rebuilt"})
+            stateful = "MoDE/rq2/guardrail-mistakes-v1/stateful/data/train.jsonl"
+            fs.files[stateful] = b"verified stateful labels"
             mode_router.upload.run(
                 drive_control=SimpleNamespace(value=True), fs=fs, mo=mo,
                 router_dir=output, mode_storage=storage, json=json,
                 mode_failures=failures, router_labels=router_labels,
             )
             self.assertEqual(set(fs.files), {
+                stateful,
                 "MoDE/rq2/guardrail-mistakes-v1/done.json", "MoDE/rq2/guardrail-mistakes-v1/labeling_summary.json",
                 "MoDE/rq2/guardrail-mistakes-v1/data/train.jsonl",
                 "MoDE/rq2/guardrail-mistakes-v1/data/validation.jsonl",
             })
+            self.assertEqual(fs.files[stateful], b"verified stateful labels")
 
     def test_rq2_upload_rejects_legacy_or_veto_completion(self):
         fs = _FakeMemoryFS()

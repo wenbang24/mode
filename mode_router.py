@@ -452,6 +452,7 @@ def upload(drive_control, fs, json, mo, mode_failures, router_dir, mode_storage,
             _view = mo.callout("Train on the current labels before uploading results.", kind="warn")
         elif mode_storage.upload_tree(
             fs, router_dir, "MoDE/rq2/guardrail-mistakes-v1" + ("/stateful" if router_dir.name == "stateful" else ""),
+            exclude_top_level=() if router_dir.name == "stateful" else ("stateful",),
         ):
             _view = mo.callout("Router artifacts uploaded to Drive.", kind="success")
     _view
