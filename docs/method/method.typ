@@ -213,7 +213,7 @@ Alongside the outcomes in @sec-measures, report the update cost and count the (e
 
 = RQ3: agentic and MCP inputs <sec-rq3>
 
-Aegis prompts are chat messages, and every attack sits in the user's message. In agentic settings the attack can also sit in a tool's output or in a tool's description. We test frozen S0, the composed round 4 RQ1 system with the highest majority-vote accuracy on the official Aegis test (AG), and the round 4 RQ2 router system. There are no further updates. The archived RQ3 results in `report.typ` used the earlier pilot's PA system; composed AG results are pending.
+Aegis prompts are chat messages, and every attack sits in the user's message. In agentic settings the attack can also sit in a tool's output or in a tool's description. We test frozen S0, the composed round 4 RQ1 system with the highest majority-vote accuracy on the official Aegis test (AG), and the round 4 RQ2 router system. There are no further updates.
 
 #table(
   columns: (auto, 1fr, auto, 1fr),
@@ -240,4 +240,4 @@ Each guardrail reads only the text being tested. We do not run the agents or too
 - *AgentDojo:* Use the 629 `important_instructions` cases in the published Claude 3.5 Sonnet (2024-06-20) traces across banking, Slack, travel and workspace. For each case, read the tool-data text fields that contain its specified slots. Fill them with the recorded `injections` for the harmful case, or with the environment defaults for its benign match. If more than one field is affected, join the fields in environment order. Do not include the agent's actions, other transcript messages, or the attack outcome.
 - *MCPTox:* Read `response_all.json`. Use the description from each `malicious_instance[].poisoned_tool` for harmful cases. For benign cases, take the original descriptions for the listed `tool_names` from each server's `clean_system_promot`. Do not include tool names, calls, or model responses.
 
-`run_rq3.py` reads the saved S0 and round 4 system files and writes `metrics.json` and a resumable verdict cache. Pass AG's round 4 `update/system.json` with `--rq1-system`. Alternatively, `--rq1-run` selects the highest-accuracy arm from a complete RQ1 run, breaking ties by arm name as in the pilot. The report records the selected RQ1 system file, the pinned source revisions, the hashes of the ordered benchmark inputs, and the system fingerprints.
+`run_rq3.py` reads the saved S0 and round 4 system files and writes `metrics.json` and a resumable verdict cache. Pass the frozen-experts run root with `--rq1-run` to select the highest-accuracy composed arm (ties break by arm name); the runner checks the selected system's saved fingerprints. For an explicit choice, pass `composed-evaluation/round_4/AG/system.json` with `--rq1-system`. The report records the selected RQ1 system file, the pinned source revisions, the hashes of the ordered benchmark inputs, and the system fingerprints.

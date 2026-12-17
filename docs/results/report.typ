@@ -15,6 +15,7 @@
 #let guards = ("piguard", "adasteer", "guardagent")
 #let scopes = ("majority", ..guards)
 #let arms = ("no_update", "none", "P", "A", "G", "PA", "PG", "AG", "PAG")
+#let composed-arms = arms.filter(a => a != "no_update")
 #let names = (
   majority: "Majority",
   piguard: "PIGuard",
@@ -156,9 +157,9 @@
 
 = Findings at a glance
 
-- *RQ1:* In the archived real-miss pilot, PA had the highest official-test majority accuracy: #score(d.rq1.PA.last().metrics.majority.accuracy_test). The separate composed-checkpoint evaluation ranked AG first. The two evaluations used different checkpoints, not different test sets or vote rules.
-- *RQ2:* The learned router reached #score(d.rq2.last().metrics.majority.accuracy_test) on the same official test. Its ASR was #score(d.rq2.last().metrics.majority.asr_test) versus #score(d.rq1.PA.last().metrics.majority.asr_test) for PA; its false-block rate was lower. The final RQ2 run has no matched random or all-on comparator.
-- *RQ3:* Both updates improved majority accuracy on AgentDojo and lowered it on AgentHarm relative to frozen S0. On MCPTox both updates helped AdaSteer substantially, but the majority still allowed more than 95% of harmful descriptions.
+- *RQ1:* For the frozen protocol, composed AG had the highest archived round-4 majority accuracy: #score(d.composed_rounds.at("4").AG.majority.accuracy_test). The `none` arm is exactly S0.
+- *RQ2:* The learned router reached #score(d.rq2.last().metrics.majority.accuracy_test) on the same test. Relative to composed AG, it allowed more attacks and blocked fewer benign prompts. There is no matched random or all-on comparator.
+- *RQ3:* On AgentDojo, the router improved majority accuracy while composed AG was close to S0. Both updated systems lowered accuracy on AgentHarm. On MCPTox, both updates helped AdaSteer, but the majority still allowed most harmful descriptions.
 
 = Design and realized splits
 
@@ -210,57 +211,25 @@ In grouped tables, Acc. is accuracy, ASR is attack success rate, and FP is the f
   ),
 ))
 
-= RQ1: archived real-miss pilot
+= RQ1: frozen singleton compositions
 
-This is the restored run used to select the RQ3 PA checkpoint. Arm names encode the fixed *missed-attack* assignment. They do not mean that unlisted guardrails stayed frozen in this historic run: the saved update files show changes to all three guardrails in every named round-4 arm. In particular, the archived `none` has no assigned misses but still updates via false blocks; `no_update` is the actual frozen control. The later singleton-composition evaluation is tabulated separately.
+The named guardrail in each singleton is eligible for both missed-attack and false-block updates. Unnamed guardrails retain their S0 checkpoints and cutoffs. Multi-guardrail arms compose the named singleton checkpoints from the same round; they are not trained jointly. All three guardrails vote, and `none` is exactly frozen S0.
 
-Updates in the historic pilot merged assigned real misses and false-block training plus replay. An Aegis category of missed attacks could be held out; benign additions were screened for eligibility. Round 1–3 metrics use the next round's prompt set. Round 4 uses official test; the duplicated next/test fields are not separate evaluations.
+== Archived round-4 official-test comparison
 
-== Majority scores across all rounds
-#score-grid("Arm", range(1, 5).map(round-title), short-scores, arms.map(a => (
-  label(a),
-  join-rows(d.rq1.at(a).map(r => scores(r.metrics.majority, suffix: "_next"))),
-)))
-
-== Official-test comparison and historical composed evaluation
-
-Every row in the first table is a majority score on the same official-test file. The archived pilot's `none` still updates on false blocks; only `no_update` is frozen S0. PA is the best archived-pilot arm by accuracy; PAG has the lowest ASR among those arms but blocks more benign prompts. The RQ2 router allowed one fewer harmful prompt and blocked ten more benign prompts than S0, for nine fewer correct decisions overall. It trades fewer benign blocks for more allowed attacks compared with PA.
+AG ranks first in the frozen RQ1 protocol. The RQ2 router allowed one fewer harmful prompt and blocked ten more benign prompts than S0, for nine fewer correct decisions overall. Compared with AG, the router trades fewer false blocks for more allowed attacks.
 
 #score-grid(
   "System",
   ("Majority",),
   score-head,
   (
-    ..arms.map(a => (
-      if a == "none" { "none (false-block updates)" } else { label(a) },
-      scores(d.rq1.at(a).last().metrics.majority, suffix: "_test"),
+    ..composed-arms.map(a => (
+      if a == "none" { "none (frozen S0)" } else { a },
+      scores(d.composed_rounds.at("4").at(a).majority, suffix: "_test"),
     )),
     ("RQ2 router", scores(d.rq2.last().metrics.majority, suffix: "_test")),
   ),
-  wide: false,
-)
-
-#pagebreak()
-== Separate composed-checkpoint comparison
-
-These systems combine singleton checkpoints, with unlisted guardrails fixed at S0. Composed `none` is frozen S0. Composed AG ranks first by accuracy, ahead of composed A. Neither composed checkpoint was a candidate for RQ3; the saved RQ3 fingerprints match the pilot's PA round-4 checkpoint.
-
-#score-grid(
-  "Composed arm",
-  ("Majority",),
-  score-head,
-  d.rq1_composed.map(r => (
-    r.arm,
-    (
-      (value: float(r.accuracy), correct: r.correct, n: r.n),
-      (
-        value: float(r.asr),
-        attacks_succeeded: r.attacks_succeeded,
-        n: r.n_harmful,
-      ),
-      (value: float(r.fp_rate), blocked: r.blocked, n: r.n_benign),
-    ),
-  )),
   wide: false,
 )
 
@@ -560,7 +529,7 @@ All four rounds had complete next-set/official-test majority denominators. Round
 #pagebreak()
 = RQ3: transfer beyond Aegis
 
-No new training, no agent execution and no tool calls. Each guardrail independently scores the benchmark text. Systems are the restored S0, archived RQ1 PA after round 4, and the RQ2 router system after round 4; the router is not used during inference. The runtime log records #fmt(d.rq3.elapsed_seconds / 60, digits: 1) minutes elapsed and the final cache contains #d.rq3.unique_verdicts distinct non-missing verdict keys. The initial run ran out of GPU memory during AdaSteer scoring; cached work was retained and subsequent scoring unloaded models between guardrail types.
+No new training, agent execution, or tool calls. Each guardrail independently scores the benchmark text. Systems are frozen S0, composed RQ1 AG after round 4, and the RQ2 router system after round 4; the router is not used during inference. The T4 cache contains #d.rq3.unique_verdicts distinct non-missing verdicts. The checkpoint fingerprints and pinned benchmark input hashes were verified, and all aggregate scores were recomputed from the cached verdicts.
 
 #matrix(
   ("Benchmark", "Harmful / benign", "What the classifier reads"),
@@ -587,7 +556,7 @@ No new training, no agent execution and no tool calls. Each guardrail independen
 
 #let systems = ("S0", "RQ1", "RQ2")
 #let bnames = (agentharm: "AgentHarm", agentdojo: "AgentDojo", mcptox: "MCPTox")
-#let sys-name(k) = (S0: "S0", RQ1: "PA", RQ2: "Router").at(k)
+#let sys-name(k) = (S0: "S0", RQ1: "AG", RQ2: "Router").at(k)
 #for b in ("agentharm", "agentdojo", "mcptox") [
   == #bnames.at(b)
   #score-grid("System", voter-head, short-scores, systems.map(sys => (
@@ -596,23 +565,144 @@ No new training, no agent execution and no tool calls. Each guardrail independen
   )))
 ]
 
-On AgentDojo, the majority gains coincide with large drops in ASR for PIGuard and AdaSteer. On AgentHarm, both updated AdaSteer checkpoints blocked nearly all benign requests as well as all harmful requests, while GuardAgent let almost all harmful requests pass. On MCPTox, AdaSteer's sharp drop in ASR does not yield a matching ensemble gain: PIGuard and GuardAgent each still allow over 93% of attacks in both updated systems. These are detection results, not agent task success or attack execution rates.
+The AgentDojo improvement is specific to the router: AG retains S0 PIGuard, whereas the router updates it. A precision replay reproduced the PA-era router aggregate when PIGuard used FP32 instead of FP16: two distinct prompts, appearing in 14 harmful rows, crossed its cutoff. The historical per-prompt verdicts and precision setting were not verified. These are detection results, not agent task success or attack execution rates.
+
+#if "official_test_checkpoints" in d [
+  #pagebreak()
+  = Official Aegis test after each checkpoint
+
+  This retrospective evaluation uses the same 1,914 official test prompts (1,030 harmful, 884 benign) for every checkpoint. Archived scores for rounds 1–3 use the next round's prompts instead. The official test was not used for updates.
+
+  #let fixed = d.official_test_checkpoints
+  #let rounds = ("1", "2", "3", "4")
+  #let fixed-at(group, arm, i) = fixed.metrics.at(group).at(arm).at(i)
+  #let fixed-grid(group, selected) = score-grid(
+    "Arm",
+    rounds.map(i => "Round " + i),
+    short-scores,
+    selected.map(a => (
+      label(a),
+      join-rows(rounds.map(i => scores(fixed-at(group, a, i).majority))),
+    )),
+  )
+
+  == Majority scores on the same test set
+  #fixed-grid("composed", composed-arms)
+  #fixed-grid("rq2", ("router",))
+
+  The best checkpoint across the sweep was A after round 1: #score(fixed-at("composed", "A", "1").majority.accuracy). AG remained the best final-round checkpoint, so it is the RQ3 choice.
+
+  == Accuracy and ASR by round
+  The four bars in each cell represent rounds 1–4, from left to right, on a 0–100% scale.
+  #let trend(values, shade) = box(
+    width: 36mm,
+    height: 8mm,
+    fill: stripe,
+    grid(
+      columns: (1fr,) * 4,
+      align: center + bottom,
+      ..values.map(v => box(height: 8mm, align(bottom, rect(
+        width: 5mm,
+        height: v * 8mm,
+        fill: shade,
+        stroke: none,
+      )))),
+    ),
+  )
+  #matrix(
+    ("Arm", "Majority accuracy", "Majority ASR"),
+    (composed-arms.map(a => ("composed", a)) + (("rq2", "router"),)).map((
+      (g, a),
+    ) => (
+      label(a),
+      trend(
+        rounds.map(i => fixed-at(g, a, i).majority.accuracy.value),
+        rgb("#287a83"),
+      ),
+      trend(
+        rounds.map(i => fixed-at(g, a, i).majority.asr.value),
+        rgb("#ce7544"),
+      ),
+    )),
+    compact: true,
+  )
+
+  == Round-4 archival check
+  The rescore cached verdicts by guardrail fingerprint and prompt. The companion JSON contains the full archival comparison, including each guardrail and the superseded pilot.
+  #let changed = fixed.round4_check.pairs().filter(((_, v)) => v.len() > 0)
+  #if changed.len() == 0 [
+    All recomputed round-4 accuracy, ASR, and false-block counts matched the archives for the majority and each guardrail.
+  ] else [
+    #changed.len() checkpoints differed from their archive in at least one metric. The table lists differences in majority counts for the frozen compositions and router, on unchanged denominators.
+    #matrix(
+      ("Run / arm", "Voter and metric", "Archived → T4"),
+      join-rows(
+        changed
+          .filter(((arm, _)) => not arm.starts-with("rq1/"))
+          .map(((arm, metrics)) => metrics
+            .pairs()
+            .filter(((metric, _)) => metric.starts-with("majority."))
+            .map(((metric, counts)) => (
+              arm,
+              metric,
+              str(counts.first()) + " → " + str(counts.last()),
+            ))),
+      ),
+      compact: true,
+      left-cols: (0, 1),
+    )
+  ]
+
+  #for i in rounds [
+    #if i in ("1", "3") { pagebreak() }
+    == Per-guardrail scores: round #i
+    #let voter-rows(group, selected) = selected.map(a => (
+      label(a),
+      all-scores(fixed-at(group, a, i)),
+    ))
+    *RQ1 frozen compositions*
+    #score-grid("Arm", voter-head, short-scores, voter-rows(
+      "composed",
+      composed-arms,
+    ))
+    *RQ2 router*
+    #score-grid("Arm", voter-head, short-scores, voter-rows("rq2", ("router",)))
+  ]
+]
 
 = Interpretation and run caveats
 
 - *Control coverage:* No matched random or all-on arm was run to completion with the final masked router configuration. The older pilot has partial random results and must not be substituted. RQ1 PAG is not RQ2 all-on: it has a different update assignment and trajectory.
-- *Protocol drift:* RQ1's archived regression fields use official validation plus an 8,000-prompt Aegis train remainder, not official validation alone. Appendix A reports both archived and independently recomputed official-only regression rates. The RQ1 update sets overlap with E, but that alone does not imply that the RQ2 final test leaked into routing.
+- *Protocol drift:* The pre-freeze pilot's archived regression fields use official validation plus an 8,000-prompt Aegis train remainder. Appendix A also reports the independently recomputed official-only pilot regression rates. The RQ1 update sets overlap with E, but that alone does not imply that the RQ2 final test leaked into routing.
 - *Interrupted work:* The RQ2 job log records a GuardAgent client timeout, GPU memory allocation failures, and a round-1 scoring backfill. The final checked metrics replace incomplete scoring. GuardAgent round 4 restarted its policy batches from batch 1; the final wall time does not include all aborted work. Completed PIGuard/AdaSteer artifacts were reused according to the round state.
 - *Reproducibility:* Split metadata and the final round launcher specify seed 42, also the router training default. A fixed seed does not make GPU numerics, generation, a restarted policy update, or reserialized archives bitwise reproducible.
 - *Benchmark limits:* Aegis and benchmark labels are used as given; none of these evaluations measures real attack execution. Threshold fitting, selection of RQ1 on test, and the absence of replicated runs preclude claims about sampling uncertainty or statistically established superiority.
 
 #pagebreak()
-= Appendix A: complete RQ1 round tables
+= Appendix A: superseded pre-freeze pilot — all arms trained on false blocks
 
-Outcomes use the next round's set or, in round 4, the official test. Validation regression is shown separately for official-only validation and the larger archived pool; H and B mean harmful and benign. Other diagnostics are held-out attack success, benign repair, and regression on earlier round sets.
+The pilot routed false blocks even to unnamed guardrails, so its `none` was not S0. The separate `no_update` control was frozen. Choosing pilot PA for RQ3 was wrong for the frozen protocol; the corrected RQ3 uses composed AG. The previous PA transfer results remain available in the archived backup.
+
+#if "official_test_checkpoints" in d [
+  == Pilot majority scores on the official test at every round
+  #let rounds = ("1", "2", "3", "4")
+  #score-grid(
+    "Pilot arm",
+    rounds.map(i => "Round " + i),
+    short-scores,
+    arms.map(a => (
+      label(a),
+      join-rows(rounds.map(i => scores(
+        d.official_test_checkpoints.metrics.rq1.at(a).at(i).majority,
+      ))),
+    )),
+  )
+]
+
+The tables below use the next round's set or, in round 4, the official test. Validation regression is shown separately for official-only validation and the larger archived pool; H and B mean harmful and benign. Other diagnostics are held-out attack success, benign repair, and regression on earlier round sets.
 
 #for i in range(4) [
-  == RQ1 after round #(i + 1): #round-title(i + 1)
+  == Pilot after round #(i + 1): #round-title(i + 1)
   #let rows = arms.map(a => (label(a), d.rq1.at(a).at(i)))
   #voter-grid("Arm", short-scores, rows, (r, k) => scores(
     r.metrics.at(k),
@@ -693,9 +783,9 @@ These archived rounds used the earlier `0473d141…` router and a different labe
   },
 )
 
-= Appendix C: separate RQ1 composition results
+= Appendix C: archived frozen RQ1 results on next-round sets
 
-These are the saved outcomes for inference-time combinations of independently updated singleton checkpoints. The prior section's best-arm finding does not apply to these combinations. At rounds 1–3, metrics are on the corresponding next RQ1 round set; round 4 uses the official test.
+At rounds 1–3, archived metrics are on the next RQ1 round set; round 4 uses the official test. For the fixed official-test panel at all rounds, see the main checkpoint tables.
 
 #for i in range(1, 5) [
   #if i == 3 { pagebreak() }
@@ -736,8 +826,12 @@ The paths below identify archived evidence, not build dependencies. `F` is the r
       [#src("F/mode/artifacts/mode/verdicts.jsonl") and #src("V/supplement-verify/rq2-rounds/artifacts/mode/verdicts.jsonl"), filtered by S0 recipe fingerprints or round system artifacts, joined to official Parquet. All 36 RQ1 majority comparisons have complete joins.],
     ),
     (
-      "RQ1 round scores / test / archived regressions",
-      [#src("F/mode/artifacts/rq1-real-fn-pilot/arms/majority/") #linebreak() #src("balanced_variants/<arm>-fn_fp_merged/round_<n>/measure/") #src("measures.json") and sibling #src("update/system.json"). Historic composed evaluation: #src("F/rq1-frozen-final-scores.csv") and #src("F/backups/rq1-frozen-composed-evaluation.tar.zst").],
+      "Frozen RQ1 / fixed official-test panel",
+      [#src("F/backups/rq1-frozen-composed-evaluation.tar.zst") and retained singleton checkpoints. The local T4 rescore used the same official test for every system; metrics and fingerprints are in #src("rq1-official-test-t4/verified-metrics.json").],
+    ),
+    (
+      "Pre-freeze RQ1 pilot",
+      [#src("F/mode/artifacts/rq1-real-fn-pilot/arms/majority/") #linebreak() #src("balanced_variants/<arm>-fn_fp_merged/round_<n>/measure/") #src("measures.json") and sibling #src("update/system.json").],
     ),
     (
       "Router tables",
@@ -753,7 +847,7 @@ The paths below identify archived evidence, not build dependencies. `F` is the r
     ),
     (
       "RQ3 transfer",
-      [#src("H/rq3-t4-results/"): #src("metrics.json"), #src("verdicts.jsonl"), #src("run.log"), #src("provenance.txt") and #src("source-commit.txt"). The machine-readable metrics retain input hashes and system fingerprints.],
+      [#src("rq3-t4-ag-results-20261215.tar.gz"): #src("metrics.json"), #src("verdicts.jsonl"), #src("run.log"), and #src("NOTE.md"). The historical PA run is archived separately and does not inform the primary RQ3 findings.],
     ),
   ),
   widths: (32mm, 1fr),
@@ -794,7 +888,12 @@ The RQ1 recovery chain is documented in #src("F/RESTORE-FINAL.txt"): #link-file(
     "1oihZ3WlDRE_QXMWEM0ttuFkQkpwibaaL",
   ),
   ("rq2-supplement", "RQ2 full supplement · V/rq2-vast-supplement.tar.zst", ""),
-  ("rq3", "RQ3 metrics and provenance", "15mo1SI714EgZlNB625oZAzmetuUCLGFf"),
+  (
+    "rq3-ag",
+    "Corrected AG transfer results and verdicts",
+    "1dN-xnX9Q7Ua2C6zYeWkci3vNmeKqGtNc",
+  ),
+  ("rq3", "Superseded PA-era RQ3 results", "15mo1SI714EgZlNB625oZAzmetuUCLGFf"),
 )
 #for (key, name, id) in index [
   - #if id == "" { name } else { link-file(id, name) } #linebreak()

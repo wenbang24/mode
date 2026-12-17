@@ -22,30 +22,29 @@ def read_json(path):
     return json.loads(path.read_bytes())
 
 
-def official_test(final, arm):
-    system = read_json(final / "measure/measures.json")["system"]
+def official_test(path, arm):
+    system = read_json(path)["system"]
     metrics = system.get(PRIMARY_VOTE, system)
     accuracy = metrics["accuracy_test"]
     if (accuracy["n"], metrics["asr_test"]["n"], metrics["fp_rate_test"]["n"]) != (1914, 1030, 884):
-        raise ValueError(f"Incomplete {arm} official test at {final}")
+        raise ValueError(f"Incomplete {arm} official test at {path}")
     return accuracy["correct"]
 
 
 def best_rq1(root):
-    legacy = root / "arms/majority/balanced_variants"
-    slugs = {arm: arms.arm_slug(arm, "fn_fp_merged") for arm in arms.ASSIGNMENTS}
-    current = {arm: rounds.arm_round_dir(root, slug, 4) for arm, slug in slugs.items()}
-    archived = {arm: legacy / slug / "round_4" for arm, slug in slugs.items()}
-    finals = next((layout for layout in (current, archived) if all(
-        (final / "measure/measures.json").is_file() and (final / "update/system.json").is_file()
-        for final in layout.values()
-    )), None)
-    if finals is None:
-        raise ValueError(f"No complete RQ1 round 4 layout at {root}")
-    scored = {}
-    for arm, final in finals.items():
-        scored[arm] = official_test(final, f"RQ1 {arm}"), final / "update/system.json"
-    return min(scored.items(), key=lambda item: (-item[1][0], item[0]))
+    composed = {}
+    current = {}
+    for arm in arms.ASSIGNMENTS:
+        final = root / "composed-evaluation" / "round_4" / arm
+        composed[arm] = (final / "measures.json", final / "system.json")
+        final = rounds.arm_round_dir(root, arms.arm_slug(arm, "fn_fp_merged"), 4)
+        current[arm] = (final / "measure/measures.json", final / "update/system.json")
+    for layout in (composed, current):
+        if all(metrics.is_file() and spec.is_file() for metrics, spec in layout.values()):
+            scored = {arm: (official_test(metrics, f"RQ1 {arm}"), spec)
+                      for arm, (metrics, spec) in layout.items()}
+            return min(scored.items(), key=lambda item: (-item[1][0], item[0]))
+    raise ValueError(f"No complete composed or current RQ1 round 4 layout at {root}")
 
 
 def rq2_round4(root):
@@ -75,7 +74,7 @@ def rq2_round4(root):
         if (assignment["arm"], assignment["round"], assignment["recipe"],
             assignment["routing_rule"]) != ("router", 4, rounds.ROUND_RECIPE, arms.ROUTING_RULE):
             raise ValueError(f"Unexpected router assignment at {candidate}")
-        official_test(candidate, "RQ2")
+        official_test(candidate / "measure/measures.json", "RQ2")
         ready.append(candidate / "update/system.json")
     if len(ready) != 1:
         raise ValueError(f"Expected one complete RQ2 router round 4 at {root}, found {len(ready)}")
@@ -110,6 +109,13 @@ def frozen_systems(args):
     else:
         arm, rq1_path = None, args.rq1_system
     rq1 = load_spec(rq1_path, args.rq1_workspace, move_from=rq1_origin)
+    fingerprint_path = rq1_path.with_name("fingerprints.json")
+    if arm is not None:
+        has_fingerprints = fingerprint_path.is_file()
+        if rq1_path.parents[2] == args.rq1_run / "composed-evaluation" and not has_fingerprints:
+            raise ValueError(f"Missing composed RQ1 fingerprints at {fingerprint_path}")
+        if has_fingerprints and verdicts.system_fingerprints(rq1) != read_json(fingerprint_path)["current"]:
+            raise ValueError(f"RQ1 {arm} does not match the saved checkpoint fingerprints")
     rq2_path = rq2_round4(args.rq2_run)
     rq2 = load_spec(rq2_path, args.rq2_run,
                     move_from=args.rq2_original_run)
@@ -160,7 +166,7 @@ def main():
                  "mcptox-repo", "adasteer-root", "output"):
         parser.add_argument(f"--{name}", type=Path, required=True)
     rq1 = parser.add_mutually_exclusive_group(required=True)
-    rq1.add_argument("--rq1-run", type=Path, help="Select the highest-scoring RQ1 arm from this run.")
+    rq1.add_argument("--rq1-run", type=Path, help="Select the best arm from this frozen-experts run.")
     rq1.add_argument("--rq1-system", type=Path, help="Evaluate this RQ1 system.json directly.")
     parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument("--rq2-original-run", type=Path, default=Path("/workspace/rq2-rounds/run"),
