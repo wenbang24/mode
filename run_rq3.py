@@ -32,15 +32,19 @@ def official_test(path, arm):
 
 
 def best_rq1(root):
-    scored = {}
+    composed = {}
+    current = {}
     for arm in arms.ASSIGNMENTS:
         final = root / "composed-evaluation" / "round_4" / arm
-        spec = final / "system.json"
-        metrics = final / "measures.json"
-        if not spec.is_file() or not metrics.is_file():
-            raise ValueError(f"Missing composed RQ1 round 4 artifacts for {arm} at {final}")
-        scored[arm] = official_test(metrics, f"RQ1 {arm}"), spec
-    return min(scored.items(), key=lambda item: (-item[1][0], item[0]))
+        composed[arm] = (final / "measures.json", final / "system.json")
+        final = rounds.arm_round_dir(root, arms.arm_slug(arm, "fn_fp_merged"), 4)
+        current[arm] = (final / "measure/measures.json", final / "update/system.json")
+    for layout in (composed, current):
+        if all(metrics.is_file() and spec.is_file() for metrics, spec in layout.values()):
+            scored = {arm: (official_test(metrics, f"RQ1 {arm}"), spec)
+                      for arm, (metrics, spec) in layout.items()}
+            return min(scored.items(), key=lambda item: (-item[1][0], item[0]))
+    raise ValueError(f"No complete composed or current RQ1 round 4 layout at {root}")
 
 
 def rq2_round4(root):
@@ -105,10 +109,10 @@ def frozen_systems(args):
     else:
         arm, rq1_path = None, args.rq1_system
     rq1 = load_spec(rq1_path, args.rq1_workspace, move_from=rq1_origin)
-    if arm is not None and verdicts.system_fingerprints(rq1) != read_json(
-        rq1_path.with_name("fingerprints.json")
-    )["current"]:
-        raise ValueError(f"RQ1 {arm} does not match the archived composed checkpoint")
+    fingerprint_path = rq1_path.with_name("fingerprints.json")
+    if arm is not None and fingerprint_path.is_file():
+        if verdicts.system_fingerprints(rq1) != read_json(fingerprint_path)["current"]:
+            raise ValueError(f"RQ1 {arm} does not match the saved checkpoint fingerprints")
     rq2_path = rq2_round4(args.rq2_run)
     rq2 = load_spec(rq2_path, args.rq2_run,
                     move_from=args.rq2_original_run)

@@ -1,6 +1,7 @@
 import io
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -89,8 +90,35 @@ def test_best_rq1_by_majority_accuracy_and_requires_complete_pool(tmp_path):
     with pytest.raises(ValueError, match="Incomplete RQ1 AG official test"):
         best_rq1(tmp_path)
     incomplete.unlink()
-    with pytest.raises(ValueError, match="Missing composed RQ1 round 4 artifacts for AG"):
+    with pytest.raises(ValueError, match="No complete composed or current RQ1 round 4 layout"):
         best_rq1(tmp_path)
+
+
+def test_frozen_systems_from_fresh_rq1_layout(tmp_path, monkeypatch):
+    baseline = {}
+    for kind in verdicts.GUARDRAILS:
+        artifact = tmp_path / kind
+        artifact.write_text(kind)
+        baseline[kind] = str(artifact)
+    s0 = tmp_path / "system.json"
+    write_json(s0, baseline)
+    monkeypatch.setattr(run_rq3, "FROZEN_S0_FINGERPRINTS", verdicts.system_fingerprints(baseline))
+    monkeypatch.setattr(run_rq3, "rq2_round4", lambda _: s0)
+    for arm in arms.ASSIGNMENTS:
+        final = rounds.arm_round_dir(tmp_path, arms.arm_slug(arm, "fn_fp_merged"), 4)
+        metrics = {
+            "accuracy_test": {"n": 1914, "correct": 1600 if arm == "AG" else 1550},
+            "asr_test": {"n": 1030}, "fp_rate_test": {"n": 884},
+        }
+        write_json(final / "measure/measures.json", {"system": metrics})
+        write_json(final / "update/system.json", baseline)
+    write_json(tmp_path / "composed-evaluation/round_4/AG/system.json", {})
+    args = SimpleNamespace(s0=s0, rq1_workspace=tmp_path, rq1_run=tmp_path,
+                           rq1_system=None, rq2_run=tmp_path, rq2_original_run=None)
+    arm, path, systems = run_rq3.frozen_systems(args)
+    assert (arm, path) == ("AG", rounds.arm_round_dir(tmp_path, "AG-fn_fp_merged", 4)
+                           / "update/system.json")
+    assert systems["RQ1"] == baseline
 
 
 def test_rq2_round4_without_launcher_manifests(tmp_path):
