@@ -158,6 +158,9 @@ def controls(ASSIGNMENTS, WORKSPACE, mo, mode_arms):
     adasteer_cutoff_control = mo.ui.checkbox(
         value=False, label="Refit AdaSteer cutoff each round on reserved calibration prompts"
     )
+    updater_preset_control = mo.ui.dropdown(
+        options=["legacy", "two_sided_recalibrated"], value="legacy", label="RQ2 updater preset"
+    )
     upstream_control = mo.ui.text(
         value=str(WORKSPACE / ".piguard/PIGuard"),
         label="Patched PIGuard upstream checkout",
@@ -203,6 +206,7 @@ def controls(ASSIGNMENTS, WORKSPACE, mo, mode_arms):
             arms_control,
             router_checkpoint_control,
             adasteer_cutoff_control,
+            updater_preset_control,
             upstream_control,
             adasteer_control,
             model_id_control,
@@ -227,6 +231,7 @@ def controls(ASSIGNMENTS, WORKSPACE, mo, mode_arms):
         splits_control,
         test_control,
         upstream_control,
+        updater_preset_control,
         validation_control,
         workers_control,
     )
@@ -259,10 +264,12 @@ def experiment(
 
 
 @app.cell
-def verdict_store(WORKSPACE, adasteer_cutoff_control, mode_rounds, mode_verdicts):
+def verdict_store(WORKSPACE, adasteer_cutoff_control, mode_rounds, mode_verdicts, updater_preset_control):
     workspace = WORKSPACE / "artifacts/mode"
     root = workspace / "frozen-experts" / "majority"
-    if adasteer_cutoff_control.value:
+    if updater_preset_control.value == "two_sided_recalibrated":
+        root = root / "two-sided-recalibrated-v1"
+    elif adasteer_cutoff_control.value:
         root = root / "adasteer-cutoff-v1"
     root.mkdir(parents=True, exist_ok=True)
     store = mode_verdicts.VerdictStore(mode_rounds.verdicts_path(workspace))
@@ -314,6 +321,7 @@ def run_arms(
     store,
     timeout_control,
     upstream_control,
+    updater_preset_control,
     validation_control,
     verify_bundle,
     workers_control,
@@ -371,7 +379,8 @@ def run_arms(
             _update_cache_settings = None
             _round_splits = splits
             _valid_rows = aegis_validation
-            if adasteer_cutoff_control.value:
+            _two_sided = updater_preset_control.value == "two_sided_recalibrated"
+            if adasteer_cutoff_control.value or _two_sided:
                 from scripts.training_cases import normalize_prompt, prompt_label_sha256
 
                 _calibration_rows, _evaluation_rows = mode_data.reserve_cutoff_calibration(
@@ -385,6 +394,8 @@ def run_arms(
                 _round_splits = {**splits, "validation_pool": _evaluation_rows}
                 _update_cache_settings = {
                     "adasteer_cutoff_calibration": prompt_label_sha256(_calibration_rows),
+                    **({"packet_neighbors": 2, "packet_encoder_revision": mode_rounds.replay_mod.PACKET_ENCODER_REVISION}
+                       if _two_sided else {}),
                 }
 
             def runners_for(system):
@@ -398,7 +409,7 @@ def run_arms(
 
             def frozen_rows(_round_index):
                 return mode_rounds.known_frozen_rows(
-                    splits, aegis_test if adasteer_cutoff_control.value else (),
+                    splits, aegis_test if _calibration_rows is not None else (),
                 )
 
             def system_for(_slug, _round_index):
@@ -441,6 +452,8 @@ def run_arms(
                 "judge": judge,
                 "updaters": updaters,
                 "update_cache_settings": _update_cache_settings,
+                "packet_neighbors": 2 if _two_sided else 0,
+                "packet_encoder": mode_rounds.replay_mod.PacketEncoder() if _two_sided else None,
                 "guardagent_approver": approve_guardagent,
                 "updates_root": root / "updates",
                 "frozen_rows": frozen_rows,
@@ -571,7 +584,10 @@ def comparison(json, mode_rounds, mo, root):
 def upload(drive_control, fs, mo, root, mode_storage):
     _view = None
     if drive_control.value:
-        mode_storage.finish_step(root, {"artifact_root": str(root)}, fs, "MoDE/rq1/frozen-experts/majority")
+        _remote = "MoDE/rq1/frozen-experts/majority"
+        if root.name != "majority":
+            _remote += "/" + root.name
+        mode_storage.finish_step(root, {"artifact_root": str(root)}, fs, _remote)
         _view = mo.callout("Artifact root uploaded to Drive.", kind="success")
     _view
     return

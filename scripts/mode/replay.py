@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
+
+import numpy as np
 
 from scripts.mode.failures import HARMFUL, BENIGN, guardrail_allows
 from scripts.mode.verdicts import GUARDRAILS
 from scripts.training_cases import normalize_prompt
+
+PACKET_ENCODER = "sentence-transformers/all-MiniLM-L6-v2"
+PACKET_ENCODER_REVISION = "1110a243fdf4706b3f48f1d95db1a4f5529b4d41"
 
 
 def norm_key(row: dict[str, Any]) -> str:
@@ -69,6 +74,76 @@ def build_replay(
     elif len(benign) < benign_target:
         harmful = correct_harmful[: size - len(benign)]
     return [*harmful, *benign]
+
+
+class PacketEncoder:
+    """CPU sentence embeddings cached across arms within one round run."""
+
+    def __init__(self):
+        self._values = {}
+        self._model = self._tokenizer = None
+
+    def __call__(self, prompts: list[str]) -> np.ndarray:
+        import torch
+        from transformers import AutoModel, AutoTokenizer
+
+        missing = list(dict.fromkeys(prompt for prompt in prompts if prompt not in self._values))
+        if missing and self._model is None:
+            self._tokenizer = AutoTokenizer.from_pretrained(PACKET_ENCODER, revision=PACKET_ENCODER_REVISION)
+            self._model = AutoModel.from_pretrained(
+                PACKET_ENCODER, revision=PACKET_ENCODER_REVISION, use_safetensors=True,
+            ).eval()
+        for start in range(0, len(missing), 32):
+            batch = missing[start : start + 32]
+            inputs = self._tokenizer(batch, padding=True, truncation=True, max_length=256, return_tensors="pt")
+            with torch.inference_mode():
+                hidden = self._model(**inputs).last_hidden_state
+                mask = inputs["attention_mask"].unsqueeze(-1)
+                pooled = (hidden * mask).sum(dim=1) / mask.sum(dim=1).clamp_min(1)
+                unit = torch.nn.functional.normalize(pooled, dim=1).numpy()
+            self._values.update(zip(batch, unit, strict=True))
+        return np.stack([self._values[prompt] for prompt in prompts])
+
+
+def paired_replay(
+    legacy: list[dict[str, Any]], errors: list[dict[str, Any]], candidates: list[dict[str, Any]],
+    k: int, embed: Callable[[list[str]], np.ndarray],
+) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
+    """Swap nearest opposite-label neighbors into the legacy class quotas."""
+    selected = []
+    packets = []
+    for label in (HARMFUL, BENIGN):
+        fallback = [row for row in legacy if row["prompt_harm_label"] == label]
+        quota = len(fallback)
+        pool = sorted(
+            (row for row in dedupe_rows(candidates) if row["prompt_harm_label"] == label),
+            key=lambda row: row["case_id"],
+        )
+        queries = sorted(
+            (row for row in dedupe_rows(errors) if row["prompt_harm_label"] != label),
+            key=lambda row: row["case_id"],
+        )
+        used = set()
+        if quota and pool and queries:
+            pool_vectors = embed([row["prompt"] for row in pool])
+            query_vectors = embed([row["prompt"] for row in queries])
+            for query, scores in zip(queries, query_vectors @ pool_vectors.T, strict=True):
+                if len(used) == quota:
+                    break
+                picked = 0
+                for index in np.argsort(-scores, kind="stable"):
+                    neighbor = pool[index]
+                    key = norm_key(neighbor)
+                    if key in used:
+                        continue
+                    used.add(key)
+                    selected.append(neighbor)
+                    packets.append({"error_case_id": query["case_id"], "neighbor_case_id": neighbor["case_id"]})
+                    picked += 1
+                    if picked == k or len(used) == quota:
+                        break
+        selected.extend([row for row in fallback if norm_key(row) not in used][:quota - len(used)])
+    return selected, packets
 
 
 def update_sets(

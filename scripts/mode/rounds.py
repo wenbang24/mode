@@ -514,6 +514,7 @@ def banned_prompt_keys(
         normalize_prompt(row["prompt"])
         for rows in (
             splits["validation_pool"],
+            splits.get("validation", ()),
             splits["router_e"],
             heldout_variants,
             heldout_category,
@@ -576,6 +577,8 @@ def plan_updates(
     *,
     no_update: bool = False,
     fp_variants: Callable[[dict[str, int]], list[dict[str, Any]]] | None = None,
+    packet_neighbors: int = 0,
+    packet_encoder: Callable | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Replay then merged update sets per guardrail."""
     if no_update:
@@ -590,6 +593,11 @@ def plan_updates(
         fp_mode,
     )
     banned = set(banned)
+    if packet_neighbors:
+        if packet_neighbors < 0 or packet_encoder is None:
+            raise ValueError("two-sided replay requires a positive K and an encoder")
+        pool = list(pool)
+        earlier_fp = set(earlier_fp)
     real_counts = {}
     for kind, plan in base.items():
         if fp_variants is not None:
@@ -615,7 +623,24 @@ def plan_updates(
         fp_mode,
     )
     for kind, plan in base.items():
-        plan["replay_rows"] = replays[kind]
+        replay = replays[kind]
+        if packet_neighbors and replay:
+            actual_errors = [
+                rows[0]
+                for key, rows in plan_result["fn_update_rows"].items()
+                if rows and kind in assignment.get(key, ())
+            ] + [entry["row"] for entry in fp_entries if kind in entry["blocking"]]
+            update_keys = {
+                replay_mod.norm_key(row) for row in [*plan["fn_rows"], *plan["fp_rows"]]
+            }
+            candidates = replay_mod.build_replay(
+                pool, verdicts_by_guardrail.get(kind, {}), earlier_fp,
+                len(pool), banned | update_keys,
+            )
+            replay, plan["packets"] = replay_mod.paired_replay(
+                replay, actual_errors, candidates, packet_neighbors, packet_encoder,
+            )
+        plan["replay_rows"] = replay
         plan["train_rows"] = replay_mod.dedupe_rows(
             [*plan["fn_rows"], *plan["fp_rows"], *plan["replay_rows"]]
         )
@@ -1029,6 +1054,8 @@ def run_round(ctx: dict[str, Any], arm: str, fp_mode: str, round_index: int) -> 
         fp_mode,
         no_update=composition or arm == "no_update",
         fp_variants=fp_variants,
+        packet_neighbors=ctx.get("packet_neighbors", 0),
+        packet_encoder=ctx.get("packet_encoder"),
     )
     write_json(
         arm_dir / "replay" / "sizes.json",
@@ -1041,6 +1068,8 @@ def run_round(ctx: dict[str, Any], arm: str, fp_mode: str, round_index: int) -> 
                 "replay": len(plan_["replay_rows"]),
                 "update": plan_["update"],
                 "train_rows": len(plan_["train_rows"]),
+                **({"packet_neighbors": len(plan_.get("packets", ())),
+                    "packets": plan_.get("packets", [])} if ctx.get("packet_neighbors") else {}),
             }
             for kind, plan_ in plans.items()
         },
