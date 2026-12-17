@@ -106,7 +106,7 @@ class RepairLabelsTest(unittest.TestCase):
             self.assertIsNone(router_labels.current_label_provenance(data, profile, {**meta, "split_fingerprint": "split-b"}))
 
     def test_pooled_update_change_invalidates_router_labels_and_checkpoint(self):
-        for case in ("unchanged", "other_profile", "changed_cutoff"):
+        for case in ("unchanged", "same_policy_new_path", "other_profile", "changed_cutoff"):
             with self.subTest(case=case), tempfile.TemporaryDirectory() as temporary:
                 self.check_pooled_update_provenance(case, Path(temporary))
 
@@ -129,14 +129,15 @@ class RepairLabelsTest(unittest.TestCase):
         artifact.write_text("weights")
         policy = "def classify(prompt):\n    return 0.5\n"
         guardagent.write_candidate(root / "old", policy, {}, cutoff=0.5)
-        guardagent.write_candidate(root / "new", policy, {},
-                                   cutoff=0.75)
+        guardagent.write_candidate(
+            root / "new", policy, {}, cutoff=0.5 if case == "same_policy_new_path" else 0.75,
+        )
         original = dict.fromkeys(GUARDRAILS, str(artifact))
         original["guardagent"] = str(root / "old")
         verdicts.write_system(system_path, original)
 
         def update(spec):
-            return {"system_path": verdicts.write_system(system_path, spec)}
+            return {"system": spec, "system_path": verdicts.write_system(system_path, spec)}
 
         steps = Mock()
         spec = original if case == "unchanged" else {**original, "guardagent": str(root / "new")}
@@ -144,7 +145,7 @@ class RepairLabelsTest(unittest.TestCase):
         notebook.update_guardrails.run(
             Path=Path, bundle_tune_rows=Mock(), ga_batch_control=SimpleNamespace(value=16), json=json,
             local_server=Mock(), metadata=meta, mo=mo, mode_guardagent=Mock(),
-            mode_rounds=steps, model_id="model", normalize_endpoint=str, official_root=root,
+            mode_rounds=steps, mode_verdicts=verdicts, model_id="model", normalize_endpoint=str, official_root=root,
             positive_timeout=float, profile_path=profile, root=root, router_dir=root,
             router_labels=router_labels, rows_by_id=self.by_id, s0=original,
             server_settings=SimpleNamespace(value={"model": "generator", "port": 8000}),
@@ -155,6 +156,10 @@ class RepairLabelsTest(unittest.TestCase):
         )
         self.assertEqual((data / "provenance.json").exists(), case != "changed_cutoff")
         self.assertEqual((root / "done.json").exists(), case != "changed_cutoff")
+        self.assertEqual(
+            router_labels.current_label_provenance(data, profile, meta),
+            provenance if case in ("unchanged", "same_policy_new_path") else None,
+        )
 
     def test_missing_baseline_verdict_excludes_only_that_prompt(self):
         prompt = self.by_id["harmful-00"]["prompt"]

@@ -310,7 +310,7 @@ def update_controls(mo):
 @app.cell
 def update_guardrails(
     Path, bundle_tune_rows, ga_batch_control, json, local_server, metadata, mo,
-    mode_guardagent, mode_rounds, model_id, normalize_endpoint, official_root,
+    mode_guardagent, mode_rounds, mode_verdicts, model_id, normalize_endpoint, official_root,
     positive_timeout, profile_path, root, router_dir, router_labels, rows_by_id, s0,
     server_settings, shared, splits, timeout_control, update_button,
     upstream_control, validation_control, verify_bundle,
@@ -342,14 +342,17 @@ def update_guardrails(
             )
         _work = shared / _provenance["profile_sha256"]
         _system_path = _work / "update/system.json"
-        _previous = _system_path.read_bytes() if _system_path.is_file() else None
+        try:
+            _previous = mode_verdicts.system_fingerprints(mode_verdicts.load_system(_system_path))
+        except (OSError, ValueError):
+            _previous = None
         _result = mode_rounds.updates_step(
             _work, s0, _plans, root / "updates", _updaters,
             fp_mode="fn_fp_merged", guardagent_approver=_approve,
             cache_settings=_provenance,
         )
         _invalidated = False
-        if _result["system_path"] is not None and _system_path.read_bytes() != _previous:
+        if _result["system_path"] is not None and mode_verdicts.system_fingerprints(_result["system"]) != _previous:
             for _marker_path in (router_dir / "data/provenance.json", router_dir / "done.json"):
                 try:
                     _marker = json.loads(_marker_path.read_bytes())
