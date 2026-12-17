@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from scripts.local_judge import is_loopback, judge_key, normalize_endpoint
 from scripts.mode.storage import write_json
@@ -25,13 +26,16 @@ MAX_OUTPUT_TOKENS = 4096
 
 
 def settings(api_base, model, timeout, batch_size, flip_cap):
-    return {
+    config = {
         "recipe": EDIT_RECIPE, "dependency": AIDER_REQUIREMENT,
         "endpoint": api_base, "model": model, "timeout": timeout,
         "batch_size": batch_size, "flip_cap": flip_cap,
         "max_output_tokens": MAX_OUTPUT_TOKENS,
         "provider": os.environ.get("MODE_GENERATOR_PROVIDER", "").strip(),
     }
+    if urlsplit(api_base.strip()).hostname == "openrouter.ai" and model == "qwen/qwen3.8-27b":
+        config["reasoning_effort"] = "none"
+    return config
 
 
 def edit_batch(source, batch, prompts, original, cutoff, config):
@@ -56,6 +60,8 @@ def edit_batch(source, batch, prompts, original, cutoff, config):
             params["extra_body"] = {"provider": {
                 "only": [config["provider"]], "allow_fallbacks": False,
             }}
+        if "reasoning_effort" in config:
+            params.setdefault("extra_body", {})["reasoning"] = {"effort": config["reasoning_effort"]}
         write_json(private / "model.json", [{"name": model, "extra_params": params}])
         write_json(private / "config.json", {})
         score_script = ENTRY.parents[1] / "policy_smoke.py"

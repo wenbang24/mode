@@ -17,6 +17,30 @@ UPDATED = "def classify(prompt: str) -> bool:\n    return 'worse' in prompt\n"
 
 
 class ApprovalGateTest(unittest.TestCase):
+    def test_aider_qwen_openrouter_disables_reasoning_without_changing_local_requests(self):
+        for endpoint, expected in (
+            ("https://openrouter.ai/api/v1", {"effort": "none"}),
+            ("http://127.0.0.1:8000/v1", None),
+        ):
+            with self.subTest(endpoint=endpoint):
+                def simulate(args, **kwargs):
+                    path = Path(args[args.index("--model-settings-file") + 1])
+                    params = json.loads(path.read_text())[0]["extra_params"]
+                    self.assertEqual(params["max_tokens"], 4096)
+                    self.assertEqual(params.get("extra_body", {}).get("reasoning"), expected)
+                    if expected:
+                        self.assertEqual(params["extra_body"]["provider"],
+                                         {"only": ["crusoe/bf16"], "allow_fallbacks": False})
+                    return subprocess.CompletedProcess(args, 0, "GuardAgent model response\n", "")
+
+                env = {"OPENROUTER_API_KEY": "fixture-key",
+                       "MODE_GENERATOR_PROVIDER": "crusoe/bf16" if expected else ""}
+                with patch.dict("os.environ", env), patch.object(
+                    guardagent_aider.subprocess, "run", side_effect=simulate,
+                ):
+                    config = guardagent_aider.settings(endpoint, "qwen/qwen3.8-27b", 1, 2, 0)
+                    guardagent_aider.edit_batch(PARENT, [], [], [], 0.5, config)
+
     def test_aider_checks_and_resume(self):
         harmful = [make_row(str(i), i, f"missed {i}", "harmful") for i in range(2)]
         replay = [make_row("r", 2, "blocked replay", "unharmful")]
