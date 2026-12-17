@@ -11,6 +11,7 @@ from scripts.mode.data import (
     assert_s0_fitting_split,
     build_splits,
     load_splits,
+    reserve_cutoff_calibration,
     write_splits,
 )
 from scripts.mode.storage import write_json
@@ -64,6 +65,16 @@ class BuildSplitsTest(unittest.TestCase):
         self.assertEqual(len(splits["router_e"]), 40)
         self.assertEqual([len(round_rows) for round_rows in splits["rounds"]], [8, 8, 8, 8])
         self.assertEqual(len(splits["validation_pool"]), 10)
+
+    def test_calibration_reserve_is_stable_and_excludes_grid_rows(self):
+        splits = build_splits(self.train, self.validation, self.unseen, **self.kwargs)
+        tune = self.validation[:2]
+        reserve, evaluation = reserve_cutoff_calibration(splits, tune, size=4)
+        reordered = {**splits, "validation": list(reversed(splits["validation"]))}
+        self.assertEqual(reserve, reserve_cutoff_calibration(reordered, tune, size=4)[0])
+        self.assertCountEqual([*reserve, *evaluation], self.validation)
+        self.assertTrue(all(row in evaluation for row in tune))
+        self.assertEqual(sum(row["prompt_harm_label"] == "harmful" for row in reserve), 2)
 
     def test_rejects_overlap_with_official_test(self):
         test = dict(self.unseen[0], prompt=self.unseen[0]["prompt"].upper())

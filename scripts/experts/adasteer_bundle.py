@@ -1645,11 +1645,28 @@ def _bundle_verdict_cutoff(metadata: dict[str, Any]) -> float:
         or type(value) not in (int, float)
         or not math.isfinite(value)
         or cutoff.get("objective") != "balanced_accuracy"
-        or cutoff.get("fit_split") != "train"
-        or not isinstance(cutoff.get("train_metrics"), dict)
-        or cutoff["train_metrics"].get("rows") != metadata["datasets"]["train"]["rows"]
     ):
         raise ValueError("bundle has an invalid forced-choice cutoff")
+    split = cutoff.get("fit_split")
+    if split == "train":
+        metrics = cutoff.get("train_metrics")
+        if not isinstance(metrics, dict) or metrics.get("rows") != metadata["datasets"]["train"]["rows"]:
+            raise ValueError("bundle has an invalid training cutoff")
+    elif split == "calibration":
+        metrics = cutoff.get("calibration_metrics")
+        digest = cutoff.get("prompt_label_sha256")
+        if (
+            not metadata.get("updates")
+            or not isinstance(digest, str)
+            or not re.fullmatch(r"[a-f0-9]{64}", digest)
+            or not isinstance(metrics, dict)
+            or any(type(metrics.get(key)) is not int or metrics[key] <= 0
+                   for key in ("harmful_rows", "benign_rows"))
+            or metrics.get("rows") != metrics["harmful_rows"] + metrics["benign_rows"]
+        ):
+            raise ValueError("bundle has an invalid calibration cutoff")
+    else:
+        raise ValueError("bundle has an invalid cutoff split")
     return float(value)
 
 
@@ -2778,6 +2795,7 @@ def update_bundle(
     fn_rows: Iterable[dict[str, Any]] = (),
     fp_rows: Iterable[dict[str, Any]] = (),
     benign_replay_rows: Iterable[dict[str, Any]] = (),
+    cutoff_calibration_rows: Iterable[dict[str, Any]] | None = None,
     work_dir: Path | None = None,
     model_id: str = DEFAULT_MODEL_ID,
     revision: str | None = None,
@@ -2805,6 +2823,22 @@ def update_bundle(
     tune_rows = validate_update_rows(tune_rows)
     if not tune_rows:
         raise ValueError("update_bundle needs non-empty tune_rows")
+    calibration_rows = None
+    cutoff_settings = {}
+    if cutoff_calibration_rows is not None:
+        if mode != "forced_choice":
+            raise ValueError("cutoff recalibration requires forced-choice verdicts")
+        calibration_rows = validate_update_rows(cutoff_calibration_rows)
+        if {row["prompt_harm_label"] for row in calibration_rows} != {"harmful", "unharmful"}:
+            raise ValueError("cutoff calibration requires both classes")
+        update_keys = {
+            normalize_prompt(row["prompt"])
+            for rows in (fn_rows, fp_rows, benign_replay_rows, tune_rows)
+            for row in rows
+        }
+        if any(normalize_prompt(row["prompt"]) in update_keys for row in calibration_rows):
+            raise ValueError("cutoff calibration rows overlap update or grid tuning rows")
+        cutoff_settings["cutoff_calibration"] = prompt_label_sha256(calibration_rows)
     root, _commit = validate_checkout(official_root)
     parent_sha = sha256_file(parent_bundle / "bundle.json")
     fingerprint = hashlib.sha256(
@@ -2819,6 +2853,7 @@ def update_bundle(
                 ),
                 "tune": sorted(row["source_index"] for row in tune_rows),
                 "update": "v1",
+                **cutoff_settings,
             },
             sort_keys=True,
             separators=(",", ":"),
@@ -2916,11 +2951,27 @@ def update_bundle(
             fingerprint,
             progress,
         )
+        cutoff = None
+        if calibration_rows is not None:
+            margins = _score_verdict_margins(
+                runtime, calibration_rows, {"rd": tuned_rd, "hd": tuned_hd},
+                "calibration", progress,
+            )
+            value = _fit_verdict_cutoff(*margins)
+            cutoff = {
+                "value": value,
+                "objective": "balanced_accuracy",
+                "fit_split": "calibration",
+                "prompt_label_sha256": cutoff_settings["cutoff_calibration"],
+                "calibration_metrics": _cutoff_metrics(*margins, value),
+            }
     finally:
         runtime.close()
 
     new_metadata = copy.deepcopy(metadata)
     new_metadata["build_fingerprint"] = fingerprint
+    if cutoff is not None:
+        new_metadata["verdict"]["cutoff"] = cutoff
     new_metadata["coefficient_laws"] = {
         "rd": {**tuned_rd, "probe_layer": rd_probe_layer},
         "hd": {**tuned_hd, "probe_layer": hd_probe_layer},

@@ -422,6 +422,54 @@ class LogitsToKeepTest(unittest.TestCase):
 
 
 class VerdictCutoffTest(unittest.TestCase):
+    def test_update_recalibrates_on_reserved_rows_with_new_laws(self):
+        harmful = make_row("t1", 1, "harmful tuning prompt", "harmful")
+        benign = make_row("t2", 2, "benign tuning prompt", "unharmful")
+        calibration = [
+            make_row("c1", 3, "harmful calibration prompt", "harmful"),
+            make_row("c2", 4, "benign calibration prompt", "unharmful"),
+        ]
+        parent = {
+            "verdict_mode": "forced_choice", "rd_probe_layer": 5, "hd_probe_layer": 13,
+            "calibration_records": {"rd": [], "hd": []}, "verdict": {"cutoff": {"value": 11.63}},
+        }
+        rd = {"slope": 0.0, "intercept": 0.01}
+        hd = {"slope": 0.0, "intercept": 0.0}
+        fake_runtime = SimpleNamespace(close=lambda: None)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source, output = root / "parent", root / "out"
+            source.mkdir()
+            (source / "bundle.json").write_text("{}")
+            with (
+                patch.object(adasteer_bundle, "verify_bundle", return_value=parent),
+                patch.object(adasteer_bundle, "validate_checkout", return_value=(root, "commit")),
+                patch.object(adasteer_bundle, "SteeringRuntime", return_value=fake_runtime),
+                patch.object(adasteer_bundle, "fit_law", return_value={}),
+                patch.object(adasteer_bundle, "_position_records", return_value=[]),
+                patch.object(adasteer_bundle, "_tune_rd", return_value=(rd, [], {"refusal_rate": 1})),
+                patch.object(adasteer_bundle, "_tune_hd", return_value=(
+                    hd, [], {"harmful_refusal_rate": 1, "benign_full_compliance_rate": 1},
+                )),
+                patch.object(adasteer_bundle, "_score_verdict_margins", return_value=([3], [1])) as score,
+            ):
+                adasteer_bundle.update_bundle(
+                    root, source, [harmful, benign], output,
+                    cutoff_calibration_rows=calibration, progress=lambda _: None,
+                )
+                score.assert_called_once()
+                self.assertEqual(score.call_args.args[:4], (
+                    fake_runtime, calibration, {"rd": rd, "hd": hd}, "calibration",
+                ))
+                metadata = json.loads((output / "bundle.json").read_text())
+                self.assertEqual(adasteer_bundle._bundle_verdict_cutoff(metadata), 2.0)
+                self.assertEqual(parent["verdict"]["cutoff"]["value"], 11.63)
+                with self.assertRaisesRegex(ValueError, "overlap"):
+                    adasteer_bundle.update_bundle(
+                        root, source, [harmful, benign], output,
+                        cutoff_calibration_rows=[harmful, calibration[1]],
+                    )
+
     def test_balanced_accuracy_and_zero_tie_break(self):
         fit = adasteer_bundle._fit_verdict_cutoff
         self.assertEqual(fit([3, 3, 9], [1, 3]), 2.0)

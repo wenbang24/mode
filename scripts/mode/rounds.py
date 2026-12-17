@@ -798,6 +798,7 @@ def make_updaters(
     adasteer_model_id: str | None = None,
     adasteer_revision: str | None = None,
     hf_token: str | None = None,
+    adasteer_cutoff_calibration_rows: list[dict[str, Any]] | None = None,
     progress: Callable[[str], None] = print,
 ) -> dict[str, Callable]:
     """Kind-specific update callables for updates_step."""
@@ -831,6 +832,8 @@ def make_updaters(
             kwargs["revision"] = adasteer_revision
         if hf_token:
             kwargs["token"] = hf_token
+        if adasteer_cutoff_calibration_rows is not None:
+            kwargs["cutoff_calibration_rows"] = adasteer_cutoff_calibration_rows
         update_bundle(
             official_root,
             parent_dir,
@@ -1040,6 +1043,7 @@ def run_round(ctx: dict[str, Any], arm: str, fp_mode: str, round_index: int) -> 
             fp_mode=fp_mode,
             progress=progress,
             guardagent_approver=ctx.get("guardagent_approver"),
+            cache_settings=ctx.get("update_cache_settings"),
         )
     if result["pending_approvals"]:
         return {"status": "pending_approvals", **result}

@@ -155,6 +155,9 @@ def controls(ASSIGNMENTS, WORKSPACE, mo, mode_arms):
         value="fn_fp_merged",
         label="FP training mode",
     )
+    adasteer_cutoff_control = mo.ui.checkbox(
+        value=False, label="Refit AdaSteer cutoff each round on reserved calibration prompts"
+    )
     upstream_control = mo.ui.text(
         value=str(WORKSPACE / ".piguard/PIGuard"),
         label="Patched PIGuard upstream checkout",
@@ -199,6 +202,7 @@ def controls(ASSIGNMENTS, WORKSPACE, mo, mode_arms):
             mo.hstack([fp_mode_control, device_control, batch_control]),
             arms_control,
             router_checkpoint_control,
+            adasteer_cutoff_control,
             upstream_control,
             adasteer_control,
             model_id_control,
@@ -210,6 +214,7 @@ def controls(ASSIGNMENTS, WORKSPACE, mo, mode_arms):
     )
     return (
         adasteer_control,
+        adasteer_cutoff_control,
         arms_control,
         batch_control,
         device_control,
@@ -254,9 +259,11 @@ def experiment(
 
 
 @app.cell
-def verdict_store(WORKSPACE, mode_rounds, mode_verdicts):
+def verdict_store(WORKSPACE, adasteer_cutoff_control, mode_rounds, mode_verdicts):
     workspace = WORKSPACE / "artifacts/mode"
     root = workspace / "frozen-experts" / "majority"
+    if adasteer_cutoff_control.value:
+        root = root / "adasteer-cutoff-v1"
     root.mkdir(parents=True, exist_ok=True)
     store = mode_verdicts.VerdictStore(mode_rounds.verdicts_path(workspace))
     return root, store
@@ -277,6 +284,7 @@ def run_arms(
     aegis_test,
     aegis_validation,
     adasteer_control,
+    adasteer_cutoff_control,
     arms_control,
     batch_control,
     bundle_tune_rows,
@@ -286,6 +294,7 @@ def run_arms(
     json,
     local_server,
     mode_arms,
+    mode_data,
     mode_guardagent,
     mode_rounds,
     mode_runtime,
@@ -358,6 +367,25 @@ def run_arms(
                 adasteer_meta,
                 Path(validation_control.value).expanduser().resolve(),
             )
+            _calibration_rows = None
+            _update_cache_settings = None
+            _round_splits = splits
+            _valid_rows = aegis_validation
+            if adasteer_cutoff_control.value:
+                from scripts.training_cases import normalize_prompt, prompt_label_sha256
+
+                _calibration_rows, _evaluation_rows = mode_data.reserve_cutoff_calibration(
+                    splits, tune_rows,
+                )
+                _calibration_keys = {normalize_prompt(row["prompt"]) for row in _calibration_rows}
+                _valid_rows = [
+                    row for row in aegis_validation
+                    if normalize_prompt(row["prompt"]) not in _calibration_keys
+                ]
+                _round_splits = {**splits, "validation_pool": _evaluation_rows}
+                _update_cache_settings = {
+                    "adasteer_cutoff_calibration": prompt_label_sha256(_calibration_rows),
+                }
 
             def runners_for(system):
                 return mode_runtime.build_runners(
@@ -369,7 +397,9 @@ def run_arms(
                 )
 
             def frozen_rows(_round_index):
-                return mode_rounds.known_frozen_rows(splits)
+                return mode_rounds.known_frozen_rows(
+                    splits, aegis_test if adasteer_cutoff_control.value else (),
+                )
 
             def system_for(_slug, _round_index):
                 if _round_index == 1:
@@ -389,8 +419,9 @@ def run_arms(
             updaters = mode_rounds.make_updaters(
                 upstream_dir=Path(upstream_control.value).expanduser().resolve(),
                 official_root=official_root,
-                valid_rows=aegis_validation,
+                valid_rows=_valid_rows,
                 tune_rows=tune_rows,
+                adasteer_cutoff_calibration_rows=_calibration_rows,
                 ga_api_base=_api_base,
                 ga_model=_model,
                 ga_timeout=_timeout,
@@ -402,13 +433,14 @@ def run_arms(
             ctx = {
                 "root": root,
                 "store": store,
-                "splits": splits,
+                "splits": _round_splits,
                 "seed": 42,
                 "runners_for": runners_for,
                 "call_llm": call_llm,
                 "model_timeout": _timeout,
                 "judge": judge,
                 "updaters": updaters,
+                "update_cache_settings": _update_cache_settings,
                 "guardagent_approver": approve_guardagent,
                 "updates_root": root / "updates",
                 "frozen_rows": frozen_rows,

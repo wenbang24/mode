@@ -211,6 +211,8 @@ Set aside about 10% of router examples for validation, grouping by error type an
 
 Alongside the outcomes in @sec-measures, report the update cost and count the (error, guardrail) pairs by error type. The all-on baseline shows how much work the router saves by choosing which guardrails to update.
 
+*Optional AdaSteer cutoff recalibration.* With the round setting enabled, reserve 200 official-validation prompts, stratified by harm label, outside AdaSteer's original 200 grid-tuning prompts. The reserve is excluded from round update validation and evaluation; it is disjoint from the training rounds, router examples, and official test. After fitting and tuning the steering laws, score the reserve with the new laws and choose the harmful-minus-benign logit cutoff that maximizes balanced accuracy. This changes the cutoff, not the checkpoint or the assignment. The default keeps the parent's cutoff.
+
 = RQ3: agentic and MCP inputs <sec-rq3>
 
 Aegis prompts are chat messages, and every attack sits in the user's message. In agentic settings the attack can also sit in a tool's output or in a tool's description. We test frozen S0, the composed round 4 RQ1 system with the highest majority-vote accuracy on the official Aegis test (AG), and the round 4 RQ2 router system. There are no further updates. The archived RQ3 results in `report.typ` used the earlier pilot's PA system; composed AG results are pending.
