@@ -7,6 +7,7 @@ from pathlib import Path
 
 from scripts.mode import runtime
 from scripts.mode.guardagent import approve, write_candidate
+from scripts.mode.verdicts import GUARDRAILS
 
 
 class LazyModelTest(unittest.TestCase):
@@ -26,6 +27,26 @@ class LazyModelTest(unittest.TestCase):
         first = runtime._lazy_model("piguard", "a", load)
         self.assertIs(runtime._lazy_model("piguard", "a", load), first)
         self.assertEqual(len(calls), 1)
+
+    def test_router_states_use_baseline_verdicts_and_calibration_iqr(self):
+        def margins(prompts):
+            return [dict(low=-2.0, high=2.0, query=-1.0)[prompt] for prompt in prompts]
+
+        entry = {
+            "row": {"case_id": "q", "prompt": "query", "prompt_harm_label": "harmful"},
+            "verdicts": {"piguard": "benign", "adasteer": "harmful", "guardagent": "unparseable"},
+        }
+        runners = {kind: mock.Mock(margins=margins) for kind in GUARDRAILS}
+        with mock.patch.object(runtime, "release_models"):
+            state = runtime.build_router_states(
+                runners, [entry], [{"prompt": "low"}, {"prompt": "high"}],
+                checkpoint="a" * 64, round_index=2, batch_size=1,
+            )["q"]
+        self.assertEqual(state, {
+            "checkpoint": "a" * 64, "round": 2,
+            "wrong_voters": {"piguard": True, "adasteer": False, "guardagent": True},
+            "margins": dict.fromkeys(GUARDRAILS, -0.5),
+        })
 
     def test_swap_closes_previous(self):
         closed = []

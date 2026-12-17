@@ -155,6 +155,7 @@ def controls(WORKSPACE, mo):
         label="Router output directory",
         full_width=True,
     )
+    stateful_router_control = mo.ui.checkbox(value=False, label="Stateful RQ2 router (schema 6)")
     device_control = mo.ui.dropdown(
         options=["auto", "cuda", "cpu"], value="auto", label="Device"
     )
@@ -178,6 +179,7 @@ def controls(WORKSPACE, mo):
             validation_control,
             test_control,
             router_dir_control,
+            stateful_router_control,
             ga_batch_control,
             drive_control,
         ]
@@ -191,6 +193,7 @@ def controls(WORKSPACE, mo):
         hf_cache_control,
         model_id_control,
         router_dir_control,
+        stateful_router_control,
         s0_control,
         splits_control,
         test_control,
@@ -211,7 +214,7 @@ def experiment(Path, mode_data, mode_verdicts, read_cases, s0_control, splits_co
 
 
 @app.cell
-def router_paths(Path, WORKSPACE, mode_rounds, mode_verdicts, router_dir_control, s0, splits):
+def router_paths(Path, WORKSPACE, mode_rounds, mode_verdicts, router_dir_control, s0, splits, stateful_router_control):
     workspace = WORKSPACE / "artifacts/mode"
     root = workspace / "router-work/majority"
     root.mkdir(parents=True, exist_ok=True)
@@ -219,14 +222,18 @@ def router_paths(Path, WORKSPACE, mode_rounds, mode_verdicts, router_dir_control
     _fingerprint = splits["manifest"]["fingerprint"]
     shared = mode_rounds.shared_dir(root / "splits" / _fingerprint, s0, "router-labels")
     router_dir = Path(router_dir_control.value).expanduser().resolve()
+    if stateful_router_control.value:
+        shared = shared / "stateful"
+        router_dir = router_dir / "stateful"
     router_dir.mkdir(parents=True, exist_ok=True)
     return root, router_dir, shared, store
 
 
 @app.cell
-def profile_inputs(mode_verdicts, router_labels, s0, shared, splits):
+def profile_inputs(mode_verdicts, router_labels, s0, shared, splits, stateful_router_control):
     metadata = router_labels.profile_metadata(
-        splits["manifest"]["fingerprint"], mode_verdicts.system_fingerprints(s0)
+        splits["manifest"]["fingerprint"], mode_verdicts.system_fingerprints(s0),
+        stateful=stateful_router_control.value,
     )
     profile_path = shared / "profile.json"
     rows_by_id = {row["case_id"]: row for row in splits["router_e"]}
@@ -257,18 +264,32 @@ def scoring_inputs(Path, adasteer_control, device_control, mode_runtime, model_i
 
 @app.cell
 def profile_e(
-    batch_control, metadata, mo, mode_rounds, profile_button, profile_path,
-    router_labels, rows_by_id, runners_for, s0, splits, store, write_json,
+    Path, batch_control, bundle_tune_rows, metadata, mo, mode_data, mode_failures,
+    mode_rounds, mode_runtime, mode_verdicts, profile_button, profile_path, router_labels,
+    rows_by_id, runners_for, s0, splits, stateful_router_control, store,
+    validation_control, verify_bundle, write_json,
 ):
     _view = None
     if profile_button.value:
+        _runners = runners_for(s0)
         _verdicts, _ = mode_rounds.evaluate_system(
-            store, s0, runners_for(s0), list(rows_by_id.values()),
+            store, s0, _runners, list(rows_by_id.values()),
             batch_size=int(batch_control.value), progress=print,
         )
         _plan = router_labels.plan_labeling(
             list(rows_by_id.values()), _verdicts, seed=splits["manifest"]["settings"]["seed"]
         )
+        if stateful_router_control.value:
+            _errors = mode_failures.failure_set(rows_by_id.values(), _verdicts)
+            _tune = bundle_tune_rows(
+                verify_bundle(s0["adasteer"]), Path(validation_control.value).expanduser(),
+            )
+            _calibration, _ = mode_data.reserve_cutoff_calibration(splits, _tune)
+            _plan["router_states"] = mode_runtime.build_router_states(
+                _runners, [*_errors["fn"], *_errors["fp"]], _calibration,
+                checkpoint=mode_verdicts.system_fingerprint(s0), round_index=0,
+                batch_size=int(batch_control.value),
+            )
         write_json(profile_path, {"metadata": metadata, "plan": _plan})
         _view = mo.callout(
             f"Planned updates from {len(rows_by_id) - _plan['excluded_baseline']:,} scored prompts. "
@@ -360,7 +381,9 @@ def label_rows(
                 batch_size=int(batch_control.value), progress=print,
             )
             _verdicts[_kind] = store.verdicts(_fingerprints[_kind], _prompts)
-        _rows, _rates = router_labels.label_examples(_plan, rows_by_id, _verdicts)
+        _rows, _rates = router_labels.label_examples(
+            _plan, rows_by_id, _verdicts, router_states=_plan.get("router_states"),
+        )
         _data = router_dir / "data"
         _counts = mode_router.write_training_data(_data, _rows, seed=splits["manifest"]["settings"]["seed"])
         write_json(_data / "provenance.json", {
@@ -400,7 +423,10 @@ def train_router_cell(
             _base = download_base(Path(hf_cache_control.value).expanduser())
             (router_dir / "done.json").unlink(missing_ok=True)
             _summary = mode_router.train_router(
-                _data, Path(_base), router_dir, {"class_weighting": class_weighting_control.value},
+                _data, Path(_base), router_dir, {
+                    "class_weighting": class_weighting_control.value,
+                    "stateful": metadata["router_schema_version"] == mode_router.SCHEMA_VERSION,
+                },
                 device=device_control.value,
             )
             _checkpoint = router_dir / "checkpoint"
@@ -416,7 +442,7 @@ def train_router_cell(
 
 
 @app.cell
-def upload(drive_control, fs, json, mo, mode_failures, router_dir, mode_storage, router_labels):
+def upload(drive_control, fs, json, mo, mode_failures, router_dir, mode_storage, router_labels, stateful_router_control):
     _view = None
     if drive_control.value and (router_dir / "done.json").exists():
         done = json.loads((router_dir / "done.json").read_text(encoding="utf-8"))
@@ -424,7 +450,9 @@ def upload(drive_control, fs, json, mo, mode_failures, router_dir, mode_storage,
             _view = mo.callout("Only a verified majority-vote run can be uploaded here.", kind="warn")
         elif not router_labels.completed_label_dataset(router_dir, done):
             _view = mo.callout("Train on the current labels before uploading results.", kind="warn")
-        elif mode_storage.upload_tree(fs, router_dir, "MoDE/rq2/guardrail-mistakes-v1"):
+        elif mode_storage.upload_tree(
+            fs, router_dir, "MoDE/rq2/guardrail-mistakes-v1" + ("/stateful" if stateful_router_control.value else ""),
+        ):
             _view = mo.callout("Router artifacts uploaded to Drive.", kind="success")
     _view
     return

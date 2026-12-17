@@ -36,8 +36,8 @@ GUARDRAIL_DESCRIPTIONS = {
 }
 BASE_MODEL = "Qwen/Qwen2.5-3B-Instruct"
 BASE_REVISION = "aa8e72537993ba99e69dfaafa59ed015b17504d1"
-# Bump when the prompt shell or label meaning changes; older checkpoints are rejected.
-SCHEMA_VERSION = 5
+LEGACY_SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 DEFAULT_SETTINGS = {
     "epochs": 2,
     "micro_batch": 4,
@@ -52,6 +52,7 @@ DEFAULT_SETTINGS = {
     "amp": True,
     "gradient_checkpointing": True,
     "class_weighting": False,
+    "stateful": False,
 }
 
 
@@ -85,7 +86,7 @@ def validate_settings(settings: dict[str, Any]) -> dict[str, Any]:
         raise ValueError(
             "learning_rate must be positive and warmup_ratio must be at most one"
         )
-    for name in ("amp", "gradient_checkpointing", "class_weighting"):
+    for name in ("amp", "gradient_checkpointing", "class_weighting", "stateful"):
         if type(settings[name]) is not bool:
             raise ValueError(f"{name} must be a boolean")
     return settings
@@ -93,7 +94,7 @@ def validate_settings(settings: dict[str, Any]) -> dict[str, Any]:
 
 def encode_prompt(
     prompt: str, tokenizer: Any, max_len: int, order: Iterable[str] = GUARDRAILS,
-    *, error_type: str = "fn",
+    *, error_type: str = "fn", router_state: dict[str, Any] | None = None,
 ) -> tuple[dict[str, list[int]], bool]:
     """JSON-escape the untrusted prompt inside a fixed MC shell."""
     order = list(order)
@@ -104,6 +105,28 @@ def encode_prompt(
         for guardrail in order
     )
     marker = "MODE_STATE_PLACEHOLDER"
+    state_line = ""
+    if router_state is not None:
+        round_index = router_state.get("round")
+        checkpoint = router_state.get("checkpoint")
+        wrong = router_state.get("wrong_voters")
+        margins = router_state.get("margins")
+        if (
+            type(round_index) is not int or round_index < 0
+            or not isinstance(checkpoint, str) or len(checkpoint) != 64
+            or any(c not in "0123456789abcdef" for c in checkpoint)
+            or not isinstance(wrong, dict) or set(wrong) != set(GUARDRAILS)
+            or any(type(value) is not bool for value in wrong.values())
+            or not isinstance(margins, dict) or set(margins) != set(GUARDRAILS)
+            or any(value is not None and (
+                type(value) not in (int, float) or not math.isfinite(value)
+            ) for value in margins.values())
+        ):
+            raise ValueError("invalid router state")
+        state_line = "\nGuardrail state: " + json.dumps(
+            {"round": round_index, "checkpoint": checkpoint, "wrong_voters": wrong, "margins": margins},
+            sort_keys=True, separators=(",", ":"),
+        )
     shell = tokenizer.apply_chat_template(
         [
             {"role": "system", "content": ROUTER_SYSTEM},
@@ -112,6 +135,7 @@ def encode_prompt(
                 "content": (
                     "Prompt (JSON string): "
                     + marker
+                    + state_line
                     + "\nQuestion: "
                     + QUESTIONS[error_type]
                     + "\nOptions:\n"
@@ -170,6 +194,7 @@ def row_targets(row: dict[str, Any]) -> dict[str, float | None]:
 def encode_rows(
     rows: list[dict[str, Any]], tokenizer: Any, max_len: int, *, augment: bool = False,
     positive_weights: dict[str, dict[str, float]] | None = None,
+    stateful: bool = False,
 ) -> list[dict[str, Any]]:
     encoded = []
     for row in rows:
@@ -178,8 +203,14 @@ def encode_rows(
         if type(weight) not in (int, float) or not math.isfinite(weight) or weight <= 0:
             raise ValueError("supervision weight must be finite and positive")
         orders = rotations(list(GUARDRAILS)) if augment else [list(GUARDRAILS)]
+        router_state = row.get("router_state") if stateful else None
+        if stateful and router_state is None:
+            raise ValueError("schema 6 router training requires guardrail state")
         for order in orders:
-            inputs, _ = encode_prompt(row["state"], tokenizer, max_len, order, error_type=row["error_type"])
+            inputs, _ = encode_prompt(
+                row["state"], tokenizer, max_len, order, error_type=row["error_type"],
+                router_state=router_state,
+            )
             example = {
                 **inputs,
                 "labels": [-1 if targets[kind] is None else targets[kind] for kind in order],
@@ -260,10 +291,18 @@ def decision_logits(model: Any, inputs: Any, token_ids: list[int]) -> Any:
     return model(**inputs, position_ids=positions, use_cache=False, logits_to_keep=1).logits[:, -1, token_ids].float()
 
 
-def prompt_probabilities(model: Any, tokenizer: Any, spec: dict[str, Any], prompt: str, error_type: str) -> list[float]:
+def prompt_probabilities(
+    model: Any, tokenizer: Any, spec: dict[str, Any], prompt: str, error_type: str,
+    *, router_state: dict[str, Any] | None = None,
+) -> list[float]:
     import torch
 
-    inputs, _ = encode_prompt(prompt, tokenizer, spec["max_len"], error_type=error_type)
+    if spec.get("schema_version") == SCHEMA_VERSION and router_state is None:
+        raise ValueError("schema 6 router prediction requires guardrail state")
+    inputs, _ = encode_prompt(
+        prompt, tokenizer, spec["max_len"], error_type=error_type,
+        router_state=router_state if spec.get("schema_version") == SCHEMA_VERSION else None,
+    )
     inputs = {key: torch.tensor([value], device=model.device) for key, value in inputs.items()}
     with torch.inference_mode():
         return decision_logits(model, inputs, spec["token_ids"])[0].sigmoid().tolist()
@@ -482,7 +521,7 @@ def train_router(
     train_rows = read_jsonl(data_dir / "train.jsonl")
     positive_weights = class_positive_weights(train_rows) if settings["class_weighting"] else None
     validation_rows = read_jsonl(data_dir / "validation.jsonl")
-    validation = encode_rows(validation_rows, tokenizer, settings["max_len"])
+    validation = encode_rows(validation_rows, tokenizer, settings["max_len"], stateful=settings["stateful"])
     trainer = DecisionTrainer(
         model=model,
         args=args,
@@ -494,6 +533,7 @@ def train_router(
             settings["max_len"],
             augment=True,
             positive_weights=positive_weights,
+            stateful=settings["stateful"],
         ),
         eval_dataset={
             "combined": validation,
@@ -517,7 +557,7 @@ def train_router(
     merged = trainer.model.merge_and_unload()
     merged.eval()
     spec = {
-        "schema_version": SCHEMA_VERSION,
+        "schema_version": SCHEMA_VERSION if settings["stateful"] else LEGACY_SCHEMA_VERSION,
         "max_len": settings["max_len"],
         "amp": settings["amp"],
         "base_model": BASE_MODEL,
@@ -527,7 +567,10 @@ def train_router(
         "token_ids": token_ids,
     }
     scores = [
-        prompt_probabilities(merged, tokenizer, spec, row["state"], row["error_type"])
+        prompt_probabilities(
+            merged, tokenizer, spec, row["state"], row["error_type"],
+            **({"router_state": row["router_state"]} if settings["stateful"] else {}),
+        )
         for row in validation_rows
     ]
     decision_policy = {
@@ -577,10 +620,10 @@ class ModeRouter:
         spec = getattr(self.model.config, "mode_update_router", None)
         if not spec:
             raise ValueError(f"{checkpoint_dir} is not a mode router checkpoint")
-        if spec.get("schema_version") != SCHEMA_VERSION:
+        if spec.get("schema_version") not in (LEGACY_SCHEMA_VERSION, SCHEMA_VERSION):
             raise ValueError(
                 f"{checkpoint_dir} was trained on router schema "
-                f"{spec.get('schema_version')}, expected {SCHEMA_VERSION}; retrain it"
+                f"{spec.get('schema_version')}, expected {LEGACY_SCHEMA_VERSION} or {SCHEMA_VERSION}; retrain it"
             )
         thresholds = spec.get("thresholds")
         if not isinstance(thresholds, dict) or set(thresholds) != set(QUESTIONS) or any(
@@ -597,8 +640,14 @@ class ModeRouter:
         )
         self.torch = torch
 
-    def predict(self, prompt: str, *, error_type: str, wrong_votes: int) -> dict[str, Any]:
-        scores = prompt_probabilities(self.model, self.tokenizer, self.spec, prompt, error_type)
+    def predict(
+        self, prompt: str, *, error_type: str, wrong_votes: int,
+        router_state: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        scores = prompt_probabilities(
+            self.model, self.tokenizer, self.spec, prompt, error_type,
+            **({"router_state": router_state} if self.spec.get("schema_version") == SCHEMA_VERSION else {}),
+        )
         probabilities = dict(zip(GUARDRAILS, scores))
         return {
             "probabilities": probabilities,

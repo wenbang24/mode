@@ -312,6 +312,7 @@ def assign_fn(
     *,
     router: Any = None,
     router_pairs: int | None = None,
+    router_states: dict[str, dict[str, Any]] | None = None,
     round_index: int,
     seed: int = 42,
 ) -> dict[str, list[str]]:
@@ -333,6 +334,7 @@ def assign_fn(
         return _assign_errors(
             dict(zip(keys, eligible_fn)), wrong_votes,
             error_type="fn", router=router if arm == "router" else None,
+            router_states=router_states,
             router_pairs=router_pairs if arm == "random" else None,
             round_index=round_index, seed=seed,
         )
@@ -342,10 +344,14 @@ def assign_fn(
 def _assign_errors(
     entries_by_key: dict[str, dict[str, Any]], wrong_votes: dict[str, int], *,
     error_type: str, router: Any, router_pairs: int | None, round_index: int, seed: int,
+    router_states: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, list[str]]:
     if router is not None:
         return {
-            key: router.predict(entry["row"]["prompt"], error_type=error_type, wrong_votes=wrong_votes[key])["assignment"]
+            key: router.predict(
+                entry["row"]["prompt"], error_type=error_type, wrong_votes=wrong_votes[key],
+                **({"router_state": router_states[entry["row"]["case_id"]]} if router_states is not None else {}),
+            )["assignment"]
             for key, entry in entries_by_key.items()
         }
     if router_pairs is None:
@@ -364,6 +370,7 @@ def assignment_pair_count(assignment: dict[str, list[str]]) -> int:
 def assign_fp(
     arm: str, entries: list[dict[str, Any]], *, router: Any = None,
     router_pairs: int | None = None, round_index: int, seed: int = 42,
+    router_states: dict[str, dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     if arm in {"router", "random"}:
         if arm == "router" and router is None:
@@ -373,6 +380,7 @@ def assign_fp(
         assignment = _assign_errors(
             dict(zip(keys, entries)), wrong_votes,
             error_type="fp", router=router if arm == "router" else None,
+            router_states=router_states,
             router_pairs=router_pairs if arm == "random" else None,
             round_index=round_index, seed=seed,
         )
@@ -937,10 +945,19 @@ def run_round(ctx: dict[str, Any], arm: str, fp_mode: str, round_index: int) -> 
         arm_dir, [], plan["heldout_category"]
     )
     router_pairs = ctx["router_pairs"](round_index) if arm == "random" and ctx.get("router_pairs") else None
+    router_states = None
+    router = ctx.get("router")
+    if arm == "router" and getattr(router, "stateful", False) is True:
+        router_states = runtime_mod.build_router_states(
+            runners, [*plan["eligible_fn"], *(failures["fp"] if fp_mode == "fn_fp_merged" else [])],
+            ctx["router_calibration_rows"], checkpoint=system_fingerprint(prev_system),
+            round_index=round_index - 1, batch_size=batch_size,
+        )
     assignment = {} if composition else assign_fn(
         arm,
         plan["eligible_fn"],
         router=ctx.get("router"),
+        router_states=router_states,
         router_pairs=router_pairs,
         round_index=round_index,
         seed=seed,
@@ -949,6 +966,7 @@ def run_round(ctx: dict[str, Any], arm: str, fp_mode: str, round_index: int) -> 
     router_fp_pairs = ctx["router_fp_pairs"](round_index) if arm == "random" and fp_mode == "fn_fp_merged" else None
     update_fps = [] if composition or fp_mode != "fn_fp_merged" else assign_fp(
         arm, failures["fp"], router=ctx.get("router"), router_pairs=router_fp_pairs,
+        router_states=router_states,
         round_index=round_index, seed=seed,
     )
     fp_pairs = sum(len(entry["blocking"]) for entry in update_fps)
@@ -959,6 +977,7 @@ def run_round(ctx: dict[str, Any], arm: str, fp_mode: str, round_index: int) -> 
         budget.update(requested_fp_pairs=router_fp_pairs, fp_pair_shortfall=router_fp_pairs - fp_pairs)
     routing = {
         "routing_rule": ROUTING_RULE,
+        **({"router_states": router_states} if router_states is not None else {}),
         "fp_assignments": {normalize_prompt(entry["row"]["prompt"]): entry["blocking"] for entry in update_fps},
     } if arm in {"router", "random"} else {}
     write_json(

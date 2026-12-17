@@ -467,6 +467,11 @@ def run_arms(
                 ctx["router"] = mode_runtime.LazyRouter(
                     _checkpoint, device or "auto", checkpoint_sha256=_router_sha256
                 )
+                if ctx["router"].stateful:
+                    ctx["router_calibration_rows"] = (
+                        _calibration_rows if _calibration_rows is not None
+                        else mode_data.reserve_cutoff_calibration(splits, tune_rows)[0]
+                    )
 
                 def router_budget(round_index):
                     _assignment = mode_rounds.arm_round_dir(
