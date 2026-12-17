@@ -5,6 +5,8 @@ import runpy
 import sys
 from pathlib import Path
 
+AIDER_OUTPUT_LIMIT = 3
+
 
 def check(smoke_path, replay_path):
     policy = Path("policy.py")
@@ -44,9 +46,13 @@ def edit(args):
     ModelInfoManager._update_cache = lambda *_: None
     Coder.max_reflections = 1
     send = Model.send_completion
+    finish_reason = None
 
     def count_usage(model, *args, **kwargs):
+        nonlocal finish_reason
         result = send(model, *args, **kwargs)
+        choices = result[1].choices
+        finish_reason = choices[0].finish_reason if choices else None
         print("GuardAgent model response", flush=True)
         usage = getattr(result[1], "usage", None)
         if usage is not None:
@@ -54,7 +60,8 @@ def edit(args):
         return result
 
     Model.send_completion = count_usage
-    return main(args)
+    status = main(args)
+    return AIDER_OUTPUT_LIMIT if finish_reason == "length" else status
 
 
 if __name__ == "__main__":

@@ -17,6 +17,25 @@ UPDATED = "def classify(prompt: str) -> bool:\n    return 'worse' in prompt\n"
 
 
 class ApprovalGateTest(unittest.TestCase):
+    def test_aider_truncation_leaves_batch_pending(self):
+        source = "def classify(prompt):\n    return 0.5\n"
+        rows = [make_row("h", 0, "missed", "harmful"), make_row("b", 1, "blocked", "unharmful")]
+        config = guardagent_aider.settings("http://127.0.0.1:8000/v1", "model", 1, 2, 0)
+        run = subprocess.run
+
+        def simulate(args, *, cwd=None, **kwargs):
+            if cwd is None:
+                return run(args, **kwargs)
+            return subprocess.CompletedProcess(args, 3, "GuardAgent model response\n", "")
+
+        with tempfile.TemporaryDirectory() as temp, patch.object(
+            guardagent_aider.subprocess, "run", side_effect=simulate,
+        ):
+            output = Path(temp)
+            with self.assertRaisesRegex(RuntimeError, "output token limit"):
+                guardagent_aider.update(source, rows, [], [], 0.5, output, config, print)
+            self.assertFalse((output / "aider" / "000000.json").exists())
+
     def test_aider_qwen_openrouter_disables_reasoning_without_changing_local_requests(self):
         for endpoint, expected in (
             ("https://openrouter.ai/api/v1", {"effort": "none"}),

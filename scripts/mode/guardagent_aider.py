@@ -15,13 +15,14 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from scripts.local_judge import is_loopback, judge_key, normalize_endpoint
+from scripts.mode.aider_entry import AIDER_OUTPUT_LIMIT
 from scripts.mode.storage import write_json
 from scripts.policy_smoke import score_policy
 from scripts.unified_policy import validate_policy_syntax
 
 ENTRY = Path(__file__).with_name("aider_entry.py")
 AIDER_REQUIREMENT = (ENTRY.parents[2] / "requirements-aider.txt").read_text().strip()
-EDIT_RECIPE = "aider-diff-v1"
+EDIT_RECIPE = "aider-diff-v2"
 MAX_OUTPUT_TOKENS = 4096
 
 
@@ -95,6 +96,8 @@ def edit_batch(source, batch, prompts, original, cutoff, config):
         transcript = result.stdout + result.stderr + history
         if key:
             transcript = transcript.replace(key, "[redacted]")
+        if result.returncode == AIDER_OUTPUT_LIMIT:
+            raise RuntimeError("Aider reached the output token limit; the batch is pending")
         if result.returncode or "GuardAgent model response" not in result.stdout:
             raise RuntimeError(f"Aider did not complete the batch (exit status {result.returncode})")
         if policy.is_symlink() or not policy.is_file():
