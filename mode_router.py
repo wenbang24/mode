@@ -309,7 +309,7 @@ def update_controls(mo):
 
 @app.cell
 def update_guardrails(
-    Path, bundle_tune_rows, ga_batch_control, local_server, metadata, mo,
+    Path, bundle_tune_rows, ga_batch_control, json, local_server, metadata, mo,
     mode_guardagent, mode_rounds, model_id, normalize_endpoint, official_root,
     positive_timeout, profile_path, root, router_dir, router_labels, rows_by_id, s0,
     server_settings, shared, splits, timeout_control, update_button,
@@ -348,12 +348,20 @@ def update_guardrails(
             fp_mode="fn_fp_merged", guardagent_approver=_approve,
             cache_settings=_provenance,
         )
+        _invalidated = False
         if _result["system_path"] is not None and _system_path.read_bytes() != _previous:
-            (router_dir / "data/provenance.json").unlink(missing_ok=True)
-            (router_dir / "done.json").unlink(missing_ok=True)
-            _view = mo.callout("Guardrail updates saved. Rebuild router labels before training.", kind="success")
-        else:
-            _view = mo.callout("Guardrail updates saved.", kind="success")
+            for _marker_path in (router_dir / "data/provenance.json", router_dir / "done.json"):
+                try:
+                    _marker = json.loads(_marker_path.read_bytes())
+                except (FileNotFoundError, ValueError):
+                    continue
+                if isinstance(_marker, dict) and _marker.get("profile_sha256") == _provenance["profile_sha256"]:
+                    _marker_path.unlink(missing_ok=True)
+                    _invalidated = True
+        _view = mo.callout(
+            "Guardrail updates saved. Rebuild router labels before training."
+            if _invalidated else "Guardrail updates saved.", kind="success",
+        )
     _view
     return
 
