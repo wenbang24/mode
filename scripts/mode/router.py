@@ -113,7 +113,7 @@ def encode_prompt(
         margins = router_state.get("margins")
         if (
             type(round_index) is not int or round_index < 0
-            or not isinstance(checkpoint, str) or len(checkpoint) != 64
+            or not isinstance(checkpoint, str) or len(checkpoint) != 16
             or any(c not in "0123456789abcdef" for c in checkpoint)
             or not isinstance(wrong, dict) or set(wrong) != set(GUARDRAILS)
             or any(type(value) is not bool for value in wrong.values())
