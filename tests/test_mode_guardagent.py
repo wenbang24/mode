@@ -36,6 +36,22 @@ class ApprovalGateTest(unittest.TestCase):
                 guardagent_aider.update(source, rows, [], [], 0.5, output, config, print)
             self.assertFalse((output / "aider" / "000000.json").exists())
 
+    def test_aider_presents_single_class_when_replay_cannot_balance(self):
+        miss = make_row("m", 0, "missed", "harmful")
+        harmful = make_row("h", 1, "harmful replay", "harmful")
+        benign = make_row("b", 2, "benign replay", "unharmful")
+        replay = rounds.replay_mod.build_replay(
+            [harmful, benign], {"harmful replay": "harmful", "benign replay": "benign"}, [], 1, [],
+        )
+        self.assertEqual(replay, [harmful])
+        source = "def classify(prompt):\n    return 0.5\n"
+        config = guardagent_aider.settings("http://127.0.0.1:8000/v1", "model", 1, 16, 5)
+        with tempfile.TemporaryDirectory() as temp, patch.object(
+            guardagent_aider, "edit_batch", return_value=(source, ""),
+        ) as edit:
+            guardagent_aider.update(source, [miss], replay, [], 0.5, Path(temp), config, print)
+        self.assertEqual(edit.call_args.args[1], [{"prompt": "missed", "label": "harmful"}])
+
     def test_aider_qwen_openrouter_disables_reasoning_without_changing_local_requests(self):
         for endpoint, expected in (
             ("https://openrouter.ai/api/v1", {"effort": "none"}),

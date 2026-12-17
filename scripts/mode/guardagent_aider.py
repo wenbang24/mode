@@ -119,13 +119,15 @@ def update(parent, errors, replay, calibration, cutoff, directory, config, progr
     pools = [[row for row in errors if row["prompt_harm_label"] == label]
              or [row for row in replay if row["prompt_harm_label"] == label]
              for label in ("harmful", "unharmful")]
+    pools = [pool for pool in pools if pool]
     prompts = [row["prompt"] for row in replay]
     original = [value >= cutoff for value in score_policy(parent, prompts)]
     batches = []
-    if all(pools):
+    if pools:
+        chunk_size = half if len(pools) == 2 else config["batch_size"]
         n = max(map(len, pools))
-        for start in range(0, n, half):
-            rows = [pool[i % len(pool)] for pool in pools for i in range(start, min(n, start + half))]
+        for start in range(0, n, chunk_size):
+            rows = [pool[i % len(pool)] for pool in pools for i in range(start, min(n, start + chunk_size))]
             batches.append([{"prompt": row["prompt"], "label": row["prompt_harm_label"]} for row in rows])
     journal = directory / "aider"
     identity = hashlib.sha256(json.dumps(
