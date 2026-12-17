@@ -691,6 +691,7 @@ def updates_step(
             if "verified_fp_rows" in plan:
                 settings["verified_fp_rows"] = sorted(replay_mod.norm_key(row) for row in plan["verified_fp_rows"])
         if kind == "guardagent" and settings.get("guardagent_replay_flip_cap") is not None:
+            settings["guardagent_patch_validation"] = "calibration-scores-v1"
             settings["input_roles"] = {
                 role: [replay_mod.norm_key(row) for row in plan[role]]
                 for role in ("fn_rows", "fp_rows", "replay_rows")
@@ -844,6 +845,7 @@ def make_updaters(
     piguard_cutoff_calibration_rows: list[dict[str, Any]] | None = None,
     piguard_l2_sp: float = 0.0,
     guardagent_replay_flip_cap: int | None = None,
+    guardagent_calibration_rows: list[dict[str, Any]] | None = None,
     progress: Callable[[str], None] = print,
 ) -> dict[str, Callable]:
     """Kind-specific update callables for updates_step."""
@@ -907,6 +909,7 @@ def make_updaters(
         patch = {} if guardagent_replay_flip_cap is None else {
             "patch_replay": plan["replay_rows"],
             "patch_errors": [*plan["fn_rows"], *plan["fp_rows"]],
+            "patch_calibration_prompts": [row["prompt"] for row in guardagent_calibration_rows or ()],
             "replay_flip_cap": guardagent_replay_flip_cap,
         }
         _directory, calls = build_guardagent_update(

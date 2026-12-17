@@ -16,6 +16,24 @@ UPDATED = "def classify(prompt: str) -> bool:\n    return 'worse' in prompt\n"
 
 
 class ApprovalGateTest(unittest.TestCase):
+    def test_patch_invalid_only_on_calibration_is_not_cached_as_candidate(self):
+        rows = [make_row("h", 0, "missed", "harmful"), make_row("b", 1, "false block", "unharmful")]
+        replay = [make_row("r", 2, "replay", "harmful")]
+        calibration = [make_row("c", 3, "calibration only", "harmful"), make_row("d", 4, "held back", "unharmful")]
+        bad_patch = "def adjust_score(prompt, score):\n    return 2 if prompt == 'calibration only' else score"
+        with tempfile.TemporaryDirectory() as tmp, patch.object(unified_policy, "call_model", return_value=bad_patch) as model:
+            parent, candidate = Path(tmp) / "parent", Path(tmp) / "candidate"
+            source = "def classify(prompt):\n    return 0.5\n"
+            guardagent.write_candidate(parent, source, {})
+            guardagent.approve(parent)
+            guardagent.build_guardagent_update(
+                parent, rows, candidate, api_base="", model="", timeout=1, patch_replay=replay,
+                patch_errors=rows, patch_calibration_prompts=[row["prompt"] for row in calibration],
+            )
+            self.assertNotIn("calibration only", str(model.call_args))
+            guardagent.auto_approve_update(candidate, calibration, api_base="", model="", timeout=1, cutoff_split="calibration")
+            self.assertEqual((candidate / "policy.py").read_text(), source)
+
     def test_additive_patches_balance_errors_and_cap_replay_flips(self):
         parent = "def classify(prompt):\n    return 0.75 if 'blocked' in prompt else 0.25\n"
         harmful = make_row("h", 0, "missed", "harmful")

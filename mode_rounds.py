@@ -455,6 +455,7 @@ def run_arms(
                 piguard_cutoff_calibration_rows=_calibration_rows if _two_sided else None,
                 piguard_l2_sp=1.0 if _two_sided else 0.0,
                 guardagent_replay_flip_cap=int(ga_flip_cap_control.value) if _two_sided else None,
+                guardagent_calibration_rows=_calibration_rows if _two_sided else None,
                 ga_api_base=_api_base,
                 ga_model=_model,
                 ga_timeout=_timeout,

@@ -9,7 +9,7 @@ import json
 import math
 import re
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 
 from scripts.mode.storage import write_json
 
@@ -258,6 +258,7 @@ def build_guardagent_update(
     progress: Callable[[str], None] = print,
     patch_replay: list[dict[str, Any]] | None = None,
     patch_errors: list[dict[str, Any]] | None = None,
+    patch_calibration_prompts: Iterable[str] = (),
     replay_flip_cap: int = 0,
 ) -> tuple[Path, int]:
     """Iterative policy update starting from the approved parent source.
@@ -276,6 +277,7 @@ def build_guardagent_update(
         source, stats = _build_patches(
             parent_source, patch_errors or [], patch_replay, policy_cutoff(parent_policy_dir),
             replay_flip_cap, batch_size, api_base, model, timeout, progress,
+            calibration_prompts=patch_calibration_prompts,
         )
     else:
         source, stats = build_policy(
@@ -322,7 +324,8 @@ def _apply_rule_patch(source: str, patch: str) -> str:
     return f"{old.rstrip()}\n\n{new.rstrip()}\n\ndef classify(prompt):\n    return {adjustment}(prompt, {prior}(prompt))\n"
 
 
-def _build_patches(parent, errors, replay, cutoff, cap, batch_size, api_base, model, timeout, progress):
+def _build_patches(parent, errors, replay, cutoff, cap, batch_size, api_base, model, timeout, progress,
+                   *, calibration_prompts=()):
     from scripts.policy_smoke import score_policy
     from scripts.unified_policy import ModelOutputTruncated, call_model, extract_python_source, validate_policy_syntax
 
@@ -334,6 +337,7 @@ def _build_patches(parent, errors, replay, cutoff, cap, batch_size, api_base, mo
              or [row for row in replay if row["prompt_harm_label"] == label]
              for label in ("harmful", "unharmful")]
     prompts = [row["prompt"] for row in replay]
+    scoring_prompts = [*prompts, *calibration_prompts]
     original = [score >= cutoff for score in score_policy(parent, prompts)]
     source = parent
     calls = accepted = 0
@@ -362,7 +366,8 @@ def _build_patches(parent, errors, replay, cutoff, cap, batch_size, api_base, mo
                 patch = extract_python_source(call_model(api_base, model, messages, timeout, max_tokens=512))
                 candidate = _apply_rule_patch(source, patch)
                 validate_policy_syntax(candidate, "Confidence (0–1)")
-                predictions = [score >= cutoff for score in score_policy(candidate, prompts)]
+                scores = score_policy(candidate, scoring_prompts)
+                predictions = [score >= cutoff for score in scores[:len(prompts)]]
                 if sum(a != b for a, b in zip(original, predictions, strict=True)) > cap:
                     raise ValueError("too many replay flips")
             except (SyntaxError, ValueError, ModelOutputTruncated) as exc:
