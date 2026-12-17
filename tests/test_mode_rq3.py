@@ -120,6 +120,18 @@ def test_frozen_systems_from_fresh_rq1_layout(tmp_path, monkeypatch):
                            / "update/system.json")
     assert systems["RQ1"] == baseline
 
+    composed = tmp_path / "composed-evaluation" / "round_4"
+    for arm in arms.ASSIGNMENTS:
+        final = rounds.arm_round_dir(tmp_path, arms.arm_slug(arm, "fn_fp_merged"), 4)
+        write_json(composed / arm / "measures.json",
+                   json.loads((final / "measure/measures.json").read_bytes()))
+        write_json(composed / arm / "system.json", baseline)
+    with pytest.raises(ValueError, match="Missing composed RQ1 fingerprints"):
+        run_rq3.frozen_systems(args)
+    write_json(composed / "AG/fingerprints.json", {"current": verdicts.system_fingerprints(baseline)})
+    arm, path, _ = run_rq3.frozen_systems(args)
+    assert (arm, path) == ("AG", composed / "AG/system.json")
+
 
 def test_rq2_round4_without_launcher_manifests(tmp_path):
     def save_round(checkpoint):
