@@ -333,6 +333,7 @@ def update_guardrails(
             official_root=official_root, valid_rows=splits["validation"], tune_rows=_tune_rows,
             ga_api_base=_api_base, ga_model=_model, ga_timeout=_timeout,
             ga_batch_size=int(ga_batch_control.value), adasteer_model_id=model_id, progress=print,
+            guardagent_calibration_rows=splits["train_subset"],
         )
         def _approve(candidate):
             mode_guardagent.auto_approve_update(

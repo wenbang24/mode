@@ -52,7 +52,9 @@ Updates run offline between rounds, and each updated guardrail is frozen before 
 
 Then rerun `_tune_rd` and `_tune_hd`, which try a 3 × 3 grid of slope and offset on 200 validation prompts, scored by verdict accuracy. If no strength in range gives the right verdict, AdaSteer cannot fix that prompt. Most of the cost is generation.
 
-*GuardAgent: revise the written policy.* `create_unified_policy.py` sends the current `classify` function and the next 16 labelled prompts to the LLM and asks for a complete replacement, so each batch of 16 is one LLM call (batch size configurable).
+*GuardAgent: edit the written policy.* Both updater presets default to Aider search/replace edits to the current `classify` policy. Each batch balances missed attacks and false blocks, drawing the missing class from replay if needed (default batch size 16). Aider sees only the policy and that batch's labelled examples. Local checks reject invalid scores and cumulative changes that flip more than the configured number of replay verdicts (default five) at the parent cutoff, without using replay labels. Calibration prompts are checked separately and are not sent to the model. Accepted diffs, transcripts, and batch progress are saved so a retry can resume. Choose `Full rewrite (archive reproduction)` explicitly to request a complete replacement for each batch instead.
+
+The updater uses `uv` to run the pinned Aider dependency in a separate Python 3.12 environment. It uses the configured model and OpenAI-compatible endpoint. For a hosted endpoint, supply `JUDGE_API_KEY` or `OPENROUTER_API_KEY` through the environment. For OpenRouter, `MODE_GENERATOR_PROVIDER` can restrict requests to a single provider without fallback.
 
 = Diagram of One Round <sec-round>
 
@@ -221,7 +223,7 @@ Alongside the outcomes in @sec-measures, report the update cost and count the (e
 
 - PIGuard adds the mean squared difference from the parent LoRA weights (weight 1) to its normal training loss. The classifier head is not anchored. The cutoff is fitted after training, separately from checkpoint validation.
 - AdaSteer keeps RD fixed. For an HD refit, use up to 32 routed benign prompts whose blocking vote was verified against the parent, with an equal number of benign replay prompts. Mix 75% of the previous benign centroid with 12.5% from each new group. Recompute the HD vector and its projection onto RD, and discard old HD positions and strengths when that vector changes. Re-search strengths, tune both grids, then refit the cutoff. The HD grid allows a configurable harmful-refusal decrease relative to RD-only (default one percentage point). If no matched pair is available, retain the direction.
-- GuardAgent proposes one additive score adjustment per balanced FN/FP microbatch, drawing the missing class from replay if needed. Reject invalid rules and cumulative changes that flip more than the configured number of replay verdicts (default five), comparing scores at the parent cutoff without using replay labels. Refit the cutoff only after patching. Approval checks source identity, executable valid scores and cutoff fit, not policy content.
+- GuardAgent uses the same Aider editing and replay checks as the legacy preset, then fits its cutoff on the separate reserve instead of the Round-0 training split. Approval checks source identity, executable valid scores and cutoff fit, not policy content.
 
 = RQ3: agentic and MCP inputs <sec-rq3>
 

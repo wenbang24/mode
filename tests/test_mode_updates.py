@@ -40,6 +40,24 @@ class UpdateKeyTest(unittest.TestCase):
 
 
 class RunCachedUpdateTest(unittest.TestCase):
+    def test_opt_in_preserves_interrupted_staging_for_resume(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            def interrupt(staging):
+                (staging / "batch.json").write_text("accepted")
+                raise KeyboardInterrupt
+
+            args = (root, "guardagent", "fp-parent", rows(), {})
+            with self.assertRaises(KeyboardInterrupt):
+                run_cached_update(*args, interrupt, resume=True)
+
+            def finish(staging):
+                self.assertEqual((staging / "batch.json").read_text(), "accepted")
+                return {"artifact": "batch.json"}
+
+            result = run_cached_update(*args, finish, resume=True)
+            self.assertTrue((Path(result["dir"]) / "batch.json").exists())
+
     def test_adasteer_cache_distinguishes_false_block_from_replay(self):
         miss, benign = rows()
         misses = {miss["prompt"]: ["adasteer"]}

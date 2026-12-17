@@ -40,6 +40,7 @@ class ArmAssignmentTest(unittest.TestCase):
         )
         self.assertEqual(defs["arms_control"].value, ["none", "P", "A", "G", "PA", "PG", "AG", "PAG"])
         self.assertEqual(defs["fp_mode_control"].value, "fn_fp_merged")
+        self.assertEqual(defs["ga_mode_control"].value, "aider")
 
     def test_batch_driver_passes_content_blind_approver(self):
         train = [make_row("a", 0, "alpha", "harmful")]
@@ -142,6 +143,7 @@ class ArmAssignmentTest(unittest.TestCase):
                     adasteer_cutoff_control=SimpleNamespace(value=False),
                     updater_preset_control=SimpleNamespace(value="legacy"),
                     ga_flip_cap_control=SimpleNamespace(value=5),
+                    ga_mode_control=SimpleNamespace(value="aider"),
                     hd_tolerance_control=SimpleNamespace(value=1),
                     mode_data=Mock(),
                     **{name: SimpleNamespace(value=".") for name in (
@@ -254,6 +256,7 @@ class ArmAssignmentTest(unittest.TestCase):
                         adasteer_cutoff_control=SimpleNamespace(value=False),
                         updater_preset_control=SimpleNamespace(value="legacy"),
                         ga_flip_cap_control=SimpleNamespace(value=5),
+                        ga_mode_control=SimpleNamespace(value="aider"),
                         hd_tolerance_control=SimpleNamespace(value=1),
                         mode_data=Mock(),
                         **{name: SimpleNamespace(value=".") for name in (
@@ -267,7 +270,8 @@ class ArmAssignmentTest(unittest.TestCase):
                         json=Mock(), local_server=Mock(), mode_arms=arms, mode_guardagent=Mock(), mode_rounds=rounds,
                         mode_runtime=Mock(), mode_verdicts=Mock(), mo=mo, normalize_endpoint=str,
                         os=Mock(), positive_timeout=float, request_json=Mock(), root=root,
-                        s0={"adasteer": "s0"}, splits={"rounds": [[]]}, store=None, verify_bundle=Mock(),
+                        s0={"adasteer": "s0"}, splits={"rounds": [[]], "train_subset": []},
+                        store=None, verify_bundle=Mock(),
                     )
                 self.assertEqual([call.args[1] for call in run.call_args_list], expected)
                 self.assertEqual(defs["pending"], approvals)

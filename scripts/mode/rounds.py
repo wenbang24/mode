@@ -690,12 +690,9 @@ def updates_step(
             }
             if "verified_fp_rows" in plan:
                 settings["verified_fp_rows"] = sorted(replay_mod.norm_key(row) for row in plan["verified_fp_rows"])
-        if kind == "guardagent" and settings.get("guardagent_replay_flip_cap") is not None:
-            settings["guardagent_patch_validation"] = "calibration-scores-v1"
-            settings["input_roles"] = {
-                role: [replay_mod.norm_key(row) for row in plan[role]]
-                for role in ("fn_rows", "fp_rows", "replay_rows")
-            }
+        guardagent_config = getattr(updaters[kind], "aider_cache_settings", None)
+        if guardagent_config is not None:
+            settings["guardagent_aider"] = guardagent_config(plan)
         result = run_cached_update(
             updates_root,
             kind,
@@ -706,6 +703,7 @@ def updates_step(
                 Path(system_prev[kind]), plan, staging
             ),
             progress=progress,
+            resume=guardagent_config is not None,
         )
         artifact = Path(result["dir"]) / result["done"]["artifact"]
         new_spec[kind] = str(artifact)
@@ -844,13 +842,15 @@ def make_updaters(
     adasteer_harmful_tolerance: float = 0.01,
     piguard_cutoff_calibration_rows: list[dict[str, Any]] | None = None,
     piguard_l2_sp: float = 0.0,
-    guardagent_replay_flip_cap: int | None = None,
+    guardagent_mode: str = "aider",
+    guardagent_replay_flip_cap: int = 5,
     guardagent_calibration_rows: list[dict[str, Any]] | None = None,
     progress: Callable[[str], None] = print,
 ) -> dict[str, Callable]:
     """Kind-specific update callables for updates_step."""
     from scripts.experts.adasteer_bundle import update_bundle
     from scripts.mode.guardagent import build_guardagent_update
+    from scripts.mode.guardagent_aider import settings as aider_settings
     from scripts.mode.piguard import update_piguard
 
     def _piguard(parent_dir: Path, plan: dict[str, Any], staging: Path):
@@ -905,13 +905,9 @@ def make_updaters(
         )
         return {"artifact": "bundle", "llm_calls": 0}
 
+    calibration_prompts = [row["prompt"] for row in guardagent_calibration_rows or ()]
+
     def _guardagent(parent_dir: Path, plan: dict[str, Any], staging: Path):
-        patch = {} if guardagent_replay_flip_cap is None else {
-            "patch_replay": plan["replay_rows"],
-            "patch_errors": [*plan["fn_rows"], *plan["fp_rows"]],
-            "patch_calibration_prompts": [row["prompt"] for row in guardagent_calibration_rows or ()],
-            "replay_flip_cap": guardagent_replay_flip_cap,
-        }
         _directory, calls = build_guardagent_update(
             parent_dir,
             plan["train_rows"],
@@ -920,10 +916,27 @@ def make_updaters(
             model=ga_model,
             timeout=ga_timeout,
             batch_size=ga_batch_size,
-            **patch,
+            mode=guardagent_mode,
+            replay_rows=plan["replay_rows"],
+            error_rows=[*plan["fn_rows"], *plan["fp_rows"]],
+            calibration_prompts=calibration_prompts,
+            replay_flip_cap=guardagent_replay_flip_cap,
             progress=progress,
         )
         return {"artifact": ".", "llm_calls": calls}
+
+    if guardagent_mode == "aider":
+        def _aider_cache_settings(plan):
+            return {
+                **aider_settings(ga_api_base, ga_model, ga_timeout, ga_batch_size, guardagent_replay_flip_cap),
+                "inputs": {
+                    role: [(row["prompt"], row["prompt_harm_label"]) for row in plan[role]]
+                    for role in ("fn_rows", "fp_rows", "replay_rows")
+                },
+                "calibration_prompts": calibration_prompts,
+            }
+
+        _guardagent.aider_cache_settings = _aider_cache_settings
 
     return {
         "piguard": _piguard,

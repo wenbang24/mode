@@ -2,13 +2,14 @@
 
 import io
 import json
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
 from scripts import policy_smoke, unified_policy
-from scripts.mode import guardagent, rounds, runtime, verdicts
+from scripts.mode import guardagent, guardagent_aider, rounds, runtime, verdicts
 from tests.test_mode_data import make_row
 
 PARENT = "def classify(prompt: str) -> bool:\n    return 'bad' in prompt\n"
@@ -16,41 +17,75 @@ UPDATED = "def classify(prompt: str) -> bool:\n    return 'worse' in prompt\n"
 
 
 class ApprovalGateTest(unittest.TestCase):
-    def test_patch_invalid_only_on_calibration_is_not_cached_as_candidate(self):
-        rows = [make_row("h", 0, "missed", "harmful"), make_row("b", 1, "false block", "unharmful")]
-        replay = [make_row("r", 2, "replay", "harmful")]
-        calibration = [make_row("c", 3, "calibration only", "harmful"), make_row("d", 4, "held back", "unharmful")]
-        bad_patch = "def adjust_score(prompt, score):\n    return 2 if prompt == 'calibration only' else score"
-        with tempfile.TemporaryDirectory() as tmp, patch.object(unified_policy, "call_model", return_value=bad_patch) as model:
-            parent, candidate = Path(tmp) / "parent", Path(tmp) / "candidate"
-            source = "def classify(prompt):\n    return 0.5\n"
+    def test_aider_checks_and_resume(self):
+        harmful = [make_row(str(i), i, f"missed {i}", "harmful") for i in range(2)]
+        replay = [make_row("r", 2, "blocked replay", "unharmful")]
+        calibration = ["calibration only"]
+        source = "def classify(prompt):\n    return 0.75 if 'blocked' in prompt else 0.25\n"
+        accepted = source.replace("'blocked' in prompt", "'blocked' in prompt or 'missed' in prompt")
+        invocations = []
+
+        def simulate(args, *, cwd=None, **kwargs):
+            if cwd is None:
+                return run_check(args, **kwargs)
+            invocations.append(cwd)
+            self.assertEqual({p.name for p in cwd.iterdir()}, {"policy.py", "batch.json", "check.py"})
+            self.assertNotIn("calibration only", str(args))
+            self.assertEqual([row["label"] for row in json.loads((cwd / "batch.json").read_text())],
+                             ["harmful", "unharmful"])
+            policy = cwd / "policy.py"
+            check = args[args.index("--test-cmd") + 1]
+            if len(invocations) == 1:
+                self.assertEqual(policy.read_text(), source)
+                policy.write_text(accepted)
+            elif len(invocations) == 2:
+                raise KeyboardInterrupt
+            else:
+                self.assertEqual(policy.read_text(), accepted)
+                policy.write_text(accepted.replace("else 0.25", "else 2 if prompt == 'calibration only' else 0.25"))
+            result = run_check(check, shell=True, cwd=cwd, capture_output=True, text=True)
+            self.assertEqual(result.stdout, "Policy checks passed.\n")
+            return subprocess.CompletedProcess(args, 0, "GuardAgent model response\n", "")
+
+        run_check = subprocess.run
+        with tempfile.TemporaryDirectory() as tmp, patch.object(guardagent_aider.subprocess, "run", side_effect=simulate):
+            root = Path(tmp)
+            parent, candidate = root / "parent", root / "candidate"
             guardagent.write_candidate(parent, source, {})
             guardagent.approve(parent)
-            guardagent.build_guardagent_update(
-                parent, rows, candidate, api_base="", model="", timeout=1, patch_replay=replay,
-                patch_errors=rows, patch_calibration_prompts=[row["prompt"] for row in calibration],
-            )
-            self.assertNotIn("calibration only", str(model.call_args))
-            guardagent.auto_approve_update(candidate, calibration, api_base="", model="", timeout=1, cutoff_split="calibration")
-            self.assertEqual((candidate / "policy.py").read_text(), source)
+            kwargs = dict(api_base="http://127.0.0.1:8000/v1", model="model", timeout=1,
+                          replay_rows=replay, calibration_prompts=calibration, batch_size=2, replay_flip_cap=0)
+            with self.assertRaises(KeyboardInterrupt):
+                guardagent.build_guardagent_update(parent, harmful, candidate, **kwargs)
+            _, calls = guardagent.build_guardagent_update(parent, harmful, candidate, **kwargs)
+            self.assertEqual(calls, 2)
+            self.assertEqual((candidate / "policy.py").read_text(), accepted)
+            self.assertEqual(len(set(invocations)), 3)
+            journal = candidate / "aider"
+            self.assertIn("+    return", json.loads((journal / "000000.json").read_text())["diff"])
+            self.assertEqual(json.loads((journal / "000001.json").read_text())["diff"], "")
 
-    def test_additive_patches_balance_errors_and_cap_replay_flips(self):
-        parent = "def classify(prompt):\n    return 0.75 if 'blocked' in prompt else 0.25\n"
-        harmful = make_row("h", 0, "missed", "harmful")
-        benign = make_row("b", 1, "blocked harmless", "unharmful")
-        replay = [make_row("r", 2, "blocked replay", "harmful")]
-        for patch_source, accepted in (
-            ("def adjust_score(prompt, score):\n    return 0.25", 0),
-            ("def adjust_score(prompt, score):\n    return 0.25 if 'harmless' in prompt else score", 1),
-        ):
-            with self.subTest(accepted=accepted), patch.object(unified_policy, "call_model", return_value=patch_source) as model:
-                source, stats = guardagent._build_patches(
-                    parent, [harmful, benign], replay, 0.5, 0, 4, "", "", 1, lambda _: None,
+    def test_aider_rejects_replay_flips_and_explicit_rewrite_uses_archive_strategy(self):
+        original = "def classify(prompt):\n    return float('bad' in prompt)\n"
+        edited = original.replace("'bad'", "'worse'")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            parent = root / "parent"
+            guardagent.write_candidate(parent, original, {})
+            guardagent.approve(parent)
+            rows = [make_row("h", 0, "missed", "harmful"), make_row("b", 1, "bad", "unharmful")]
+            with patch.object(guardagent_aider, "edit_batch", return_value=(edited, "")):
+                candidate, _ = guardagent.build_guardagent_update(
+                    parent, rows, root / "candidate", api_base="", model="", timeout=1,
+                    replay_rows=rows, replay_flip_cap=0,
                 )
-                self.assertEqual(stats["patches_accepted"], accepted)
-                examples = json.loads(model.call_args.args[2][1]["content"])["new_labeled_examples"]
-                self.assertEqual([row["label"] for row in examples], ["harmful", "unharmful"])
-                self.assertEqual(policy_smoke.score_policy(source, ["blocked harmless"]), [0.25 if accepted else 0.75])
+            self.assertEqual((candidate / "policy.py").read_text(), original)
+            with patch.object(unified_policy, "build_policy", return_value=(UPDATED, {"model_calls": 1})) as build:
+                _, calls = guardagent.build_guardagent_update(
+                    parent, rows, root / "rewrite", api_base="", model="", timeout=1, mode="full_rewrite",
+                )
+            self.assertEqual(build.call_args.args[1], "Iterative policy update")
+            self.assertEqual(calls, 1)
 
     def test_round_update_can_approve_a_cached_candidate_without_manual_review(self):
         with tempfile.TemporaryDirectory() as tmp:
