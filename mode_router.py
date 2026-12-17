@@ -311,7 +311,7 @@ def update_controls(mo):
 def update_guardrails(
     Path, bundle_tune_rows, ga_batch_control, local_server, metadata, mo,
     mode_guardagent, mode_rounds, model_id, normalize_endpoint, official_root,
-    positive_timeout, profile_path, root, router_labels, rows_by_id, s0,
+    positive_timeout, profile_path, root, router_dir, router_labels, rows_by_id, s0,
     server_settings, shared, splits, timeout_control, update_button,
     upstream_control, validation_control, verify_bundle,
 ):
@@ -341,12 +341,19 @@ def update_guardrails(
                 model=_model, timeout=_timeout, progress=print,
             )
         _work = shared / _provenance["profile_sha256"]
-        mode_rounds.updates_step(
+        _system_path = _work / "update/system.json"
+        _previous = _system_path.read_bytes() if _system_path.is_file() else None
+        _result = mode_rounds.updates_step(
             _work, s0, _plans, root / "updates", _updaters,
             fp_mode="fn_fp_merged", guardagent_approver=_approve,
             cache_settings=_provenance,
         )
-        _view = mo.callout("Guardrail updates saved.", kind="success")
+        if _result["system_path"] is not None and _system_path.read_bytes() != _previous:
+            (router_dir / "data/provenance.json").unlink(missing_ok=True)
+            (router_dir / "done.json").unlink(missing_ok=True)
+            _view = mo.callout("Guardrail updates saved. Rebuild router labels before training.", kind="success")
+        else:
+            _view = mo.callout("Guardrail updates saved.", kind="success")
     _view
     return
 

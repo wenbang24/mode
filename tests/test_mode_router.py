@@ -104,6 +104,46 @@ class RepairLabelsTest(unittest.TestCase):
             self.assertEqual(router_labels.current_label_provenance(data, profile, meta), provenance)
             self.assertIsNone(router_labels.current_label_provenance(data, profile, {**meta, "split_fingerprint": "split-b"}))
 
+    def test_pooled_update_change_invalidates_router_labels_and_checkpoint(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            meta = router_labels.profile_metadata("split-a", S0_FINGERPRINTS)
+            profile, data = root / "profile.json", root / "data"
+            storage.write_json(profile, {"metadata": meta, "plan": self.plan})
+            _, provenance = router_labels.load_profile(profile, meta)
+            examples, _ = router_labels.label_examples(self.plan, self.by_id, self.verdicts)
+            router.write_training_data(data, examples)
+            provenance["label_dataset_sha256"] = router_labels.label_dataset_hashes(data)
+            storage.write_json(data / "provenance.json", provenance)
+            storage.write_json(root / "done.json", provenance)
+            shared = root / "shared"
+            system_path = shared / provenance["profile_sha256"] / "update/system.json"
+            original = dict.fromkeys(GUARDRAILS, "old")
+            verdicts.write_system(system_path, original)
+
+            def update(spec):
+                return {"system_path": verdicts.write_system(system_path, spec)}
+
+            steps = Mock()
+            for spec in (original, {**original, "guardagent": "aider"}):
+                steps.updates_step.side_effect = lambda *_args, **_kwargs: update(spec)
+                notebook.update_guardrails.run(
+                    Path=Path, bundle_tune_rows=Mock(), ga_batch_control=SimpleNamespace(value=16),
+                    local_server=Mock(), metadata=meta, mo=mo, mode_guardagent=Mock(),
+                    mode_rounds=steps, model_id="model", normalize_endpoint=str, official_root=root,
+                    positive_timeout=float, profile_path=profile, root=root, router_dir=root,
+                    router_labels=router_labels, rows_by_id=self.by_id, s0=original,
+                    server_settings=SimpleNamespace(value={"model": "generator", "port": 8000}),
+                    shared=shared, splits={"validation": [], "train_subset": []},
+                    timeout_control=SimpleNamespace(value=1), update_button=SimpleNamespace(value=True),
+                    upstream_control=SimpleNamespace(value=root), validation_control=SimpleNamespace(value=root),
+                    verify_bundle=Mock(),
+                )
+                unchanged = spec == original
+                self.assertEqual(router_labels.current_label_provenance(data, profile, meta),
+                                 provenance if unchanged else None)
+                self.assertEqual((root / "done.json").exists(), unchanged)
+
     def test_missing_baseline_verdict_excludes_only_that_prompt(self):
         prompt = self.by_id["harmful-00"]["prompt"]
         self.verdicts["guardagent"][prompt] = None
