@@ -222,10 +222,11 @@ def router_paths(Path, WORKSPACE, mode_rounds, mode_verdicts, router_dir_control
 
 
 @app.cell
-def profile_inputs(mode_verdicts, router_labels, s0, shared, splits, stateful_router_control):
+def profile_inputs(generator, mode_verdicts, router_labels, s0, shared, splits, stateful_router_control):
     metadata = router_labels.profile_metadata(
         splits["manifest"]["fingerprint"], mode_verdicts.system_fingerprints(s0),
         stateful=stateful_router_control.value,
+        guardagent_generator=generator.identity(),
     )
     profile_path = shared / "profile.json"
     rows_by_id = {row["case_id"]: row for row in splits["router_e"]}

@@ -130,6 +130,7 @@ def label_examples(
 
 def profile_metadata(
     split_fingerprint: str, s0_fingerprints: dict[str, str], *, stateful: bool = False,
+    guardagent_generator: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     return {
         "label_recipe": LABEL_RECIPE,
@@ -137,6 +138,7 @@ def profile_metadata(
         "split_fingerprint": split_fingerprint,
         "s0_fingerprints": s0_fingerprints,
         "primary_vote": PRIMARY_VOTE,
+        **({"guardagent_generator": guardagent_generator} if guardagent_generator is not None else {}),
     }
 
 
@@ -144,7 +146,7 @@ def load_profile(path: Path, metadata: dict[str, Any]) -> tuple[dict[str, Any], 
     raw = path.read_bytes()
     profile = json.loads(raw)
     if profile.get("metadata") != metadata:
-        raise ValueError("stale router profile; score E with the current S0 and split")
+        raise ValueError("stale router profile; score E with the current S0, split, and generator")
     return profile["plan"], {**metadata, "profile_sha256": hashlib.sha256(raw).hexdigest()}
 
 
