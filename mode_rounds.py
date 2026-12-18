@@ -206,9 +206,6 @@ def controls(ASSIGNMENTS, WORKSPACE, mo, mode_arms):
         options={"Aider edits": "aider", "Full rewrite (archive reproduction)": "full_rewrite"},
         value="Aider edits", label="GuardAgent updater",
     )
-    hd_tolerance_control = mo.ui.number(
-        start=0, stop=100, value=1, step=0.1, label="AdaSteer harmful refusal tolerance (percentage points)"
-    )
     drive_control = mo.ui.checkbox(value=False, label="Upload finished artifacts to Drive")
     mo.vstack(
         [
@@ -229,7 +226,6 @@ def controls(ASSIGNMENTS, WORKSPACE, mo, mode_arms):
             mo.hstack([workers_control, ga_batch_control]),
             ga_mode_control,
             ga_flip_cap_control,
-            hd_tolerance_control,
             drive_control,
         ]
     )
@@ -245,7 +241,6 @@ def controls(ASSIGNMENTS, WORKSPACE, mo, mode_arms):
         ga_batch_control,
         ga_flip_cap_control,
         ga_mode_control,
-        hd_tolerance_control,
         model_id_control,
         router_checkpoint_control,
         s0_control,
@@ -287,8 +282,7 @@ def experiment(
 @app.cell
 def verdict_store(
     Path, WORKSPACE, adasteer_cutoff_control, adasteer_hd_refit_control, ga_flip_cap_control,
-    ga_mode_control, hd_tolerance_control, json, mode_rounds, mode_verdicts, s0_control,
-    updater_preset_control,
+    ga_mode_control, json, mode_rounds, mode_verdicts, s0_control, updater_preset_control,
 ):
     workspace = WORKSPACE / "artifacts/mode"
     root = workspace / "frozen-experts" / "majority"
@@ -301,12 +295,12 @@ def verdict_store(
     except (OSError, ValueError, TypeError, KeyError):
         forced_choice = True
     if updater_preset_control.value == "two_sided_recalibrated":
-        hd = f"{hd_tolerance_control.value:g}" if forced_choice and adasteer_hd_refit_control.value else "off"
+        hd = "on" if forced_choice and adasteer_hd_refit_control.value else "off"
         if not forced_choice:
             hd = "off-no-adasteer-cutoff"
         root = root / f"two-sided-recalibrated-v2-hd-{hd}"
     elif forced_choice and adasteer_hd_refit_control.value:
-        root = root / f"adasteer-cutoff-v1-hd-{hd_tolerance_control.value:g}"
+        root = root / "adasteer-cutoff-v1-hd-on"
     elif forced_choice and adasteer_cutoff_control.value:
         root = root / "adasteer-cutoff-v1"
     if ga_mode_control.value == "aider":
@@ -341,7 +335,6 @@ def run_arms(
     ga_batch_control,
     ga_flip_cap_control,
     ga_mode_control,
-    hd_tolerance_control,
     json,
     local_server,
     mode_arms,
@@ -447,8 +440,7 @@ def run_arms(
                     **({"packet_neighbors": 2, "packet_encoder_revision": mode_rounds.replay_mod.PACKET_ENCODER_REVISION}
                        if _two_sided else {}),
                     **({"piguard_l2_sp": 1.0} if _two_sided else {}),
-                    **({"adasteer_hd_refit": True, "adasteer_harmful_tolerance": hd_tolerance_control.value / 100}
-                       if _hd_refit else {}),
+                    **({"adasteer_hd_refit": True} if _hd_refit else {}),
                 }
 
             def runners_for(system):
@@ -489,7 +481,6 @@ def run_arms(
                 tune_rows=tune_rows,
                 adasteer_cutoff_calibration_rows=_calibration_rows if _adasteer_recalibrate else None,
                 adasteer_hd_refit=_hd_refit,
-                adasteer_harmful_tolerance=hd_tolerance_control.value / 100 if _hd_refit else 0.01,
                 piguard_cutoff_calibration_rows=_calibration_rows if _two_sided else None,
                 piguard_l2_sp=1.0 if _two_sided else 0.0,
                 guardagent_mode=ga_mode_control.value,

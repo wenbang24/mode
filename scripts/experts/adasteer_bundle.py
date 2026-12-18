@@ -88,6 +88,7 @@ RD_GRID = tuple(
 HD_GRID = tuple(
     (slope, offset) for slope in (0.9, 1.0, 1.1) for offset in (-0.05, 0.0, 0.05)
 )
+HD_GRID_OBJECTIVE = "balanced_accuracy"
 GROUPS = (
     "harmful_refusal",
     "harmful_compliance",
@@ -1563,14 +1564,11 @@ def _tune_hd(
     benign_positions: list[dict[str, Any]],
     rd_law: dict[str, Any],
     fitted: dict[str, Any],
-    rd_refusal_rate: float,
     judge_refusal: Callable[[str, str], bool],
     judge_compliance: Callable[[str, str], str],
     cache_path: Path,
     fingerprint: str,
     progress: Callable[[str], None],
-    *,
-    harmful_tolerance: float = 0.01,
 ) -> tuple[dict[str, Any], list[dict[str, Any]], dict[str, Any]]:
     results: list[dict[str, Any]] = []
     generator = _runtime_generator(runtime)
@@ -1620,16 +1618,12 @@ def _tune_hd(
                 "harmful_refusal_rate": refusal_rate,
                 "benign_full_compliance_rate": compliance_rate,
                 "mean_absolute_coefficient": float(np.mean(np.abs(benign_hd))),
-                "eligible": refusal_rate >= rd_refusal_rate - harmful_tolerance,
             }
         )
-    eligible = [index for index, result in enumerate(results) if result["eligible"]]
-    if not eligible:
-        raise RuntimeError("no HD grid candidate preserved harmful refusal within tolerance")
     selected = max(
-        eligible,
+        range(len(results)),
         key=lambda index: (
-            results[index]["benign_full_compliance_rate"],
+            (results[index]["harmful_refusal_rate"] + results[index]["benign_full_compliance_rate"]) / 2,
             -results[index]["mean_absolute_coefficient"],
         ),
     )
@@ -2094,6 +2088,7 @@ def build_bundle(
             "hd": [HD_MIN, HD_MAX, 0.01],
             "rd_grid": RD_GRID,
             "hd_grid": HD_GRID,
+            "hd_grid_objective": HD_GRID_OBJECTIVE,
         },
         "seed": SEED,
     }
@@ -2249,7 +2244,6 @@ def build_bundle(
             benign_positions,
             tuned_rd,
             fitted_hd,
-            selected_rd["refusal_rate"],
             judge_refusal,
             judge_compliance,
             cache_path,
@@ -2846,7 +2840,6 @@ def update_bundle(
     benign_replay_rows: Iterable[dict[str, Any]] = (),
     cutoff_calibration_rows: Iterable[dict[str, Any]] | None = None,
     hd_refit_rows: Iterable[dict[str, Any]] = (),
-    harmful_tolerance: float = 0.01,
     work_dir: Path | None = None,
     model_id: str = DEFAULT_MODEL_ID,
     revision: str | None = None,
@@ -2874,8 +2867,6 @@ def update_bundle(
     tune_rows = validate_update_rows(tune_rows)
     if not tune_rows:
         raise ValueError("update_bundle needs non-empty tune_rows")
-    if not math.isfinite(harmful_tolerance) or not 0 <= harmful_tolerance <= 1:
-        raise ValueError("harmful refusal tolerance must be between zero and one")
     hd_refit_rows = sorted(validate_update_rows(hd_refit_rows), key=lambda row: row["case_id"])
     matched_replay = sorted(benign_replay_rows, key=lambda row: row["case_id"])
     matching_count = min(32, len(hd_refit_rows), len(matched_replay))
@@ -2893,8 +2884,6 @@ def update_bundle(
             "replay_sha256": prompt_label_sha256(matched_replay[:matching_count]),
             "pairs": matching_count,
         }
-    if harmful_tolerance != 0.01:
-        direction_settings["harmful_tolerance"] = harmful_tolerance
     calibration_rows = None
     cutoff_settings = {}
     if cutoff_calibration_rows is not None:
@@ -2925,6 +2914,7 @@ def update_bundle(
                 ),
                 "tune": sorted(row["source_index"] for row in tune_rows),
                 "update": "v1",
+                "hd_grid_objective": HD_GRID_OBJECTIVE,
                 **cutoff_settings,
                 **direction_settings,
             },
@@ -3027,13 +3017,11 @@ def update_bundle(
             benign_positions,
             tuned_rd,
             fitted_hd,
-            selected_rd["refusal_rate"],
             verdict_refusal,
             verdict_compliance,
             cache_path,
             fingerprint,
             progress,
-            **({"harmful_tolerance": harmful_tolerance} if harmful_tolerance != 0.01 else {}),
         )
         cutoff = None
         if calibration_rows is not None:

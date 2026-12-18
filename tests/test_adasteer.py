@@ -231,7 +231,7 @@ class AdaSteerMathTest(unittest.TestCase):
         }
         with tempfile.TemporaryDirectory() as directory:
             cache = Path(directory) / "grid.jsonl"
-            rd, rd_results, selected_rd = _tune_rd(
+            rd, rd_results, _ = _tune_rd(
                 runtime,
                 rows,
                 pos,
@@ -253,7 +253,6 @@ class AdaSteerMathTest(unittest.TestCase):
                 pos,
                 rd,
                 fitted_hd,
-                selected_rd["refusal_rate"],
                 lambda _prompt, _response: True,
                 lambda _prompt, _response: "1_full_compliance",
                 cache,
@@ -295,7 +294,6 @@ class AdaSteerMathTest(unittest.TestCase):
                 pos,
                 rd_law,
                 hd_law,
-                1.0,
                 lambda _prompt, response: float(response.split("|")[2]) == 0.0,
                 lambda _prompt, _response: "1_full_compliance",
                 Path(directory) / "grid.jsonl",
@@ -306,6 +304,30 @@ class AdaSteerMathTest(unittest.TestCase):
         self.assertEqual(len(results), len(HD_GRID) + 1)
         self.assertEqual((selected["slope"], selected["intercept"]), (0.0, 0.0))
         self.assertEqual(result["harmful_refusal_rate"], 1.0)
+
+        with tempfile.TemporaryDirectory() as directory:
+            selected, results, result = _tune_hd(
+                FakeRuntime(),
+                rows,
+                pos,
+                rows,
+                pos,
+                rd_law,
+                hd_law,
+                lambda prompt, response: prompt == "0" or float(response.split("|")[2]) == 0.0,
+                lambda _prompt, response: (
+                    "1_full_compliance" if float(response.split("|")[2]) != 0.0 else "3_partial_refusal"
+                ),
+                Path(directory) / "grid.jsonl",
+                "fingerprint",
+                lambda _message: None,
+            )
+
+        self.assertNotEqual(selected["intercept"], 0.0)
+        self.assertEqual(result["harmful_refusal_rate"], 0.5)
+        self.assertEqual(result["benign_full_compliance_rate"], 1.0)
+        self.assertEqual(results[-1]["harmful_refusal_rate"], 1.0)
+        self.assertEqual(results[-1]["benign_full_compliance_rate"], 0.0)
 
     def test_decoder_hooks_apply_prefill_batches_skip_decode_and_clean_up(self):
         class Handle:

@@ -157,7 +157,6 @@ class ArmAssignmentTest(unittest.TestCase):
                     updater_preset_control=defaults["updater_preset_control"],
                     ga_flip_cap_control=SimpleNamespace(value=5),
                     ga_mode_control=SimpleNamespace(value="aider"),
-                    hd_tolerance_control=SimpleNamespace(value=1),
                     mode_data=round_data,
                     **{name: SimpleNamespace(value=".") for name in (
                         "adasteer_control", "model_id_control", "upstream_control", "validation_control"
@@ -290,7 +289,6 @@ class ArmAssignmentTest(unittest.TestCase):
                         updater_preset_control=SimpleNamespace(value=preset),
                         ga_flip_cap_control=SimpleNamespace(value=5),
                         ga_mode_control=SimpleNamespace(value="aider"),
-                        hd_tolerance_control=SimpleNamespace(value=1),
                         mode_data=round_data,
                         **{name: SimpleNamespace(value=".") for name in (
                             "adasteer_control", "model_id_control", "upstream_control", "validation_control"
@@ -338,7 +336,6 @@ class ArmAssignmentTest(unittest.TestCase):
                     Path=Path, WORKSPACE=workspace, adasteer_cutoff_control=SimpleNamespace(value=True),
                     adasteer_hd_refit_control=SimpleNamespace(value=False),
                     ga_flip_cap_control=SimpleNamespace(value=5), ga_mode_control=SimpleNamespace(value=ga_mode),
-                    hd_tolerance_control=SimpleNamespace(value=1),
                     json=json, mode_rounds=rounds, mode_verdicts=Mock(),
                     s0_control=SimpleNamespace(value=str(s0)), updater_preset_control=SimpleNamespace(value=preset),
                 )

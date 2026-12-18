@@ -681,6 +681,9 @@ def updates_step(
         parent_fp = guardrail_fingerprint(kind, system_prev[kind])
         settings = {**(cache_settings or {}), "fp_mode": fp_mode, "recipe": ROUND_RECIPE}
         if kind == "adasteer":
+            from scripts.experts.adasteer_bundle import HD_GRID_OBJECTIVE
+
+            settings["hd_grid_objective"] = HD_GRID_OBJECTIVE
             settings["input_roles"] = {
                 role: sorted(
                     (replay_mod.norm_key(row), row["prompt_harm_label"])
@@ -839,7 +842,6 @@ def make_updaters(
     hf_token: str | None = None,
     adasteer_cutoff_calibration_rows: list[dict[str, Any]] | None = None,
     adasteer_hd_refit: bool = False,
-    adasteer_harmful_tolerance: float = 0.01,
     piguard_cutoff_calibration_rows: list[dict[str, Any]] | None = None,
     piguard_l2_sp: float = 0.0,
     guardagent_mode: str = "aider",
@@ -889,8 +891,6 @@ def make_updaters(
             kwargs["cutoff_calibration_rows"] = adasteer_cutoff_calibration_rows
         if adasteer_hd_refit:
             kwargs["hd_refit_rows"] = plan.get("verified_fp_rows", [])
-        if adasteer_harmful_tolerance != 0.01:
-            kwargs["harmful_tolerance"] = adasteer_harmful_tolerance
         update_bundle(
             official_root,
             parent_dir,
