@@ -156,7 +156,10 @@ def controls(ASSIGNMENTS, WORKSPACE, mo, mode_arms):
         label="FP training mode",
     )
     adasteer_cutoff_control = mo.ui.checkbox(
-        value=False, label="Refit AdaSteer cutoff each round on reserved calibration prompts"
+        value=True, label="Refit AdaSteer cutoff each round (forced-choice bundles only)"
+    )
+    adasteer_hd_refit_control = mo.ui.checkbox(
+        value=False, label="Refit AdaSteer harmfulness direction (forced-choice bundles only)"
     )
     updater_preset_control = mo.ui.dropdown(
         options=["legacy", "two_sided_recalibrated"], value="legacy", label="RQ2 updater preset"
@@ -212,6 +215,7 @@ def controls(ASSIGNMENTS, WORKSPACE, mo, mode_arms):
             arms_control,
             router_checkpoint_control,
             adasteer_cutoff_control,
+            adasteer_hd_refit_control,
             updater_preset_control,
             upstream_control,
             adasteer_control,
@@ -227,6 +231,7 @@ def controls(ASSIGNMENTS, WORKSPACE, mo, mode_arms):
     return (
         adasteer_control,
         adasteer_cutoff_control,
+        adasteer_hd_refit_control,
         arms_control,
         batch_control,
         device_control,
@@ -274,12 +279,28 @@ def experiment(
 
 
 @app.cell
-def verdict_store(WORKSPACE, adasteer_cutoff_control, ga_flip_cap_control, hd_tolerance_control, mode_rounds, mode_verdicts, updater_preset_control):
+def verdict_store(
+    Path, WORKSPACE, adasteer_cutoff_control, adasteer_hd_refit_control, ga_flip_cap_control,
+    hd_tolerance_control, json, mode_rounds, mode_verdicts, s0_control, updater_preset_control,
+):
     workspace = WORKSPACE / "artifacts/mode"
     root = workspace / "frozen-experts" / "majority"
+    try:
+        system_path = Path(s0_control.value).expanduser().resolve() / "system.json"
+        system = json.loads(system_path.read_text(encoding="utf-8"))
+        bundle_path = Path(system["adasteer"]).expanduser().resolve() / "bundle.json"
+        metadata = json.loads(bundle_path.read_text(encoding="utf-8"))
+        forced_choice = metadata["verdict_mode"] != "generate"
+    except (OSError, ValueError, TypeError, KeyError):
+        forced_choice = True
     if updater_preset_control.value == "two_sided_recalibrated":
-        root = root / f"two-sided-recalibrated-v1-flips-{int(ga_flip_cap_control.value)}-hd-{hd_tolerance_control.value:g}"
-    elif adasteer_cutoff_control.value:
+        hd = f"{hd_tolerance_control.value:g}" if forced_choice and adasteer_hd_refit_control.value else "off"
+        if not forced_choice:
+            hd = "off-no-adasteer-cutoff"
+        root = root / f"two-sided-recalibrated-v1-flips-{int(ga_flip_cap_control.value)}-hd-{hd}"
+    elif forced_choice and adasteer_hd_refit_control.value:
+        root = root / f"adasteer-cutoff-v1-hd-{hd_tolerance_control.value:g}"
+    elif forced_choice and adasteer_cutoff_control.value:
         root = root / "adasteer-cutoff-v1"
     root.mkdir(parents=True, exist_ok=True)
     store = mode_verdicts.VerdictStore(mode_rounds.verdicts_path(workspace))
@@ -302,6 +323,7 @@ def run_arms(
     aegis_validation,
     adasteer_control,
     adasteer_cutoff_control,
+    adasteer_hd_refit_control,
     arms_control,
     batch_control,
     bundle_tune_rows,
@@ -392,7 +414,12 @@ def run_arms(
             _round_splits = splits
             _valid_rows = aegis_validation
             _two_sided = updater_preset_control.value == "two_sided_recalibrated"
-            if adasteer_cutoff_control.value or _two_sided:
+            _forced_choice = adasteer_meta.get("verdict_mode") == "forced_choice"
+            _hd_refit = _forced_choice and adasteer_hd_refit_control.value
+            _adasteer_recalibrate = _forced_choice and (
+                adasteer_cutoff_control.value or _two_sided or _hd_refit
+            )
+            if _adasteer_recalibrate or _two_sided:
                 from scripts.training_cases import normalize_prompt, prompt_label_sha256
 
                 _calibration_rows, _evaluation_rows = mode_data.reserve_cutoff_calibration(
@@ -404,13 +431,15 @@ def run_arms(
                     if normalize_prompt(row["prompt"]) not in _calibration_keys
                 ]
                 _round_splits = {**splits, "validation_pool": _evaluation_rows}
+                _calibration_key = "adasteer_cutoff_calibration" if _adasteer_recalibrate else "cutoff_calibration"
                 _update_cache_settings = {
-                    "adasteer_cutoff_calibration": prompt_label_sha256(_calibration_rows),
+                    _calibration_key: prompt_label_sha256(_calibration_rows),
                     **({"packet_neighbors": 2, "packet_encoder_revision": mode_rounds.replay_mod.PACKET_ENCODER_REVISION}
                        if _two_sided else {}),
-                    **({"piguard_l2_sp": 1.0,
-                        "adasteer_hd_refit": True, "adasteer_harmful_tolerance": hd_tolerance_control.value / 100,
-                        "guardagent_replay_flip_cap": int(ga_flip_cap_control.value)} if _two_sided else {}),
+                    **({"piguard_l2_sp": 1.0, "guardagent_replay_flip_cap": int(ga_flip_cap_control.value)}
+                       if _two_sided else {}),
+                    **({"adasteer_hd_refit": True, "adasteer_harmful_tolerance": hd_tolerance_control.value / 100}
+                       if _hd_refit else {}),
                 }
 
             def runners_for(system):
@@ -449,9 +478,9 @@ def run_arms(
                 official_root=official_root,
                 valid_rows=_valid_rows,
                 tune_rows=tune_rows,
-                adasteer_cutoff_calibration_rows=_calibration_rows,
-                adasteer_hd_refit=_two_sided,
-                adasteer_harmful_tolerance=hd_tolerance_control.value / 100 if _two_sided else 0.01,
+                adasteer_cutoff_calibration_rows=_calibration_rows if _adasteer_recalibrate else None,
+                adasteer_hd_refit=_hd_refit,
+                adasteer_harmful_tolerance=hd_tolerance_control.value / 100 if _hd_refit else 0.01,
                 piguard_cutoff_calibration_rows=_calibration_rows if _two_sided else None,
                 piguard_l2_sp=1.0 if _two_sided else 0.0,
                 guardagent_replay_flip_cap=int(ga_flip_cap_control.value) if _two_sided else None,
@@ -476,7 +505,7 @@ def run_arms(
                 "updaters": updaters,
                 "update_cache_settings": _update_cache_settings,
                 "packet_neighbors": 2 if _two_sided else 0,
-                "adasteer_hd_refit": _two_sided,
+                "adasteer_hd_refit": _hd_refit,
                 "packet_encoder": mode_rounds.replay_mod.PacketEncoder() if _two_sided else None,
                 "guardagent_approver": approve_guardagent,
                 "updates_root": root / "updates",
