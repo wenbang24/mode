@@ -280,22 +280,27 @@ def experiment(
 
 @app.cell
 def verdict_store(
-    WORKSPACE, adasteer_cutoff_control, adasteer_hd_refit_control, ga_flip_cap_control,
-    hd_tolerance_control, mode_rounds, mode_verdicts, s0, updater_preset_control, verify_bundle,
+    Path, WORKSPACE, adasteer_cutoff_control, adasteer_hd_refit_control, ga_flip_cap_control,
+    hd_tolerance_control, json, mode_rounds, mode_verdicts, s0_control, updater_preset_control,
 ):
     workspace = WORKSPACE / "artifacts/mode"
     root = workspace / "frozen-experts" / "majority"
-    forced_choice = verify_bundle(s0["adasteer"]).get("verdict_mode") == "forced_choice"
+    try:
+        system_path = Path(s0_control.value).expanduser().resolve() / "system.json"
+        system = json.loads(system_path.read_text(encoding="utf-8"))
+        bundle_path = Path(system["adasteer"]).expanduser().resolve() / "bundle.json"
+        metadata = json.loads(bundle_path.read_text(encoding="utf-8"))
+        forced_choice = metadata["verdict_mode"] != "generate"
+    except (OSError, ValueError, TypeError, KeyError):
+        forced_choice = True
     if updater_preset_control.value == "two_sided_recalibrated":
         hd = f"{hd_tolerance_control.value:g}" if forced_choice and adasteer_hd_refit_control.value else "off"
         if not forced_choice:
             hd = "off-no-adasteer-cutoff"
         root = root / f"two-sided-recalibrated-v1-flips-{int(ga_flip_cap_control.value)}-hd-{hd}"
-    elif not forced_choice:
-        root = root / "adasteer-generate-v1"
-    elif adasteer_hd_refit_control.value:
+    elif forced_choice and adasteer_hd_refit_control.value:
         root = root / f"adasteer-cutoff-v1-hd-{hd_tolerance_control.value:g}"
-    elif adasteer_cutoff_control.value:
+    elif forced_choice and adasteer_cutoff_control.value:
         root = root / "adasteer-cutoff-v1"
     root.mkdir(parents=True, exist_ok=True)
     store = mode_verdicts.VerdictStore(mode_rounds.verdicts_path(workspace))
@@ -633,7 +638,7 @@ def upload(drive_control, fs, mo, root, mode_storage):
     _view = None
     if drive_control.value:
         _remote = "MoDE/rq1/frozen-experts/majority"
-        if root.name.startswith(("two-sided-recalibrated-v1-", "adasteer-cutoff-v1", "adasteer-generate-v1")):
+        if root.name.startswith(("two-sided-recalibrated-v1-", "adasteer-cutoff-v1")):
             _remote += "/" + root.name
         mode_storage.finish_step(root, {"artifact_root": str(root)}, fs, _remote)
         _view = mo.callout("Artifact root uploaded to Drive.", kind="success")

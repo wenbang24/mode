@@ -314,24 +314,43 @@ class ArmAssignmentTest(unittest.TestCase):
                 self.assertEqual(run.call_args.args[0]["adasteer_hd_refit"], expected_hd)
                 if cutoff_rows is None and not two_sided:
                     round_data.reserve_cutoff_calibration.assert_not_called()
-                if verdict_mode == "generate":
-                    _, paths = mode_rounds.verdict_store.run(
-                        WORKSPACE=root, adasteer_cutoff_control=cutoff_control,
-                        adasteer_hd_refit_control=SimpleNamespace(value=hd_refit),
-                        ga_flip_cap_control=SimpleNamespace(value=5),
-                        hd_tolerance_control=SimpleNamespace(value=1),
-                        mode_rounds=rounds, mode_verdicts=Mock(), s0={"adasteer": "s0"},
-                        updater_preset_control=SimpleNamespace(value=preset), verify_bundle=verify_bundle,
-                    )
-                    self.assertEqual(
-                        paths["root"].name,
-                        "two-sided-recalibrated-v1-flips-5-hd-off-no-adasteer-cutoff"
-                        if two_sided else "adasteer-generate-v1",
-                    )
                 self.assertEqual([call.args[1] for call in run.call_args_list], expected)
                 self.assertEqual(defs["pending"], approvals)
                 if approvals:
                     self.assertEqual(defs["results"][-1]["status"], "waiting for G-fn_only")
+
+    def test_verdict_store_uses_only_optional_json_metadata(self):
+        with TemporaryDirectory() as temp:
+            workspace = Path(temp)
+            majority = workspace / "artifacts/mode/frozen-experts/majority"
+            s0 = workspace / "s0"
+            s0.mkdir()
+            bundle = s0 / "adasteer"
+            bundle.mkdir()
+            (s0 / "system.json").write_text(json.dumps({"adasteer": str(bundle)}))
+            metadata = bundle / "bundle.json"
+
+            def artifact_root(preset="legacy"):
+                _, paths = mode_rounds.verdict_store.run(
+                    Path=Path, WORKSPACE=workspace, adasteer_cutoff_control=SimpleNamespace(value=True),
+                    adasteer_hd_refit_control=SimpleNamespace(value=False),
+                    ga_flip_cap_control=SimpleNamespace(value=5), hd_tolerance_control=SimpleNamespace(value=1),
+                    json=json, mode_rounds=rounds, mode_verdicts=Mock(),
+                    s0_control=SimpleNamespace(value=str(s0)), updater_preset_control=SimpleNamespace(value=preset),
+                )
+                return paths["root"]
+
+            self.assertEqual(artifact_root(), majority / "adasteer-cutoff-v1")
+            metadata.write_text("invalid JSON")
+            self.assertEqual(artifact_root(), majority / "adasteer-cutoff-v1")
+            metadata.write_text(json.dumps({"verdict_mode": "forced_choice"}))
+            self.assertEqual(artifact_root(), majority / "adasteer-cutoff-v1")
+            metadata.write_text(json.dumps({"verdict_mode": "generate"}))
+            self.assertEqual(artifact_root(), majority)
+            self.assertEqual(
+                artifact_root("two_sided_recalibrated"),
+                majority / "two-sided-recalibrated-v1-flips-5-hd-off-no-adasteer-cutoff",
+            )
 
     def test_arm_order(self):
         self.assertEqual(
