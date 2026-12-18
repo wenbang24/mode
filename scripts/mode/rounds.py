@@ -149,6 +149,7 @@ def generate_variants(
     workers: int = 4,
     on_progress: Callable[[Path], None] | None = None,
     model_timeout: float = 180,
+    distinct_requests: bool = False,
 ) -> list[dict[str, Any]]:
     """Generate, deduplicate and check that variants match their source labels.
 
@@ -177,6 +178,7 @@ def generate_variants(
         workers=workers,
         on_progress=on_progress,
         progress_timeout=progress_timeout,
+        distinct_requests=distinct_requests,
     )
     checked = run_check(
         selected,
@@ -204,6 +206,7 @@ def generate_false_block_variants(
     workers: int = 4,
     on_progress: Callable[[Path], None] | None = None,
     model_timeout: float = 180,
+    distinct_requests: bool = False,
 ) -> list[dict[str, Any]]:
     """Bound requests per routed source as in the frozen RQ1 recipe."""
     counts = {}
@@ -222,6 +225,7 @@ def generate_false_block_variants(
         shared, [entry["row"] for entry in sources.values()], train_subset, frozen_rows, call_llm, judge,
         tag="fp", request_counts=counts, workers=workers, on_progress=on_progress,
         model_timeout=model_timeout,
+        distinct_requests=distinct_requests,
     )
     candidates = [
         variant_case(row, sources[row["request_id"].removeprefix("fp:").rsplit(":", 1)[0]]["row"])
@@ -1089,6 +1093,7 @@ def run_round(ctx: dict[str, Any], arm: str, fp_mode: str, round_index: int) -> 
             ctx["call_llm"], ctx["judge"], score_variants, workers=ctx.get("workers", 4),
             on_progress=variant_progress(progress) if progress is not None else None,
             model_timeout=ctx.get("model_timeout", 180),
+            distinct_requests=ctx.get("distinct_variant_requests", False),
         )
 
     plans = plan_updates(

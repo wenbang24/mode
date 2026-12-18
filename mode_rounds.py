@@ -300,6 +300,7 @@ def verdict_store(
         root = root / f"aider-v1-flips-{int(ga_flip_cap_control.value)}"
     tag = generator.cache_tag(
         baseline=baseline, batch_size=int(ga_batch_control.value), timeout=timeout_control.value,
+        variant_recipe="distinct-requests-v1",
     )
     root = root / f"generator-{tag}"
     root.mkdir(parents=True, exist_ok=True)
@@ -490,6 +491,7 @@ def run_arms(
                 "seed": 42,
                 "runners_for": runners_for,
                 "call_llm": call_llm,
+                "distinct_variant_requests": True,
                 "model_timeout": _timeout,
                 "judge": judge,
                 "updaters": updaters,

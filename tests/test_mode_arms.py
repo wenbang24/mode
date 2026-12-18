@@ -354,7 +354,10 @@ class ArmAssignmentTest(unittest.TestCase):
                 )
                 return paths["root"]
 
-            tag = "generator-" + generator.cache_tag(baseline=str(s0 / "system.json"), batch_size=16, timeout=180)
+            tag = "generator-" + generator.cache_tag(
+                baseline=str(s0 / "system.json"), batch_size=16, timeout=180,
+                variant_recipe="distinct-requests-v1",
+            )
             self.assertEqual(artifact_root(), majority / "adasteer-cutoff-v1" / tag)
             self.assertNotEqual(artifact_root(), artifact_root(batch=8))
             metadata.write_text("invalid JSON")

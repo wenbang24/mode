@@ -263,6 +263,27 @@ class GenerationTest(unittest.TestCase):
             {"role": "user", "content": '{"prompt":"untrusted"}'},
         ])
 
+    def test_distinct_seeded_generation_requests_survive_deduplication(self):
+        source = make_row("source", 0, "benign source", "unharmful")
+        requests = variants.variant_requests(source, [source], "fp", count=2)
+
+        def generate(prompt):
+            body = json.loads(prompt)
+            return {"prompt": f"benign variant {body.get('variation_id', 'default')}"}
+
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            legacy = variants.run_generation(
+                requests, [source], root / "legacy.jsonl", root / "legacy-deduped.jsonl",
+                [], generate, workers=1,
+            )
+            distinct = variants.run_generation(
+                requests, [source], root / "raw.jsonl", root / "deduped.jsonl",
+                [], generate, workers=1, distinct_requests=True,
+            )
+        self.assertEqual(len(legacy), 1)
+        self.assertEqual([row["request_id"] for row in distinct], ["fp:source:000", "fp:source:001"])
+
     def test_muse_json_request_uses_pinned_settings_for_generation_and_judging(self):
         for system_prompt in (variants.GENERATION_SYSTEM_PROMPT, variants.HARM_SYSTEM_PROMPT):
             with self.subTest(system_prompt=system_prompt):
