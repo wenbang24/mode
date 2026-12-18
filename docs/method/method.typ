@@ -54,7 +54,7 @@ Then rerun `_tune_rd` and `_tune_hd`, which try a 3 × 3 grid of slope and offse
 
 *GuardAgent: edit the written policy.* Both updater presets default to Aider search/replace edits to the current `classify` policy. Batches balance missed attacks and false blocks when both are available, using replay to fill a missing class when possible (default batch size 16). If the assigned examples and replay contain only one class, Aider still processes the assigned examples. Aider sees only the policy and that batch's labelled examples. Local checks reject invalid scores and cumulative changes that flip more than the configured number of replay verdicts (default five) at the parent cutoff, without using replay labels. Calibration prompts are checked separately and are not sent to the model. Accepted diffs, transcripts, and batch progress are saved so a retry can resume. Choose `Full rewrite (archive reproduction)` explicitly to request a complete replacement for each batch instead.
 
-The updater uses `uv` to run the pinned Aider dependency in a separate Python 3.12 environment. It uses the configured model and OpenAI-compatible endpoint. For a hosted endpoint, supply `JUDGE_API_KEY` or `OPENROUTER_API_KEY` through the environment. For OpenRouter, `MODE_GENERATOR_PROVIDER` can restrict requests to a single provider without fallback.
+New experiments use Muse Ember 1.1 (`meta/muse-ember-1.1`) for Round-0 summaries and synthesis, pooled router-labeling updates, round updates (Aider or full rewrite), and false-block generation and judging. Set `OPENROUTER_API_KEY` in the environment. Requests use low reasoning effort and a 32,768-token output limit, pinned to Google Vertex through OpenRouter without fallback. Aider runs via `uv` with its pinned dependency in a separate Python 3.12 environment. The frozen `run_rq1.py` reproduction driver still uses the archived local Qwen and full-rewrite settings.
 
 = Diagram of One Round <sec-round>
 
@@ -160,7 +160,7 @@ Training the starting system on a subset of Aegis train makes it weaker, so roun
 
 *Missed attacks.* Train only on real missed attacks. If the round has misses from at least two Aegis categories, pick one category using the round seed and keep its misses out of training.
 
-*False blocks.* Use the real false blocks assigned to each guardrail. If a guardrail gets fewer false blocks than missed attacks, use its assigned false blocks as examples for Qwen3.8-27B. Ask for new benign prompts in the same category, not paraphrases. Remove duplicates and check that the new prompts are benign. A guardrail can train on a new prompt only if both it and the current majority block that prompt. Stop adding prompts once the counts match or no eligible prompts remain.
+*False blocks.* Use the real false blocks assigned to each guardrail. If a guardrail gets fewer false blocks than missed attacks, use its assigned false blocks as examples for Muse Ember 1.1. Ask for new benign prompts in the same category, not paraphrases. Remove duplicates and have the same model check that the new prompts are benign. A guardrail can train on a new prompt only if both it and the current majority block that prompt. Stop adding prompts once the counts match or no eligible prompts remain.
 
 = Measures <sec-measures>
 

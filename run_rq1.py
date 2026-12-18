@@ -1,4 +1,4 @@
-"""Headless RQ1 driver mirroring mode_rounds.py's run_arms cell, round-major."""
+"""Reproduce the frozen RQ1 archive with its original local Qwen full rewrites."""
 import json, os, time, traceback
 from pathlib import Path
 

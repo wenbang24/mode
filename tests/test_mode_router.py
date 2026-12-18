@@ -10,7 +10,7 @@ from unittest.mock import Mock, patch
 import marimo as mo
 import mode_router as notebook
 
-from scripts.mode import guardagent, router, router_labels, storage, verdicts
+from scripts.mode import generator, guardagent, router, router_labels, storage, verdicts
 
 from scripts.mode.router import (
     GUARDRAILS,
@@ -104,6 +104,21 @@ class RepairLabelsTest(unittest.TestCase):
             storage.write_json(data / "provenance.json", provenance)
             self.assertEqual(router_labels.current_label_provenance(data, profile, meta), provenance)
             self.assertIsNone(router_labels.current_label_provenance(data, profile, {**meta, "split_fingerprint": "split-b"}))
+            _, inputs = notebook.profile_inputs.run(
+                generator=generator,
+                mode_verdicts=Mock(system_fingerprints=Mock(return_value=S0_FINGERPRINTS)),
+                router_labels=router_labels, s0={}, shared=root,
+                splits={"manifest": {"fingerprint": "split-a"}, "router_e": []},
+                stateful_router_control=SimpleNamespace(value=False),
+            )
+            muse_meta = inputs["metadata"]
+            self.assertEqual(muse_meta["guardagent_generator"], generator.identity())
+            self.assertIsNone(router_labels.current_label_provenance(data, profile, muse_meta))
+            with self.assertRaisesRegex(ValueError, "stale router profile"):
+                router_labels.load_profile(profile, muse_meta)
+            storage.write_json(profile, {"metadata": muse_meta, "plan": self.plan})
+            _, muse_provenance = router_labels.load_profile(profile, muse_meta)
+            self.assertNotEqual(muse_provenance["profile_sha256"], provenance["profile_sha256"])
 
     def test_pooled_update_change_invalidates_router_labels_and_checkpoint(self):
         for case in ("unchanged", "same_policy_new_path", "other_profile", "changed_cutoff"):
@@ -144,16 +159,16 @@ class RepairLabelsTest(unittest.TestCase):
         steps.updates_step.side_effect = lambda *_args, **_kwargs: update(spec)
         notebook.update_guardrails.run(
             Path=Path, bundle_tune_rows=Mock(), ga_batch_control=SimpleNamespace(value=16), json=json,
-            local_server=Mock(), metadata=meta, mo=mo, mode_guardagent=Mock(),
-            mode_rounds=steps, mode_verdicts=verdicts, model_id="model", normalize_endpoint=str, official_root=root,
+            generator=generator, metadata=meta, mo=mo, mode_guardagent=Mock(),
+            mode_rounds=steps, mode_verdicts=verdicts, model_id="model", official_root=root,
             positive_timeout=float, profile_path=profile, root=root, router_dir=root,
             router_labels=router_labels, rows_by_id=self.by_id, s0=original,
-            server_settings=SimpleNamespace(value={"model": "generator", "port": 8000}),
             shared=shared, splits={"validation": [], "train_subset": []},
             timeout_control=SimpleNamespace(value=1), update_button=SimpleNamespace(value=True),
             upstream_control=SimpleNamespace(value=root), validation_control=SimpleNamespace(value=root),
             verify_bundle=Mock(),
         )
+        self.assertEqual(steps.make_updaters.call_args.kwargs["ga_model"], generator.MODEL)
         self.assertEqual((data / "provenance.json").exists(), case != "changed_cutoff")
         self.assertEqual((root / "done.json").exists(), case != "changed_cutoff")
         self.assertEqual(

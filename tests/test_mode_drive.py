@@ -11,7 +11,7 @@ import marimo as mo
 import mode_router
 import mode_rounds
 
-from scripts.mode import failures, rounds, storage
+from scripts.mode import failures, generator, rounds, storage
 from scripts.mode import router_labels
 from scripts.mode.storage import drive_put_file, finish_step
 
@@ -104,13 +104,18 @@ class _FakeMemoryFS:
 
 
 class FinishStepTest(unittest.TestCase):
-    def router_completion(self, output):
+    router_metadata = router_labels.profile_metadata("split-a", {}, guardagent_generator=generator.identity())
+
+    def router_completion(self, output, metadata=None):
+        metadata = self.router_metadata if metadata is None else metadata
+        profile = output.with_name("profile.json")
+        storage.write_json(profile, {"metadata": metadata, "plan": {}})
+        _, provenance = router_labels.load_profile(profile, metadata)
         storage.write_json(output / "data" / "train.jsonl", {"case_id": "training"})
         storage.write_json(output / "data" / "validation.jsonl", {"case_id": "validation"})
-        return {
-            "primary_vote": "majority", "label_recipe": router_labels.LABEL_RECIPE,
-            "label_dataset_sha256": router_labels.label_dataset_hashes(output / "data"),
-        }
+        provenance["label_dataset_sha256"] = router_labels.label_dataset_hashes(output / "data")
+        storage.write_json(output / "data" / "provenance.json", provenance)
+        return provenance
 
     def test_rq2_default_upload_excludes_working_files(self):
         fs = _FakeMemoryFS()
@@ -142,12 +147,14 @@ class FinishStepTest(unittest.TestCase):
                 drive_control=SimpleNamespace(value=True), fs=fs, mo=mo,
                 router_dir=output, mode_storage=storage, json=json,
                 mode_failures=failures, router_labels=router_labels,
+                metadata=self.router_metadata, profile_path=output.with_name("profile.json"),
             )
             self.assertEqual(set(fs.files), {
                 stateful,
                 "MoDE/rq2/guardrail-mistakes-v1/done.json", "MoDE/rq2/guardrail-mistakes-v1/labeling_summary.json",
                 "MoDE/rq2/guardrail-mistakes-v1/data/train.jsonl",
                 "MoDE/rq2/guardrail-mistakes-v1/data/validation.jsonl",
+                "MoDE/rq2/guardrail-mistakes-v1/data/provenance.json",
             })
             self.assertEqual(fs.files[stateful], b"verified stateful labels")
 
@@ -156,19 +163,28 @@ class FinishStepTest(unittest.TestCase):
         destination = "MoDE/rq2/guardrail-mistakes-v1/labeling_summary.json"
         fs.files[destination] = b"existing majority labels"
         with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
+            root = Path(temporary) / "router"
+            root.mkdir()
             (root / "labeling_summary.json").write_bytes(b"selected output")
+            stale_metadata = router_labels.profile_metadata("split-a", {})
+            stale = self.router_completion(root, stale_metadata)
+            current = self.router_completion(root)
             for done in ({}, {"primary_vote": "veto"}, {"primary_vote": "majority"},
                          {"primary_vote": "majority", "label_recipe": router_labels.LABEL_RECIPE},
-                         self.router_completion(root)):
+                         stale, current):
                 with self.subTest(done=done):
+                    if done == stale:
+                        self.router_completion(root, stale_metadata)
+                    elif done == current:
+                        self.router_completion(root)
                     storage.write_json(root / "done.json", done)
                     mode_router.upload.run(
                         drive_control=SimpleNamespace(value=True), fs=fs, mo=mo,
                         router_dir=root, mode_storage=storage, json=json,
                         mode_failures=failures, router_labels=router_labels,
+                        metadata=self.router_metadata, profile_path=root.with_name("profile.json"),
                     )
-                    expected = (b"selected output" if "label_dataset_sha256" in done
+                    expected = (b"selected output" if done == current
                                 else b"existing majority labels")
                     self.assertEqual(fs.files[destination], expected)
                     self.assertEqual(json.loads((root / "done.json").read_bytes()), done)
@@ -176,7 +192,7 @@ class FinishStepTest(unittest.TestCase):
     def test_recovered_router_labels_invalidate_prior_training(self):
         fs = _FakeMemoryFS()
         with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
+            root = Path(temporary) / "router"
             checkpoint = root / "checkpoint"
             storage.write_json(checkpoint / "config.json", {"mock_model": True})
             storage.write_json(root / "done.json", self.router_completion(root))
@@ -190,6 +206,7 @@ class FinishStepTest(unittest.TestCase):
                 drive_control=SimpleNamespace(value=True), fs=fs, mo=mo,
                 router_dir=root, mode_storage=storage, json=json,
                 mode_failures=failures, router_labels=router_labels,
+                metadata=self.router_metadata, profile_path=root.with_name("profile.json"),
             )
             self.assertFalse(fs.files)
 

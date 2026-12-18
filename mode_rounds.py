@@ -57,15 +57,11 @@ def imports():
 
     from scripts.mode import storage as mode_storage
     from scripts.experts.adasteer_bundle import bundle_tune_rows, verify_bundle
-    from scripts.local_judge import (
-        LocalJudgeServer,
-        normalize_endpoint,
-        positive_timeout,
-        server_panel,
-    )
+    from scripts.local_judge import positive_timeout
     from scripts.mode import arms as mode_arms
     from scripts.mode.arms import ASSIGNMENTS
     from scripts.mode import data as mode_data
+    from scripts.mode import generator
     from scripts.mode import guardagent as mode_guardagent
     from scripts.mode import rounds as mode_rounds
     from scripts.mode import runtime as mode_runtime
@@ -78,7 +74,6 @@ def imports():
     )
 
     WORKSPACE = Path(__file__).resolve().parent
-    local_server = LocalJudgeServer()
     return (
         ASSIGNMENTS,
         GENERATION_SYSTEM_PROMPT,
@@ -87,7 +82,7 @@ def imports():
         Path,
         bundle_tune_rows,
         json,
-        local_server,
+        generator,
         mo,
         mode_arms,
         mode_data,
@@ -95,12 +90,10 @@ def imports():
         mode_rounds,
         mode_runtime,
         mode_verdicts,
-        normalize_endpoint,
         os,
         positive_timeout,
         read_cases,
         request_json,
-        server_panel,
         mode_storage,
         verify_bundle,
     )
@@ -114,30 +107,26 @@ def drive_filesystem(mo, mode_storage):
 
 
 @app.cell
-def server_controls(local_server, mo, server_panel):
-    server_settings, server_view, get_server_status = server_panel(
-        mo, local_server, model="Qwen/Qwen3.8-27B"
-    )
+def server_controls(generator, mo):
     timeout_control = mo.ui.number(
         start=1, value=180, step=1, label="Model request timeout (seconds)"
     )
     mo.vstack([
-        mo.md("## Local model server\nAn existing loopback server serving the selected model can also be used."),
-        server_view,
+        mo.md(f"## GuardAgent generator\n{generator.MODEL} via OpenRouter"),
         timeout_control,
     ])
-    return get_server_status, server_settings, timeout_control
+    return (timeout_control,)
 
 
 @app.cell
-def controls(ASSIGNMENTS, WORKSPACE, mo, mode_arms):
+def controls(ASSIGNMENTS, WORKSPACE, generator, mo, mode_arms):
     splits_control = mo.ui.text(
         value=str(WORKSPACE / "artifacts/mode/data"),
         label="Split directory or its parent root",
         full_width=True,
     )
     s0_control = mo.ui.text(
-        value=str(WORKSPACE / "artifacts/mode/systems/S0"),
+        value=str(generator.s0_dir(WORKSPACE)),
         label="S0 system directory (system.json inside)",
         full_width=True,
     )
@@ -281,14 +270,18 @@ def experiment(
 
 @app.cell
 def verdict_store(
-    Path, WORKSPACE, adasteer_cutoff_control, adasteer_hd_refit_control, ga_flip_cap_control,
-    ga_mode_control, json, mode_rounds, mode_verdicts, s0_control, updater_preset_control,
+    Path, WORKSPACE, adasteer_cutoff_control, adasteer_hd_refit_control, ga_batch_control,
+    ga_flip_cap_control, ga_mode_control, generator, json, mode_rounds, mode_verdicts,
+    s0_control, timeout_control, updater_preset_control,
 ):
     workspace = WORKSPACE / "artifacts/mode"
     root = workspace / "frozen-experts" / "majority"
+    system_path = Path(s0_control.value).expanduser().resolve() / "system.json"
+    baseline = str(system_path)
     try:
-        system_path = Path(s0_control.value).expanduser().resolve() / "system.json"
         system = json.loads(system_path.read_text(encoding="utf-8"))
+        if set(system) == {"piguard", "adasteer", "guardagent"}:
+            baseline = mode_verdicts.system_fingerprint(system)
         bundle_path = Path(system["adasteer"]).expanduser().resolve() / "bundle.json"
         metadata = json.loads(bundle_path.read_text(encoding="utf-8"))
         forced_choice = metadata["verdict_mode"] != "generate"
@@ -305,6 +298,11 @@ def verdict_store(
         root = root / "adasteer-cutoff-v1"
     if ga_mode_control.value == "aider":
         root = root / f"aider-v1-flips-{int(ga_flip_cap_control.value)}"
+    tag = generator.cache_tag(
+        baseline=baseline, batch_size=int(ga_batch_control.value), timeout=timeout_control.value,
+        variant_recipe="distinct-requests-v1",
+    )
+    root = root / f"generator-{tag}"
     root.mkdir(parents=True, exist_ok=True)
     store = mode_verdicts.VerdictStore(mode_rounds.verdicts_path(workspace))
     return root, store
@@ -336,7 +334,7 @@ def run_arms(
     ga_flip_cap_control,
     ga_mode_control,
     json,
-    local_server,
+    generator,
     mode_arms,
     mode_data,
     mode_guardagent,
@@ -344,8 +342,6 @@ def run_arms(
     mode_runtime,
     mode_verdicts,
     model_id_control,
-    mo,
-    normalize_endpoint,
     os,
     positive_timeout,
     request_json,
@@ -353,7 +349,6 @@ def run_arms(
     router_checkpoint_control,
     run_button,
     s0,
-    server_settings,
     splits,
     store,
     timeout_control,
@@ -366,24 +361,19 @@ def run_arms(
     results = []
     pending = []
     if run_button.value:
-        _settings = server_settings.value
         try:
-            local_server.require_ready(_settings, allow_external=True)
-        except Exception as exc:
-            _view = mo.callout(
-                f"Local model server is not ready: {exc}", kind="danger"
-            )
+            _key = generator.api_key()
+        except ValueError as exc:
+            results.append({"status": f"failed: {exc}"})
         else:
-            _api_base = normalize_endpoint(
-                f"http://127.0.0.1:{int(_settings['port'])}/v1"
-            )
-            _model = _settings["model"].strip()
+            _api_base = generator.API_BASE
+            _model = generator.MODEL
             _timeout = positive_timeout(timeout_control.value)
 
             def call_llm(prompt):
                 return request_json(
                     _api_base,
-                    "",
+                    _key,
                     _model,
                     prompt,
                     0.7,
@@ -394,7 +384,7 @@ def run_arms(
             def judge(prompt):
                 return request_json(
                     _api_base,
-                    "",
+                    _key,
                     _model,
                     prompt,
                     0,
@@ -501,6 +491,7 @@ def run_arms(
                 "seed": 42,
                 "runners_for": runners_for,
                 "call_llm": call_llm,
+                "distinct_variant_requests": True,
                 "model_timeout": _timeout,
                 "judge": judge,
                 "updaters": updaters,
@@ -640,8 +631,8 @@ def upload(drive_control, fs, mo, root, mode_storage):
     if drive_control.value:
         _remote = "MoDE/rq1/frozen-experts/majority"
         _remote += "".join(
-            "/" + part for part in root.parts[-2:]
-            if part.startswith(("two-sided-recalibrated-", "adasteer-cutoff-v1", "aider-v1-flips-"))
+            "/" + part for part in root.parts[-3:]
+            if part.startswith(("two-sided-recalibrated-", "adasteer-cutoff-v1", "aider-v1-flips-", "generator-"))
         )
         mode_storage.finish_step(root, {"artifact_root": str(root)}, fs, _remote)
         _view = mo.callout("Artifact root uploaded to Drive.", kind="success")

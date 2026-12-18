@@ -46,12 +46,8 @@ def imports():
 
     from scripts.mode import storage as mode_storage
     from scripts.experts.adasteer_bundle import bundle_tune_rows, verify_bundle
-    from scripts.local_judge import (
-        LocalJudgeServer,
-        normalize_endpoint,
-        positive_timeout,
-        server_panel,
-    )
+    from scripts.local_judge import positive_timeout
+    from scripts.mode import generator
     from scripts.mode import rounds as mode_rounds
     from scripts.mode import router as mode_router
     from scripts.mode import router_labels
@@ -65,14 +61,13 @@ def imports():
     from scripts.mode.storage import write_json
 
     WORKSPACE = Path(__file__).resolve().parent
-    local_server = LocalJudgeServer()
     return (
         WORKSPACE,
         Path,
         bundle_tune_rows,
         download_base,
         json,
-        local_server,
+        generator,
         mo,
         mode_data,
         mode_failures,
@@ -82,10 +77,8 @@ def imports():
         router_labels,
         mode_runtime,
         mode_verdicts,
-        normalize_endpoint,
         positive_timeout,
         read_cases,
-        server_panel,
         mode_storage,
         verify_bundle,
         write_json,
@@ -100,24 +93,23 @@ def drive_filesystem(mo, mode_storage):
 
 
 @app.cell
-def server_controls(local_server, mo, server_panel):
-    server_settings, server_view, get_server_status = server_panel(mo, local_server)
+def server_controls(generator, mo):
     timeout_control = mo.ui.number(
         start=1, value=180, step=1, label="Model request timeout (seconds)"
     )
-    mo.vstack([mo.md("## Local model server"), server_view, timeout_control])
-    return get_server_status, server_settings, timeout_control
+    mo.vstack([mo.md(f"## GuardAgent generator\n{generator.MODEL} via OpenRouter"), timeout_control])
+    return (timeout_control,)
 
 
 @app.cell
-def controls(WORKSPACE, mo):
+def controls(WORKSPACE, generator, mo):
     splits_control = mo.ui.text(
         value=str(WORKSPACE / "artifacts/mode/data"),
         label="Split directory or its parent root",
         full_width=True,
     )
     s0_control = mo.ui.text(
-        value=str(WORKSPACE / "artifacts/mode/systems/S0"),
+        value=str(generator.s0_dir(WORKSPACE)),
         label="S0 system directory (system.json inside)",
         full_width=True,
     )
@@ -230,10 +222,11 @@ def router_paths(Path, WORKSPACE, mode_rounds, mode_verdicts, router_dir_control
 
 
 @app.cell
-def profile_inputs(mode_verdicts, router_labels, s0, shared, splits, stateful_router_control):
+def profile_inputs(generator, mode_verdicts, router_labels, s0, shared, splits, stateful_router_control):
     metadata = router_labels.profile_metadata(
         splits["manifest"]["fingerprint"], mode_verdicts.system_fingerprints(s0),
         stateful=stateful_router_control.value,
+        guardagent_generator=generator.identity(),
     )
     profile_path = shared / "profile.json"
     rows_by_id = {row["case_id"]: row for row in splits["router_e"]}
@@ -309,21 +302,18 @@ def update_controls(mo):
 
 @app.cell
 def update_guardrails(
-    Path, bundle_tune_rows, ga_batch_control, json, local_server, metadata, mo,
-    mode_guardagent, mode_rounds, mode_verdicts, model_id, normalize_endpoint, official_root,
+    Path, bundle_tune_rows, ga_batch_control, generator, json, metadata, mo,
+    mode_guardagent, mode_rounds, mode_verdicts, model_id, official_root,
     positive_timeout, profile_path, root, router_dir, router_labels, rows_by_id, s0,
-    server_settings, shared, splits, timeout_control, update_button,
+    shared, splits, timeout_control, update_button,
     upstream_control, validation_control, verify_bundle,
 ):
     _view = None
     if update_button.value:
         _plan, _provenance = router_labels.load_profile(profile_path, metadata)
-        _settings = server_settings.value
         _plans = router_labels.update_plans(_plan, rows_by_id)
-        if _plans["guardagent"]["update"]:
-            local_server.require_ready(_settings)
-        _api_base = normalize_endpoint(f"http://127.0.0.1:{int(_settings['port'])}/v1")
-        _model = _settings["model"].strip()
+        _api_base = generator.API_BASE
+        _model = generator.MODEL
         _timeout = positive_timeout(timeout_control.value)
         _tune_rows = bundle_tune_rows(
             verify_bundle(s0["adasteer"]), Path(validation_control.value).expanduser()
@@ -461,13 +451,17 @@ def train_router_cell(
 
 
 @app.cell
-def upload(drive_control, fs, json, mo, mode_failures, router_dir, mode_storage, router_labels):
+def upload(
+    drive_control, fs, json, metadata, mo, mode_failures, mode_storage,
+    profile_path, router_dir, router_labels,
+):
     _view = None
     if drive_control.value and (router_dir / "done.json").exists():
         done = json.loads((router_dir / "done.json").read_text(encoding="utf-8"))
+        _provenance = router_labels.current_label_provenance(router_dir / "data", profile_path, metadata)
         if done.get("primary_vote") != mode_failures.PRIMARY_VOTE or done.get("label_recipe") != router_labels.LABEL_RECIPE:
             _view = mo.callout("Only a verified majority-vote run can be uploaded here.", kind="warn")
-        elif not router_labels.completed_label_dataset(router_dir, done):
+        elif _provenance is None or any(done.get(key) != value for key, value in _provenance.items()):
             _view = mo.callout("Train on the current labels before uploading results.", kind="warn")
         elif mode_storage.upload_tree(
             fs, router_dir, "MoDE/rq2/guardrail-mistakes-v1" + ("/stateful" if router_dir.name == "stateful" else ""),

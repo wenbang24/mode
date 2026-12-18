@@ -141,7 +141,7 @@ def split_categories(value):
     return [category.strip() for category in re.split(r"\s*,\s*", value) if category.strip()]
 
 
-def generation_prompt(request, examples):
+def generation_prompt(request, examples, *, distinct_requests=False):
     examples_by_id = {row["case_id"]: row for row in examples}
     snippets = []
     for case_id in request["example_case_ids"]:
@@ -153,6 +153,7 @@ def generation_prompt(request, examples):
     return json.dumps({
         "category": request["category"],
         "expected_label": request["expected_label"],
+        **({"variation_id": request["request_id"]} if distinct_requests else {}),
         "examples": snippets,
     }, ensure_ascii=False)
 
@@ -178,6 +179,7 @@ def request_json(endpoint, api_key, model, prompt, temperature, timeout=180, att
     from urllib.request import Request, urlopen
 
     from scripts.local_judge import request_headers
+    from scripts.mode import generator
 
     payload = {
         "model": model,
@@ -189,6 +191,11 @@ def request_json(endpoint, api_key, model, prompt, temperature, timeout=180, att
         "chat_template_kwargs": {"enable_thinking": False},
         "stream": False,
     }
+    options = generator.request_options(endpoint, model)
+    if options:
+        payload.pop("chat_template_kwargs")
+        payload.update(options)
+        api_key = api_key or generator.api_key()
     error = "unknown error"
     for attempt in range(attempts):
         try:
@@ -227,7 +234,8 @@ def _save_results(pending, work, done, output_path, workers, on_progress, progre
 
 
 def run_generation(requests, rows, output_path, deduped_path, frozen_rows, call_llm, workers=4,
-                   on_progress=None, *, progress_timeout=PROGRESS_TIMEOUT_SECONDS):
+                   on_progress=None, *, progress_timeout=PROGRESS_TIMEOUT_SECONDS,
+                   distinct_requests=False):
     done = {
         key: row for key, row in completed_records(output_path, "request_id").items()
         if "generation_error" not in row
@@ -235,7 +243,7 @@ def run_generation(requests, rows, output_path, deduped_path, frozen_rows, call_
     pending = [request for request in requests if request["request_id"] not in done]
 
     def work(request):
-        prompt = generation_prompt(request, rows)
+        prompt = generation_prompt(request, rows, distinct_requests=distinct_requests)
         try:
             response = call_llm(prompt)
         except RuntimeError as exc:

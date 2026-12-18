@@ -15,6 +15,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from scripts.local_judge import is_loopback, judge_key, normalize_endpoint
+from scripts.mode import generator
 from scripts.mode.aider_entry import AIDER_OUTPUT_LIMIT
 from scripts.mode.storage import write_json
 from scripts.policy_smoke import score_policy
@@ -34,14 +35,25 @@ def settings(api_base, model, timeout, batch_size, flip_cap):
         "max_output_tokens": MAX_OUTPUT_TOKENS,
         "provider": os.environ.get("MODE_GENERATOR_PROVIDER", "").strip(),
     }
-    if urlsplit(api_base.strip()).hostname == "openrouter.ai" and model == "qwen/qwen3.8-27b":
+    options = generator.request_options(api_base, model)
+    if options:
+        config.update(
+            provider=options["provider"],
+            reasoning_effort=options["reasoning"]["effort"],
+            max_output_tokens=options["max_tokens"],
+            seed=options["seed"],
+        )
+    elif urlsplit(api_base.strip()).hostname == "openrouter.ai" and model == "qwen/qwen3.8-27b":
         config["reasoning_effort"] = "none"
     return config
 
 
 def edit_batch(source, batch, prompts, original, cutoff, config):
     endpoint = normalize_endpoint(config["endpoint"])
-    key = "" if is_loopback(endpoint) else judge_key(endpoint, "OPENROUTER_API_KEY")
+    muse = generator.request_options(endpoint, config["model"])
+    key = generator.api_key() if muse else (
+        "" if is_loopback(endpoint) else judge_key(endpoint, "OPENROUTER_API_KEY")
+    )
     model = "openai/" + config["model"]
     env = {name: os.environ[name] for name in (
         "PATH", "UV_CACHE_DIR", "UV_PYTHON_INSTALL_DIR", "SSL_CERT_FILE", "SSL_CERT_DIR",
@@ -57,7 +69,9 @@ def edit_batch(source, batch, prompts, original, cutoff, config):
         write_json(work / "batch.json", batch)
         write_json(private / "replay.json", [prompts, original, cutoff, config["flip_cap"]])
         params = {"max_tokens": config["max_output_tokens"]}
-        if config["provider"]:
+        if muse:
+            params["extra_body"] = {"provider": config["provider"], "seed": config["seed"]}
+        elif config["provider"]:
             params["extra_body"] = {"provider": {
                 "only": [config["provider"]], "allow_fallbacks": False,
             }}
