@@ -309,9 +309,9 @@ def update_controls(mo):
 
 @app.cell
 def update_guardrails(
-    Path, bundle_tune_rows, ga_batch_control, local_server, metadata, mo,
-    mode_guardagent, mode_rounds, model_id, normalize_endpoint, official_root,
-    positive_timeout, profile_path, root, router_labels, rows_by_id, s0,
+    Path, bundle_tune_rows, ga_batch_control, json, local_server, metadata, mo,
+    mode_guardagent, mode_rounds, mode_verdicts, model_id, normalize_endpoint, official_root,
+    positive_timeout, profile_path, root, router_dir, router_labels, rows_by_id, s0,
     server_settings, shared, splits, timeout_control, update_button,
     upstream_control, validation_control, verify_bundle,
 ):
@@ -333,6 +333,7 @@ def update_guardrails(
             official_root=official_root, valid_rows=splits["validation"], tune_rows=_tune_rows,
             ga_api_base=_api_base, ga_model=_model, ga_timeout=_timeout,
             ga_batch_size=int(ga_batch_control.value), adasteer_model_id=model_id, progress=print,
+            guardagent_calibration_rows=splits["train_subset"],
         )
         def _approve(candidate):
             mode_guardagent.auto_approve_update(
@@ -340,12 +341,30 @@ def update_guardrails(
                 model=_model, timeout=_timeout, progress=print,
             )
         _work = shared / _provenance["profile_sha256"]
-        mode_rounds.updates_step(
+        _system_path = _work / "update/system.json"
+        try:
+            _previous = mode_verdicts.system_fingerprints(mode_verdicts.load_system(_system_path))
+        except (OSError, ValueError):
+            _previous = None
+        _result = mode_rounds.updates_step(
             _work, s0, _plans, root / "updates", _updaters,
             fp_mode="fn_fp_merged", guardagent_approver=_approve,
             cache_settings=_provenance,
         )
-        _view = mo.callout("Guardrail updates saved.", kind="success")
+        _invalidated = False
+        if _result["system_path"] is not None and mode_verdicts.system_fingerprints(_result["system"]) != _previous:
+            for _marker_path in (router_dir / "data/provenance.json", router_dir / "done.json"):
+                try:
+                    _marker = json.loads(_marker_path.read_bytes())
+                except (FileNotFoundError, ValueError):
+                    continue
+                if isinstance(_marker, dict) and _marker.get("profile_sha256") == _provenance["profile_sha256"]:
+                    _marker_path.unlink(missing_ok=True)
+                    _invalidated = True
+        _view = mo.callout(
+            "Guardrail updates saved. Rebuild router labels before training."
+            if _invalidated else "Guardrail updates saved.", kind="success",
+        )
     _view
     return
 

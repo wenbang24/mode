@@ -40,6 +40,7 @@ class ArmAssignmentTest(unittest.TestCase):
         )
         self.assertEqual(defs["arms_control"].value, ["none", "P", "A", "G", "PA", "PG", "AG", "PAG"])
         self.assertEqual(defs["fp_mode_control"].value, "fn_fp_merged")
+        self.assertEqual(defs["ga_mode_control"].value, "aider")
         self.assertTrue(defs["adasteer_cutoff_control"].value)
         self.assertFalse(defs["adasteer_hd_refit_control"].value)
 
@@ -155,6 +156,7 @@ class ArmAssignmentTest(unittest.TestCase):
                     adasteer_hd_refit_control=defaults["adasteer_hd_refit_control"],
                     updater_preset_control=defaults["updater_preset_control"],
                     ga_flip_cap_control=SimpleNamespace(value=5),
+                    ga_mode_control=SimpleNamespace(value="aider"),
                     mode_data=round_data,
                     **{name: SimpleNamespace(value=".") for name in (
                         "adasteer_control", "model_id_control", "upstream_control", "validation_control"
@@ -286,6 +288,7 @@ class ArmAssignmentTest(unittest.TestCase):
                         adasteer_hd_refit_control=SimpleNamespace(value=hd_refit),
                         updater_preset_control=SimpleNamespace(value=preset),
                         ga_flip_cap_control=SimpleNamespace(value=5),
+                        ga_mode_control=SimpleNamespace(value="aider"),
                         mode_data=round_data,
                         **{name: SimpleNamespace(value=".") for name in (
                             "adasteer_control", "model_id_control", "upstream_control", "validation_control"
@@ -298,8 +301,8 @@ class ArmAssignmentTest(unittest.TestCase):
                         json=json, local_server=Mock(), mode_arms=arms, mode_guardagent=Mock(), mode_rounds=rounds,
                         mode_runtime=Mock(), mode_verdicts=Mock(), mo=mo, normalize_endpoint=str,
                         os=Mock(), positive_timeout=float, request_json=Mock(), root=root,
-                        s0={"adasteer": "s0"}, splits={"rounds": [[]]}, store=None,
-                        verify_bundle=verify_bundle,
+                        s0={"adasteer": "s0"}, splits={"rounds": [[]], "train_subset": []},
+                        store=None, verify_bundle=verify_bundle,
                     )
                 two_sided = preset == "two_sided_recalibrated"
                 expected_hd = hd_refit and verdict_mode == "forced_choice"
@@ -307,7 +310,7 @@ class ArmAssignmentTest(unittest.TestCase):
                 options = make_updaters.call_args.kwargs
                 self.assertIs(options["adasteer_cutoff_calibration_rows"], cutoff_rows)
                 self.assertIs(options["piguard_cutoff_calibration_rows"], calibration if two_sided else None)
-                self.assertIs(options["guardagent_calibration_rows"], calibration if two_sided else None)
+                self.assertEqual(options["guardagent_calibration_rows"], calibration if two_sided else [])
                 self.assertEqual(options["adasteer_hd_refit"], expected_hd)
                 self.assertEqual(run.call_args.args[0]["adasteer_hd_refit"], expected_hd)
                 if cutoff_rows is None and not two_sided:
@@ -328,11 +331,11 @@ class ArmAssignmentTest(unittest.TestCase):
             (s0 / "system.json").write_text(json.dumps({"adasteer": str(bundle)}))
             metadata = bundle / "bundle.json"
 
-            def artifact_root(preset="legacy"):
+            def artifact_root(preset="legacy", ga_mode="full_rewrite"):
                 _, paths = mode_rounds.verdict_store.run(
                     Path=Path, WORKSPACE=workspace, adasteer_cutoff_control=SimpleNamespace(value=True),
                     adasteer_hd_refit_control=SimpleNamespace(value=False),
-                    ga_flip_cap_control=SimpleNamespace(value=5),
+                    ga_flip_cap_control=SimpleNamespace(value=5), ga_mode_control=SimpleNamespace(value=ga_mode),
                     json=json, mode_rounds=rounds, mode_verdicts=Mock(),
                     s0_control=SimpleNamespace(value=str(s0)), updater_preset_control=SimpleNamespace(value=preset),
                 )
@@ -347,7 +350,11 @@ class ArmAssignmentTest(unittest.TestCase):
             self.assertEqual(artifact_root(), majority)
             self.assertEqual(
                 artifact_root("two_sided_recalibrated"),
-                majority / "two-sided-recalibrated-v1-flips-5-hd-off-no-adasteer-cutoff",
+                majority / "two-sided-recalibrated-v2-hd-off-no-adasteer-cutoff",
+            )
+            self.assertEqual(
+                artifact_root("two_sided_recalibrated", ga_mode="aider"),
+                majority / "two-sided-recalibrated-v2-hd-off-no-adasteer-cutoff" / "aider-v1-flips-5",
             )
 
     def test_arm_order(self):

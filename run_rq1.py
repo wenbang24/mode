@@ -52,7 +52,8 @@ def approve_guardagent(candidate):
 
 updaters = mode_rounds.make_updaters(upstream_dir=W / ".piguard/PIGuard", official_root=official_root,
     valid_rows=aegis_validation, tune_rows=tune_rows, ga_api_base=api, ga_model=model, ga_timeout=timeout,
-    ga_batch_size=16, adasteer_model_id=model_id, hf_token=os.environ.get("HF_TOKEN"), progress=log)
+    ga_batch_size=16, guardagent_mode="full_rewrite", adasteer_model_id=model_id,
+    hf_token=os.environ.get("HF_TOKEN"), progress=log)
 ctx = {"root": root, "store": store, "splits": splits, "seed": 42, "runners_for": runners_for,
     "call_llm": call_llm, "model_timeout": timeout, "judge": judge, "updaters": updaters,
     "guardagent_approver": approve_guardagent,

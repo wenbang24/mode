@@ -52,6 +52,7 @@ def run_cached_update(
     work: Callable[[Path], dict[str, Any]],
     *,
     progress: Callable[[str], None] | None = None,
+    resume: bool = False,
 ) -> dict[str, Any]:
     """Run ``work(staging)`` once per update key; reuse finished updates.
 
@@ -68,9 +69,9 @@ def run_cached_update(
     if target.exists():
         shutil.rmtree(target)
     staging = target.with_name(target.name + ".work")
-    if staging.exists():
+    if staging.exists() and not resume:
         shutil.rmtree(staging)
-    staging.mkdir(parents=True)
+    staging.mkdir(parents=True, exist_ok=True)
     began = time.monotonic()
     result = work(staging)
     seconds = time.monotonic() - began

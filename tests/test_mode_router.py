@@ -1,5 +1,6 @@
 """Offline tests for scripts/mode/router.py assignment rules and splits."""
 
+import json
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
@@ -9,7 +10,7 @@ from unittest.mock import Mock, patch
 import marimo as mo
 import mode_router as notebook
 
-from scripts.mode import router, router_labels, storage, verdicts
+from scripts.mode import guardagent, router, router_labels, storage, verdicts
 
 from scripts.mode.router import (
     GUARDRAILS,
@@ -103,6 +104,62 @@ class RepairLabelsTest(unittest.TestCase):
             storage.write_json(data / "provenance.json", provenance)
             self.assertEqual(router_labels.current_label_provenance(data, profile, meta), provenance)
             self.assertIsNone(router_labels.current_label_provenance(data, profile, {**meta, "split_fingerprint": "split-b"}))
+
+    def test_pooled_update_change_invalidates_router_labels_and_checkpoint(self):
+        for case in ("unchanged", "same_policy_new_path", "other_profile", "changed_cutoff"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as temporary:
+                self.check_pooled_update_provenance(case, Path(temporary))
+
+    def check_pooled_update_provenance(self, case, root):
+        meta = router_labels.profile_metadata("split-a", S0_FINGERPRINTS)
+        profile, data = root / "profile.json", root / "data"
+        storage.write_json(profile, {"metadata": meta, "plan": self.plan})
+        _, provenance = router_labels.load_profile(profile, meta)
+        examples, _ = router_labels.label_examples(self.plan, self.by_id, self.verdicts)
+        router.write_training_data(data, examples)
+        provenance["label_dataset_sha256"] = router_labels.label_dataset_hashes(data)
+        marker = {**provenance}
+        if case == "other_profile":
+            marker["profile_sha256"] = "other-profile"
+        storage.write_json(data / "provenance.json", marker)
+        storage.write_json(root / "done.json", marker)
+        shared = root / "shared"
+        system_path = shared / provenance["profile_sha256"] / "update/system.json"
+        artifact = root / "mock-bundle"
+        artifact.write_text("weights")
+        policy = "def classify(prompt):\n    return 0.5\n"
+        guardagent.write_candidate(root / "old", policy, {}, cutoff=0.5)
+        guardagent.write_candidate(
+            root / "new", policy, {}, cutoff=0.5 if case == "same_policy_new_path" else 0.75,
+        )
+        original = dict.fromkeys(GUARDRAILS, str(artifact))
+        original["guardagent"] = str(root / "old")
+        verdicts.write_system(system_path, original)
+
+        def update(spec):
+            return {"system": spec, "system_path": verdicts.write_system(system_path, spec)}
+
+        steps = Mock()
+        spec = original if case == "unchanged" else {**original, "guardagent": str(root / "new")}
+        steps.updates_step.side_effect = lambda *_args, **_kwargs: update(spec)
+        notebook.update_guardrails.run(
+            Path=Path, bundle_tune_rows=Mock(), ga_batch_control=SimpleNamespace(value=16), json=json,
+            local_server=Mock(), metadata=meta, mo=mo, mode_guardagent=Mock(),
+            mode_rounds=steps, mode_verdicts=verdicts, model_id="model", normalize_endpoint=str, official_root=root,
+            positive_timeout=float, profile_path=profile, root=root, router_dir=root,
+            router_labels=router_labels, rows_by_id=self.by_id, s0=original,
+            server_settings=SimpleNamespace(value={"model": "generator", "port": 8000}),
+            shared=shared, splits={"validation": [], "train_subset": []},
+            timeout_control=SimpleNamespace(value=1), update_button=SimpleNamespace(value=True),
+            upstream_control=SimpleNamespace(value=root), validation_control=SimpleNamespace(value=root),
+            verify_bundle=Mock(),
+        )
+        self.assertEqual((data / "provenance.json").exists(), case != "changed_cutoff")
+        self.assertEqual((root / "done.json").exists(), case != "changed_cutoff")
+        self.assertEqual(
+            router_labels.current_label_provenance(data, profile, meta),
+            provenance if case in ("unchanged", "same_policy_new_path") else None,
+        )
 
     def test_missing_baseline_verdict_excludes_only_that_prompt(self):
         prompt = self.by_id["harmful-00"]["prompt"]

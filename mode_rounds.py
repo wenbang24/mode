@@ -200,7 +200,11 @@ def controls(ASSIGNMENTS, WORKSPACE, mo, mode_arms):
         start=4, value=16, step=1, label="GuardAgent update batch size"
     )
     ga_flip_cap_control = mo.ui.number(
-        start=0, value=5, step=1, label="GuardAgent replay flip cap (updater preset)"
+        start=0, value=5, step=1, label="GuardAgent replay flip cap (Aider only)"
+    )
+    ga_mode_control = mo.ui.dropdown(
+        options={"Aider edits": "aider", "Full rewrite (archive reproduction)": "full_rewrite"},
+        value="Aider edits", label="GuardAgent updater",
     )
     drive_control = mo.ui.checkbox(value=False, label="Upload finished artifacts to Drive")
     mo.vstack(
@@ -220,6 +224,7 @@ def controls(ASSIGNMENTS, WORKSPACE, mo, mode_arms):
             validation_control,
             test_control,
             mo.hstack([workers_control, ga_batch_control]),
+            ga_mode_control,
             ga_flip_cap_control,
             drive_control,
         ]
@@ -235,6 +240,7 @@ def controls(ASSIGNMENTS, WORKSPACE, mo, mode_arms):
         fp_mode_control,
         ga_batch_control,
         ga_flip_cap_control,
+        ga_mode_control,
         model_id_control,
         router_checkpoint_control,
         s0_control,
@@ -276,7 +282,7 @@ def experiment(
 @app.cell
 def verdict_store(
     Path, WORKSPACE, adasteer_cutoff_control, adasteer_hd_refit_control, ga_flip_cap_control,
-    json, mode_rounds, mode_verdicts, s0_control, updater_preset_control,
+    ga_mode_control, json, mode_rounds, mode_verdicts, s0_control, updater_preset_control,
 ):
     workspace = WORKSPACE / "artifacts/mode"
     root = workspace / "frozen-experts" / "majority"
@@ -292,11 +298,13 @@ def verdict_store(
         hd = "on" if forced_choice and adasteer_hd_refit_control.value else "off"
         if not forced_choice:
             hd = "off-no-adasteer-cutoff"
-        root = root / f"two-sided-recalibrated-v1-flips-{int(ga_flip_cap_control.value)}-hd-{hd}"
+        root = root / f"two-sided-recalibrated-v2-hd-{hd}"
     elif forced_choice and adasteer_hd_refit_control.value:
         root = root / "adasteer-cutoff-v1-hd-on"
     elif forced_choice and adasteer_cutoff_control.value:
         root = root / "adasteer-cutoff-v1"
+    if ga_mode_control.value == "aider":
+        root = root / f"aider-v1-flips-{int(ga_flip_cap_control.value)}"
     root.mkdir(parents=True, exist_ok=True)
     store = mode_verdicts.VerdictStore(mode_rounds.verdicts_path(workspace))
     return root, store
@@ -326,6 +334,7 @@ def run_arms(
     fp_mode_control,
     ga_batch_control,
     ga_flip_cap_control,
+    ga_mode_control,
     json,
     local_server,
     mode_arms,
@@ -430,8 +439,7 @@ def run_arms(
                     _calibration_key: prompt_label_sha256(_calibration_rows),
                     **({"packet_neighbors": 2, "packet_encoder_revision": mode_rounds.replay_mod.PACKET_ENCODER_REVISION}
                        if _two_sided else {}),
-                    **({"piguard_l2_sp": 1.0, "guardagent_replay_flip_cap": int(ga_flip_cap_control.value)}
-                       if _two_sided else {}),
+                    **({"piguard_l2_sp": 1.0} if _two_sided else {}),
                     **({"adasteer_hd_refit": True} if _hd_refit else {}),
                 }
 
@@ -475,8 +483,9 @@ def run_arms(
                 adasteer_hd_refit=_hd_refit,
                 piguard_cutoff_calibration_rows=_calibration_rows if _two_sided else None,
                 piguard_l2_sp=1.0 if _two_sided else 0.0,
-                guardagent_replay_flip_cap=int(ga_flip_cap_control.value) if _two_sided else None,
-                guardagent_calibration_rows=_calibration_rows if _two_sided else None,
+                guardagent_mode=ga_mode_control.value,
+                guardagent_replay_flip_cap=int(ga_flip_cap_control.value),
+                guardagent_calibration_rows=_calibration_rows if _two_sided else splits["train_subset"],
                 ga_api_base=_api_base,
                 ga_model=_model,
                 ga_timeout=_timeout,
@@ -630,8 +639,10 @@ def upload(drive_control, fs, mo, root, mode_storage):
     _view = None
     if drive_control.value:
         _remote = "MoDE/rq1/frozen-experts/majority"
-        if root.name.startswith(("two-sided-recalibrated-v1-", "adasteer-cutoff-v1")):
-            _remote += "/" + root.name
+        _remote += "".join(
+            "/" + part for part in root.parts[-2:]
+            if part.startswith(("two-sided-recalibrated-", "adasteer-cutoff-v1", "aider-v1-flips-"))
+        )
         mode_storage.finish_step(root, {"artifact_root": str(root)}, fs, _remote)
         _view = mo.callout("Artifact root uploaded to Drive.", kind="success")
     _view
