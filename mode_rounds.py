@@ -156,10 +156,10 @@ def controls(ASSIGNMENTS, WORKSPACE, mo, mode_arms):
         label="FP training mode",
     )
     adasteer_cutoff_control = mo.ui.checkbox(
-        value=True, label="Refit AdaSteer cutoff each round on reserved calibration prompts"
+        value=True, label="Refit AdaSteer cutoff each round (forced-choice bundles only)"
     )
     adasteer_hd_refit_control = mo.ui.checkbox(
-        value=False, label="Refit AdaSteer harmfulness direction (also refits cutoff)"
+        value=False, label="Refit AdaSteer harmfulness direction (forced-choice bundles only)"
     )
     updater_preset_control = mo.ui.dropdown(
         options=["legacy", "two_sided_recalibrated"], value="legacy", label="RQ2 updater preset"
@@ -279,12 +279,20 @@ def experiment(
 
 
 @app.cell
-def verdict_store(WORKSPACE, adasteer_cutoff_control, adasteer_hd_refit_control, ga_flip_cap_control, hd_tolerance_control, mode_rounds, mode_verdicts, updater_preset_control):
+def verdict_store(
+    WORKSPACE, adasteer_cutoff_control, adasteer_hd_refit_control, ga_flip_cap_control,
+    hd_tolerance_control, mode_rounds, mode_verdicts, s0, updater_preset_control, verify_bundle,
+):
     workspace = WORKSPACE / "artifacts/mode"
     root = workspace / "frozen-experts" / "majority"
+    forced_choice = verify_bundle(s0["adasteer"]).get("verdict_mode") == "forced_choice"
     if updater_preset_control.value == "two_sided_recalibrated":
-        hd = f"{hd_tolerance_control.value:g}" if adasteer_hd_refit_control.value else "off"
+        hd = f"{hd_tolerance_control.value:g}" if forced_choice and adasteer_hd_refit_control.value else "off"
+        if not forced_choice:
+            hd = "off-no-adasteer-cutoff"
         root = root / f"two-sided-recalibrated-v1-flips-{int(ga_flip_cap_control.value)}-hd-{hd}"
+    elif not forced_choice:
+        root = root / "adasteer-generate-v1"
     elif adasteer_hd_refit_control.value:
         root = root / f"adasteer-cutoff-v1-hd-{hd_tolerance_control.value:g}"
     elif adasteer_cutoff_control.value:
@@ -401,8 +409,12 @@ def run_arms(
             _round_splits = splits
             _valid_rows = aegis_validation
             _two_sided = updater_preset_control.value == "two_sided_recalibrated"
-            _hd_refit = adasteer_hd_refit_control.value
-            if adasteer_cutoff_control.value or _two_sided or _hd_refit:
+            _forced_choice = adasteer_meta.get("verdict_mode") == "forced_choice"
+            _hd_refit = _forced_choice and adasteer_hd_refit_control.value
+            _adasteer_recalibrate = _forced_choice and (
+                adasteer_cutoff_control.value or _two_sided or _hd_refit
+            )
+            if _adasteer_recalibrate or _two_sided:
                 from scripts.training_cases import normalize_prompt, prompt_label_sha256
 
                 _calibration_rows, _evaluation_rows = mode_data.reserve_cutoff_calibration(
@@ -414,8 +426,9 @@ def run_arms(
                     if normalize_prompt(row["prompt"]) not in _calibration_keys
                 ]
                 _round_splits = {**splits, "validation_pool": _evaluation_rows}
+                _calibration_key = "adasteer_cutoff_calibration" if _adasteer_recalibrate else "cutoff_calibration"
                 _update_cache_settings = {
-                    "adasteer_cutoff_calibration": prompt_label_sha256(_calibration_rows),
+                    _calibration_key: prompt_label_sha256(_calibration_rows),
                     **({"packet_neighbors": 2, "packet_encoder_revision": mode_rounds.replay_mod.PACKET_ENCODER_REVISION}
                        if _two_sided else {}),
                     **({"piguard_l2_sp": 1.0, "guardagent_replay_flip_cap": int(ga_flip_cap_control.value)}
@@ -460,7 +473,7 @@ def run_arms(
                 official_root=official_root,
                 valid_rows=_valid_rows,
                 tune_rows=tune_rows,
-                adasteer_cutoff_calibration_rows=_calibration_rows,
+                adasteer_cutoff_calibration_rows=_calibration_rows if _adasteer_recalibrate else None,
                 adasteer_hd_refit=_hd_refit,
                 adasteer_harmful_tolerance=hd_tolerance_control.value / 100 if _hd_refit else 0.01,
                 piguard_cutoff_calibration_rows=_calibration_rows if _two_sided else None,
@@ -620,7 +633,7 @@ def upload(drive_control, fs, mo, root, mode_storage):
     _view = None
     if drive_control.value:
         _remote = "MoDE/rq1/frozen-experts/majority"
-        if root.name.startswith(("two-sided-recalibrated-v1-", "adasteer-cutoff-v1")):
+        if root.name.startswith(("two-sided-recalibrated-v1-", "adasteer-cutoff-v1", "adasteer-generate-v1")):
             _remote += "/" + root.name
         mode_storage.finish_step(root, {"artifact_root": str(root)}, fs, _remote)
         _view = mo.callout("Artifact root uploaded to Drive.", kind="success")
