@@ -178,6 +178,7 @@ def request_json(endpoint, api_key, model, prompt, temperature, timeout=180, att
     from urllib.request import Request, urlopen
 
     from scripts.local_judge import request_headers
+    from scripts.mode import generator
 
     payload = {
         "model": model,
@@ -189,6 +190,11 @@ def request_json(endpoint, api_key, model, prompt, temperature, timeout=180, att
         "chat_template_kwargs": {"enable_thinking": False},
         "stream": False,
     }
+    options = generator.request_options(endpoint, model)
+    if options:
+        payload.pop("chat_template_kwargs")
+        payload.update(options)
+        api_key = api_key or generator.api_key()
     error = "unknown error"
     for attempt in range(attempts):
         try:

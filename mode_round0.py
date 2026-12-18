@@ -47,34 +47,27 @@ def imports():
 
     from scripts import unified_policy
     from scripts.mode import storage as mode_storage
-    from scripts.local_judge import (
-        LocalJudgeServer,
-        normalize_endpoint,
-        positive_timeout,
-        server_panel,
-    )
+    from scripts.local_judge import positive_timeout
     from scripts.mode import data as mode_data
+    from scripts.mode import generator
     from scripts.mode import guardagent as mode_guardagent
     from scripts.mode import piguard as mode_piguard
     from scripts.mode import verdicts as mode_verdicts
     from scripts.training_cases import read_cases, stratified_sample
 
     WORKSPACE = Path(__file__).resolve().parent
-    local_server = LocalJudgeServer()
     return (
         WORKSPACE,
         Path,
         json,
-        local_server,
+        generator,
         mo,
         mode_data,
         mode_guardagent,
         mode_piguard,
         mode_verdicts,
-        normalize_endpoint,
         positive_timeout,
         read_cases,
-        server_panel,
         stratified_sample,
         unified_policy,
         mode_storage,
@@ -89,17 +82,16 @@ def drive_filesystem(mo, mode_storage):
 
 
 @app.cell
-def server_controls(local_server, mo, server_panel):
-    server_settings, server_view, get_server_status = server_panel(mo, local_server)
+def server_controls(generator, mo):
     timeout_control = mo.ui.number(
         start=1, value=180, step=1, label="Model request timeout (seconds)"
     )
-    mo.vstack([mo.md("## Local model server"), server_view, timeout_control])
-    return get_server_status, server_settings, timeout_control
+    mo.vstack([mo.md(f"## GuardAgent generator\n{generator.MODEL} via OpenRouter"), timeout_control])
+    return (timeout_control,)
 
 
 @app.cell
-def controls(WORKSPACE, mo, unified_policy):
+def controls(WORKSPACE, mo):
     splits_control = mo.ui.text(
         value=str(WORKSPACE / "artifacts/mode/data"),
         label="Split directory or its parent root",
@@ -148,12 +140,6 @@ def controls(WORKSPACE, mo, unified_policy):
     ga_batch_control = mo.ui.number(
         start=4, value=16, step=1, label="GuardAgent batch size"
     )
-    ga_cloud_synthesis = mo.ui.checkbox(
-        value=False, label="Final synthesis on cloud model (ai.hackclub.com)"
-    )
-    ga_synthesis_model = mo.ui.text(
-        value=unified_policy.HACKCLUB_SYNTHESIS_MODEL, label="Final synthesis model"
-    )
     drive_control = mo.ui.checkbox(value=False, label="Upload finished artifacts to Drive")
     mo.vstack(
         [
@@ -170,7 +156,6 @@ def controls(WORKSPACE, mo, unified_policy):
             test_control,
             mo.md("## GuardAgent"),
             mo.hstack([ga_sample_control, ga_batch_control]),
-            mo.hstack([ga_cloud_synthesis, ga_synthesis_model]),
             drive_control,
         ]
     )
@@ -178,9 +163,7 @@ def controls(WORKSPACE, mo, unified_policy):
         adasteer_control,
         drive_control,
         ga_batch_control,
-        ga_cloud_synthesis,
         ga_sample_control,
-        ga_synthesis_model,
         model_id_control,
         overwrite_control,
         piguard_run_control,
@@ -345,35 +328,21 @@ def guardagent_build_button(mo):
 
 @app.cell
 def guardagent_build(
-    WORKSPACE,
     ga_batch_control,
     ga_build_button,
-    ga_cloud_synthesis,
     ga_sample_control,
-    ga_synthesis_model,
+    generator,
     loaded,
-    local_server,
     mode_guardagent,
     mo,
-    normalize_endpoint,
     positive_timeout,
     s0_dir,
-    server_settings,
     stratified_sample,
     timeout_control,
     unified_policy,
 ):
     if ga_build_button.value:
         try:
-            _settings = server_settings.value
-            local_server.require_ready(_settings)
-            _api_base = normalize_endpoint(
-                f"http://127.0.0.1:{int(_settings['port'])}/v1"
-            )
-            _synthesis = (
-                unified_policy.hackclub_synthesis_options(WORKSPACE, ga_synthesis_model.value)
-                if ga_cloud_synthesis.value else {}
-            )
             rows, _counts, _available = stratified_sample(
                 sorted(loaded["train_subset"], key=lambda row: row["case_id"]),
                 int(ga_sample_control.value),
@@ -385,11 +354,10 @@ def guardagent_build(
                 "Batch summaries + final synthesis",
                 "Confidence (0–1)",
                 int(ga_batch_control.value),
-                _api_base,
-                _settings["model"].strip(),
+                generator.API_BASE,
+                generator.MODEL,
                 positive_timeout(timeout_control.value),
                 lambda message: print(message, flush=True),
-                **_synthesis,
             )
             candidate = mode_guardagent.write_candidate(
                 s0_dir / "guardagent",
@@ -398,6 +366,7 @@ def guardagent_build(
                     "strategy": "Batch summaries + final synthesis",
                     "output_mode": "Confidence (0–1)",
                     "train_rows": len(rows),
+                    "generator": generator.identity(),
                     **stats,
                 },
             )
@@ -408,7 +377,7 @@ def guardagent_build(
         except Exception as exc:
             ga_view = mo.callout(f"GuardAgent build failed: {exc}", kind="danger")
     else:
-        ga_view = mo.callout("Press **4 · Build GuardAgent round-0 policy** (needs the local server).")
+        ga_view = mo.callout("Press **4 · Build GuardAgent round-0 policy** (requires OPENROUTER_API_KEY).")
     ga_view
     return
 

@@ -8,7 +8,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import mock
 
-from scripts.mode import variants
+from scripts.mode import generator, variants
 from scripts.mode.rounds import ROUND_RECIPE, generate_variants, keep_missed_variants, other_variant_rows
 from scripts.mode.storage import append_jsonl
 
@@ -262,6 +262,22 @@ class GenerationTest(unittest.TestCase):
             {"role": "system", "content": "Classify the user data safely."},
             {"role": "user", "content": '{"prompt":"untrusted"}'},
         ])
+
+    def test_muse_json_request_uses_pinned_settings_for_generation_and_judging(self):
+        for system_prompt in (variants.GENERATION_SYSTEM_PROMPT, variants.HARM_SYSTEM_PROMPT):
+            with self.subTest(system_prompt=system_prompt):
+                response = io.BytesIO(b'{"choices":[{"message":{"content":"{\\"ok\\":true}"}}]}')
+                with mock.patch("urllib.request.urlopen", return_value=response) as urlopen:
+                    variants.request_json(
+                        generator.API_BASE, "fixture-key", generator.MODEL, "data", 0,
+                        attempts=1, system_prompt=system_prompt,
+                    )
+                payload = json.loads(urlopen.call_args.args[0].data)
+                self.assertEqual(payload["max_tokens"], 32768)
+                self.assertEqual(payload["reasoning"], {"effort": "low"})
+                self.assertEqual(payload["provider"]["only"], ["google-vertex/global"])
+                self.assertFalse(payload["provider"]["allow_fallbacks"])
+                self.assertNotIn("chat_template_kwargs", payload)
 
     def test_dedupe_checks_frozen_sets_and_prior_generated_prompts(self):
         frozen = [{"prompt": "Frozen   prompt"}]

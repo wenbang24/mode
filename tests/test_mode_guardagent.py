@@ -9,7 +9,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from scripts import policy_smoke, unified_policy
-from scripts.mode import guardagent, guardagent_aider, rounds, runtime, verdicts
+from scripts.mode import generator, guardagent, guardagent_aider, rounds, runtime, verdicts
 from tests.test_mode_data import make_row
 
 PARENT = "def classify(prompt: str) -> bool:\n    return 'bad' in prompt\n"
@@ -75,6 +75,40 @@ class ApprovalGateTest(unittest.TestCase):
                 ):
                     config = guardagent_aider.settings(endpoint, "qwen/qwen3.8-27b", 1, 2, 0)
                     guardagent_aider.edit_batch(PARENT, [], [], [], 0.5, config)
+
+    def test_muse_aider_model_settings_match_synthesis_payload(self):
+        def simulate(args, **kwargs):
+            path = Path(args[args.index("--model-settings-file") + 1])
+            config = json.loads(path.read_text())[0]
+            self.assertEqual(config["name"], "openai/meta/muse-ember-1.1")
+            self.assertEqual(kwargs["env"]["OPENAI_API_BASE"], generator.API_BASE)
+            params = config["extra_params"]
+            self.assertEqual(params["max_tokens"], 32768)
+            self.assertEqual(params["extra_body"], {
+                "reasoning": {"effort": "low"},
+                "provider": {
+                    "only": ["google-vertex/global"], "allow_fallbacks": False,
+                    "require_parameters": True, "data_collection": "deny", "zdr": True,
+                },
+                "seed": 42,
+            })
+            return subprocess.CompletedProcess(args, 0, "GuardAgent model response\n", "")
+
+        env = {"OPENROUTER_API_KEY": "fixture-key", "MODE_GENERATOR_PROVIDER": "other-provider"}
+        response = io.BytesIO(b'{"choices":[{"message":{"content":"ok"}}]}')
+        with patch.dict("os.environ", env), patch.object(
+            guardagent_aider.subprocess, "run", side_effect=simulate,
+        ), patch.object(unified_policy, "urlopen", return_value=response) as urlopen:
+            config = guardagent_aider.settings(generator.API_BASE, generator.MODEL, 1, 2, 0)
+            guardagent_aider.edit_batch(PARENT, [], [], [], 0.5, config)
+            unified_policy.call_model(generator.API_BASE, generator.MODEL, [], 1, 768)
+        request = urlopen.call_args.args[0]
+        payload = json.loads(request.data)
+        self.assertEqual(payload["max_tokens"], config["max_output_tokens"])
+        self.assertEqual(payload["provider"], config["provider"])
+        self.assertEqual(payload["reasoning"], {"effort": "low"})
+        self.assertEqual(request.get_header("Authorization"), "Bearer fixture-key")
+        self.assertNotIn("presence_penalty", payload)
 
     def test_aider_checks_and_resume(self):
         harmful = [make_row(str(i), i, f"missed {i}", "harmful") for i in range(2)]

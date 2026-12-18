@@ -11,7 +11,7 @@ from unittest.mock import Mock, patch
 import marimo as mo
 import mode_rounds
 
-from scripts.mode import arms, data, guardagent, rounds, router, runtime, verdicts
+from scripts.mode import arms, data, generator, guardagent, rounds, router, runtime, verdicts
 from scripts.mode.arms import (
     ARMS,
     ASSIGNMENTS,
@@ -106,7 +106,7 @@ class ArmAssignmentTest(unittest.TestCase):
                 "arms_control": ["random", "all_on", "fp_only", "no_update"],
                 "router_checkpoint_control": str(checkpoint),
                 "device_control": "cuda", "fp_mode_control": "fn_fp_merged",
-                "run_button": True, "server_settings": {"model": "generator", "port": 8000},
+                "run_button": True,
             }
 
             def run_round(ctx, arm, fp_mode, index):
@@ -166,8 +166,11 @@ class ArmAssignmentTest(unittest.TestCase):
                     )},
                     GENERATION_SYSTEM_PROMPT="", HARM_SYSTEM_PROMPT="",
                     Path=Path, aegis_test=[], aegis_validation=[], bundle_tune_rows=Mock(),
-                    json=json, local_server=Mock(), mode_arms=arms, mode_guardagent=approval, mode_rounds=rounds,
-                    mode_runtime=runtime, mode_verdicts=Mock(), mo=mo, normalize_endpoint=str,
+                    generator=SimpleNamespace(
+                        API_BASE=generator.API_BASE, MODEL=generator.MODEL, api_key=lambda: "fixture-key",
+                    ),
+                    json=json, mode_arms=arms, mode_guardagent=approval, mode_rounds=rounds,
+                    mode_runtime=runtime, mode_verdicts=Mock(),
                     os=Mock(), positive_timeout=float, request_json=Mock(), root=root,
                     s0={"adasteer": "s0"}, splits={"rounds": [[]], "train_subset": train}, store=None,
                     verify_bundle=Mock(return_value={"verdict_mode": "forced_choice"}),
@@ -178,7 +181,7 @@ class ArmAssignmentTest(unittest.TestCase):
             args, options = approval.auto_approve_update.call_args
             self.assertEqual(args, (Path("candidate"), train))
             self.assertEqual((options["api_base"], options["model"], options["timeout"]),
-                             ("http://127.0.0.1:8000/v1", "generator", 1))
+                             ("https://openrouter.ai/api/v1", "meta/muse-ember-1.1", 1))
             runtime.LazyRouter.assert_called_once_with(checkpoint, "cuda", checkpoint_sha256=router_sha256)
             self.assertEqual([call.args[1] for call in run.call_args_list], ["router", "random", "all_on", "fp_only", "no_update"])
             self.assertTrue(all(result["status"] == "done" for result in defs["results"]))
@@ -264,7 +267,6 @@ class ArmAssignmentTest(unittest.TestCase):
                     "arms_control": selected, "device_control": "auto",
                     "router_checkpoint_control": "",
                     "fp_mode_control": "fn_only", "run_button": True,
-                    "server_settings": {"model": "generator", "port": 8000},
                 }
                 calibration = [make_row("c", 2, "calibration", "harmful"),
                                make_row("d", 3, "calibration benign", "unharmful")]
@@ -298,8 +300,11 @@ class ArmAssignmentTest(unittest.TestCase):
                         )},
                         GENERATION_SYSTEM_PROMPT="", HARM_SYSTEM_PROMPT="",
                         Path=Path, aegis_test=[], aegis_validation=[], bundle_tune_rows=Mock(),
-                        json=json, local_server=Mock(), mode_arms=arms, mode_guardagent=Mock(), mode_rounds=rounds,
-                        mode_runtime=Mock(), mode_verdicts=Mock(), mo=mo, normalize_endpoint=str,
+                        generator=SimpleNamespace(
+                            API_BASE=generator.API_BASE, MODEL=generator.MODEL, api_key=lambda: "fixture-key",
+                        ),
+                        json=json, mode_arms=arms, mode_guardagent=Mock(), mode_rounds=rounds,
+                        mode_runtime=Mock(), mode_verdicts=Mock(),
                         os=Mock(), positive_timeout=float, request_json=Mock(), root=root,
                         s0={"adasteer": "s0"}, splits={"rounds": [[]], "train_subset": []},
                         store=None, verify_bundle=verify_bundle,
@@ -331,30 +336,33 @@ class ArmAssignmentTest(unittest.TestCase):
             (s0 / "system.json").write_text(json.dumps({"adasteer": str(bundle)}))
             metadata = bundle / "bundle.json"
 
-            def artifact_root(preset="legacy", ga_mode="full_rewrite"):
+            def artifact_root(preset="legacy", ga_mode="full_rewrite", batch=16):
                 _, paths = mode_rounds.verdict_store.run(
                     Path=Path, WORKSPACE=workspace, adasteer_cutoff_control=SimpleNamespace(value=True),
                     adasteer_hd_refit_control=SimpleNamespace(value=False),
                     ga_flip_cap_control=SimpleNamespace(value=5), ga_mode_control=SimpleNamespace(value=ga_mode),
-                    json=json, mode_rounds=rounds, mode_verdicts=Mock(),
+                    ga_batch_control=SimpleNamespace(value=batch), timeout_control=SimpleNamespace(value=180),
+                    generator=generator, json=json, mode_rounds=rounds, mode_verdicts=Mock(),
                     s0_control=SimpleNamespace(value=str(s0)), updater_preset_control=SimpleNamespace(value=preset),
                 )
                 return paths["root"]
 
-            self.assertEqual(artifact_root(), majority / "adasteer-cutoff-v1")
+            tag = "generator-" + generator.cache_tag(baseline=str(s0 / "system.json"), batch_size=16, timeout=180)
+            self.assertEqual(artifact_root(), majority / "adasteer-cutoff-v1" / tag)
+            self.assertNotEqual(artifact_root(), artifact_root(batch=8))
             metadata.write_text("invalid JSON")
-            self.assertEqual(artifact_root(), majority / "adasteer-cutoff-v1")
+            self.assertEqual(artifact_root(), majority / "adasteer-cutoff-v1" / tag)
             metadata.write_text(json.dumps({"verdict_mode": "forced_choice"}))
-            self.assertEqual(artifact_root(), majority / "adasteer-cutoff-v1")
+            self.assertEqual(artifact_root(), majority / "adasteer-cutoff-v1" / tag)
             metadata.write_text(json.dumps({"verdict_mode": "generate"}))
-            self.assertEqual(artifact_root(), majority)
+            self.assertEqual(artifact_root(), majority / tag)
             self.assertEqual(
                 artifact_root("two_sided_recalibrated"),
-                majority / "two-sided-recalibrated-v2-hd-off-no-adasteer-cutoff",
+                majority / "two-sided-recalibrated-v2-hd-off-no-adasteer-cutoff" / tag,
             )
             self.assertEqual(
                 artifact_root("two_sided_recalibrated", ga_mode="aider"),
-                majority / "two-sided-recalibrated-v2-hd-off-no-adasteer-cutoff" / "aider-v1-flips-5",
+                majority / "two-sided-recalibrated-v2-hd-off-no-adasteer-cutoff" / "aider-v1-flips-5" / tag,
             )
 
     def test_arm_order(self):

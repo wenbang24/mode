@@ -46,12 +46,8 @@ def imports():
 
     from scripts.mode import storage as mode_storage
     from scripts.experts.adasteer_bundle import bundle_tune_rows, verify_bundle
-    from scripts.local_judge import (
-        LocalJudgeServer,
-        normalize_endpoint,
-        positive_timeout,
-        server_panel,
-    )
+    from scripts.local_judge import positive_timeout
+    from scripts.mode import generator
     from scripts.mode import rounds as mode_rounds
     from scripts.mode import router as mode_router
     from scripts.mode import router_labels
@@ -65,14 +61,13 @@ def imports():
     from scripts.mode.storage import write_json
 
     WORKSPACE = Path(__file__).resolve().parent
-    local_server = LocalJudgeServer()
     return (
         WORKSPACE,
         Path,
         bundle_tune_rows,
         download_base,
         json,
-        local_server,
+        generator,
         mo,
         mode_data,
         mode_failures,
@@ -82,10 +77,8 @@ def imports():
         router_labels,
         mode_runtime,
         mode_verdicts,
-        normalize_endpoint,
         positive_timeout,
         read_cases,
-        server_panel,
         mode_storage,
         verify_bundle,
         write_json,
@@ -100,13 +93,12 @@ def drive_filesystem(mo, mode_storage):
 
 
 @app.cell
-def server_controls(local_server, mo, server_panel):
-    server_settings, server_view, get_server_status = server_panel(mo, local_server)
+def server_controls(generator, mo):
     timeout_control = mo.ui.number(
         start=1, value=180, step=1, label="Model request timeout (seconds)"
     )
-    mo.vstack([mo.md("## Local model server"), server_view, timeout_control])
-    return get_server_status, server_settings, timeout_control
+    mo.vstack([mo.md(f"## GuardAgent generator\n{generator.MODEL} via OpenRouter"), timeout_control])
+    return (timeout_control,)
 
 
 @app.cell
@@ -309,21 +301,18 @@ def update_controls(mo):
 
 @app.cell
 def update_guardrails(
-    Path, bundle_tune_rows, ga_batch_control, json, local_server, metadata, mo,
-    mode_guardagent, mode_rounds, mode_verdicts, model_id, normalize_endpoint, official_root,
+    Path, bundle_tune_rows, ga_batch_control, generator, json, metadata, mo,
+    mode_guardagent, mode_rounds, mode_verdicts, model_id, official_root,
     positive_timeout, profile_path, root, router_dir, router_labels, rows_by_id, s0,
-    server_settings, shared, splits, timeout_control, update_button,
+    shared, splits, timeout_control, update_button,
     upstream_control, validation_control, verify_bundle,
 ):
     _view = None
     if update_button.value:
         _plan, _provenance = router_labels.load_profile(profile_path, metadata)
-        _settings = server_settings.value
         _plans = router_labels.update_plans(_plan, rows_by_id)
-        if _plans["guardagent"]["update"]:
-            local_server.require_ready(_settings)
-        _api_base = normalize_endpoint(f"http://127.0.0.1:{int(_settings['port'])}/v1")
-        _model = _settings["model"].strip()
+        _api_base = generator.API_BASE
+        _model = generator.MODEL
         _timeout = positive_timeout(timeout_control.value)
         _tune_rows = bundle_tune_rows(
             verify_bundle(s0["adasteer"]), Path(validation_control.value).expanduser()

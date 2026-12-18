@@ -59,6 +59,7 @@ def hackclub_synthesis_options(workspace, model):
 
 def call_model(api_base, model, messages, timeout, max_tokens, on_response=None, *, api_key=None):
     from scripts.local_judge import request_headers
+    from scripts.mode import generator
 
     payload = {
         "model": model,
@@ -68,6 +69,12 @@ def call_model(api_base, model, messages, timeout, max_tokens, on_response=None,
         "presence_penalty": 1.5,
         "max_tokens": max_tokens,
     }
+    options = generator.request_options(api_base, model)
+    if options:
+        payload.pop("presence_penalty")
+        payload.update(options)
+        max_tokens = payload["max_tokens"]
+        api_key = api_key or generator.api_key()
     request = Request(
         api_base.rstrip("/") + "/chat/completions",
         data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
