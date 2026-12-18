@@ -102,14 +102,14 @@ def server_controls(generator, mo):
 
 
 @app.cell
-def controls(WORKSPACE, mo):
+def controls(WORKSPACE, generator, mo):
     splits_control = mo.ui.text(
         value=str(WORKSPACE / "artifacts/mode/data"),
         label="Split directory or its parent root",
         full_width=True,
     )
     s0_control = mo.ui.text(
-        value=str(WORKSPACE / "artifacts/mode/systems/S0"),
+        value=str(generator.s0_dir(WORKSPACE)),
         label="S0 system directory (system.json inside)",
         full_width=True,
     )

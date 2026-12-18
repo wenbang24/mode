@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+from pathlib import Path
 
 API_BASE = "https://openrouter.ai/api/v1"
 MODEL = "meta/muse-ember-1.1"
@@ -39,3 +40,7 @@ def identity(api_base=API_BASE, model=MODEL):
 def cache_tag(**settings):
     payload = json.dumps({**identity(), **settings}, sort_keys=True).encode()
     return hashlib.sha256(payload).hexdigest()[:16]
+
+
+def s0_dir(workspace: Path) -> Path:
+    return workspace / "artifacts/mode/systems" / f"S0-generator-{cache_tag()}"

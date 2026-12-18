@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import marimo as mo
+import mode_round0
 import mode_rounds
 
 from scripts.mode import arms, data, generator, guardagent, rounds, router, runtime, verdicts
@@ -36,8 +37,14 @@ class ArmAssignmentTest(unittest.TestCase):
 
     def test_rq1_notebook_selects_only_fixed_arms(self):
         _, defs = mode_rounds.controls.run(
-            ASSIGNMENTS=ASSIGNMENTS, WORKSPACE=Path.cwd(), mo=mo, mode_arms=arms
+            ASSIGNMENTS=ASSIGNMENTS, WORKSPACE=Path.cwd(), generator=generator, mo=mo, mode_arms=arms
         )
+        with TemporaryDirectory() as temp:
+            workspace = Path(temp)
+            _, paths = mode_round0.paths.run(WORKSPACE=workspace, generator=generator)
+            self.assertNotEqual(paths["s0_dir"], workspace / "artifacts/mode/systems/S0")
+            self.assertEqual(paths["s0_dir"], generator.s0_dir(workspace))
+        self.assertEqual(defs["s0_control"].value, str(generator.s0_dir(Path.cwd())))
         self.assertEqual(defs["arms_control"].value, ["none", "P", "A", "G", "PA", "PG", "AG", "PAG"])
         self.assertEqual(defs["fp_mode_control"].value, "fn_fp_merged")
         self.assertEqual(defs["ga_mode_control"].value, "aider")
@@ -140,7 +147,7 @@ class ArmAssignmentTest(unittest.TestCase):
                 return {"status": "done"}
 
             defaults = mode_rounds.controls.run(
-                ASSIGNMENTS=ASSIGNMENTS, WORKSPACE=root, mo=mo, mode_arms=arms
+                ASSIGNMENTS=ASSIGNMENTS, WORKSPACE=root, generator=generator, mo=mo, mode_arms=arms
             )[1]
             calibration = [make_row("c", 2, "calibration", "harmful"),
                            make_row("d", 3, "calibration benign", "unharmful")]
@@ -275,7 +282,7 @@ class ArmAssignmentTest(unittest.TestCase):
                 cutoff_control = SimpleNamespace(value=False)
                 if verdict_mode == "generate":
                     _, defaults = mode_rounds.controls.run(
-                        ASSIGNMENTS=ASSIGNMENTS, WORKSPACE=root, mo=mo, mode_arms=arms
+                        ASSIGNMENTS=ASSIGNMENTS, WORKSPACE=root, generator=generator, mo=mo, mode_arms=arms
                     )
                     cutoff_control = defaults["adasteer_cutoff_control"]
                 verify_bundle = Mock(return_value={"verdict_mode": verdict_mode})

@@ -33,7 +33,7 @@ def title(mo):
       on a stratified 512-row sample of the round-0 subset, then approve the
       candidate policy.
 
-    Finishes with `artifacts/mode/systems/S0/system.json`.
+    Finishes with `system.json` in the generator-specific S0 directory.
     """)
     return
 
@@ -187,9 +187,9 @@ def splits(WORKSPACE, Path, mode_data, splits_control):
 
 
 @app.cell
-def paths(WORKSPACE):
+def paths(WORKSPACE, generator):
     mode_root = WORKSPACE / "artifacts/mode"
-    s0_dir = mode_root / "systems/S0"
+    s0_dir = generator.s0_dir(WORKSPACE)
     s0_dir.mkdir(parents=True, exist_ok=True)
     return mode_root, s0_dir
 
@@ -419,7 +419,7 @@ def assemble_system(
     s0_dir,
     state,
 ):
-    assemble_button = mo.ui.run_button(label="5 · Write artifacts/mode/systems/S0/system.json")
+    assemble_button = mo.ui.run_button(label="5 · Write system.json")
     mo.vstack([mo.md("## System S0"), assemble_button])
     if assemble_button.value:
         try:
@@ -449,7 +449,7 @@ def assemble_system(
 def upload(drive_control, fs, mo, s0_dir, mode_storage):
     _view = None
     if drive_control.value and (s0_dir / "system.json").exists():
-        mode_storage.finish_step(s0_dir, {"system": "S0"}, fs, "MoDE/systems/S0")
+        mode_storage.finish_step(s0_dir, {"system": "S0"}, fs, f"MoDE/systems/{s0_dir.name}")
         _view = mo.callout("S0 uploaded to Drive.", kind="success")
     _view
     return
