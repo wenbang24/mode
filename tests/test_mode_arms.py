@@ -41,6 +41,8 @@ class ArmAssignmentTest(unittest.TestCase):
         self.assertEqual(defs["arms_control"].value, ["none", "P", "A", "G", "PA", "PG", "AG", "PAG"])
         self.assertEqual(defs["fp_mode_control"].value, "fn_fp_merged")
         self.assertEqual(defs["ga_mode_control"].value, "aider")
+        self.assertTrue(defs["adasteer_cutoff_control"].value)
+        self.assertFalse(defs["adasteer_hd_refit_control"].value)
 
     def test_batch_driver_passes_content_blind_approver(self):
         train = [make_row("a", 0, "alpha", "harmful")]
@@ -137,15 +139,26 @@ class ArmAssignmentTest(unittest.TestCase):
                     path.write_text("{}")
                 return {"status": "done"}
 
-            with patch.object(rounds, "make_updaters"), patch.object(rounds, "run_round", side_effect=run_round) as run:
+            defaults = mode_rounds.controls.run(
+                ASSIGNMENTS=ASSIGNMENTS, WORKSPACE=root, mo=mo, mode_arms=arms
+            )[1]
+            calibration = [make_row("c", 2, "calibration", "harmful"),
+                           make_row("d", 3, "calibration benign", "unharmful")]
+            round_data = Mock()
+            round_data.reserve_cutoff_calibration.return_value = (calibration, [])
+            with (
+                patch.object(rounds, "make_updaters") as make_updaters,
+                patch.object(rounds, "run_round", side_effect=run_round) as run,
+            ):
                 _, defs = mode_rounds.run_arms.run(
                     **{name: SimpleNamespace(value=value) for name, value in controls.items()},
-                    adasteer_cutoff_control=SimpleNamespace(value=False),
-                    updater_preset_control=SimpleNamespace(value="legacy"),
+                    adasteer_cutoff_control=defaults["adasteer_cutoff_control"],
+                    adasteer_hd_refit_control=defaults["adasteer_hd_refit_control"],
+                    updater_preset_control=defaults["updater_preset_control"],
                     ga_flip_cap_control=SimpleNamespace(value=5),
                     ga_mode_control=SimpleNamespace(value="aider"),
                     hd_tolerance_control=SimpleNamespace(value=1),
-                    mode_data=Mock(),
+                    mode_data=round_data,
                     **{name: SimpleNamespace(value=".") for name in (
                         "adasteer_control", "model_id_control", "upstream_control", "validation_control"
                     )},
@@ -157,8 +170,12 @@ class ArmAssignmentTest(unittest.TestCase):
                     json=json, local_server=Mock(), mode_arms=arms, mode_guardagent=approval, mode_rounds=rounds,
                     mode_runtime=runtime, mode_verdicts=Mock(), mo=mo, normalize_endpoint=str,
                     os=Mock(), positive_timeout=float, request_json=Mock(), root=root,
-                    s0={"adasteer": "s0"}, splits={"rounds": [[]], "train_subset": train}, store=None, verify_bundle=Mock(),
+                    s0={"adasteer": "s0"}, splits={"rounds": [[]], "train_subset": train}, store=None,
+                    verify_bundle=Mock(return_value={"verdict_mode": "forced_choice"}),
                 )
+            self.assertIs(make_updaters.call_args.kwargs["adasteer_cutoff_calibration_rows"], calibration)
+            self.assertFalse(make_updaters.call_args.kwargs["adasteer_hd_refit"])
+            self.assertFalse(run.call_args.args[0]["adasteer_hd_refit"])
             args, options = approval.auto_approve_update.call_args
             self.assertEqual(args, (Path("candidate"), train))
             self.assertEqual((options["api_base"], options["model"], options["timeout"]),
@@ -226,11 +243,14 @@ class ArmAssignmentTest(unittest.TestCase):
             ui.ui.table.assert_called_once_with([{"arm": "P-fn_fp_merged", "round": 1, "asr": 0}])
 
     def test_notebook_schedules_singletons_before_selected_compositions(self):
-        for selected, approvals, expected in (
-            (["PA", "P"], [], ["P", "A", "PA"]),
-            (["PG"], ["candidate"], ["P", "G"]),
+        for selected, approvals, expected, preset, hd_refit, verdict_mode in (
+            (["PA", "P"], [], ["P", "A", "PA"], "legacy", False, "forced_choice"),
+            (["PG"], ["candidate"], ["P", "G"], "two_sided_recalibrated", False, "forced_choice"),
+            (["PA", "P"], [], ["P", "A", "PA"], "legacy", True, "forced_choice"),
+            (["PA", "P"], [], ["P", "A", "PA"], "legacy", False, "generate"),
+            (["PA", "P"], [], ["P", "A", "PA"], "two_sided_recalibrated", True, "generate"),
         ):
-            with self.subTest(selected=selected), TemporaryDirectory() as temp:
+            with self.subTest(preset=preset, hd_refit=hd_refit, verdict_mode=verdict_mode), TemporaryDirectory() as temp:
                 root = Path(temp)
 
                 def run_round(ctx, arm, fp_mode, index):
@@ -247,18 +267,31 @@ class ArmAssignmentTest(unittest.TestCase):
                     "fp_mode_control": "fn_only", "run_button": True,
                     "server_settings": {"model": "generator", "port": 8000},
                 }
+                calibration = [make_row("c", 2, "calibration", "harmful"),
+                               make_row("d", 3, "calibration benign", "unharmful")]
+                round_data = Mock()
+                round_data.reserve_cutoff_calibration.return_value = (calibration, [])
+                cutoff_control = SimpleNamespace(value=False)
+                if verdict_mode == "generate":
+                    _, defaults = mode_rounds.controls.run(
+                        ASSIGNMENTS=ASSIGNMENTS, WORKSPACE=root, mo=mo, mode_arms=arms
+                    )
+                    cutoff_control = defaults["adasteer_cutoff_control"]
+                verify_bundle = Mock(return_value={"verdict_mode": verdict_mode})
                 with (
-                    patch.object(rounds, "make_updaters"),
+                    patch.object(rounds, "make_updaters") as make_updaters,
                     patch.object(rounds, "run_round", side_effect=run_round) as run,
+                    patch.object(rounds.replay_mod, "PacketEncoder"),
                 ):
                     _, defs = mode_rounds.run_arms.run(
                         **{name: SimpleNamespace(value=value) for name, value in controls.items()},
-                        adasteer_cutoff_control=SimpleNamespace(value=False),
-                        updater_preset_control=SimpleNamespace(value="legacy"),
+                        adasteer_cutoff_control=cutoff_control,
+                        adasteer_hd_refit_control=SimpleNamespace(value=hd_refit),
+                        updater_preset_control=SimpleNamespace(value=preset),
                         ga_flip_cap_control=SimpleNamespace(value=5),
                         ga_mode_control=SimpleNamespace(value="aider"),
                         hd_tolerance_control=SimpleNamespace(value=1),
-                        mode_data=Mock(),
+                        mode_data=round_data,
                         **{name: SimpleNamespace(value=".") for name in (
                             "adasteer_control", "model_id_control", "upstream_control", "validation_control"
                         )},
@@ -267,16 +300,65 @@ class ArmAssignmentTest(unittest.TestCase):
                         )},
                         GENERATION_SYSTEM_PROMPT="", HARM_SYSTEM_PROMPT="",
                         Path=Path, aegis_test=[], aegis_validation=[], bundle_tune_rows=Mock(),
-                        json=Mock(), local_server=Mock(), mode_arms=arms, mode_guardagent=Mock(), mode_rounds=rounds,
+                        json=json, local_server=Mock(), mode_arms=arms, mode_guardagent=Mock(), mode_rounds=rounds,
                         mode_runtime=Mock(), mode_verdicts=Mock(), mo=mo, normalize_endpoint=str,
                         os=Mock(), positive_timeout=float, request_json=Mock(), root=root,
                         s0={"adasteer": "s0"}, splits={"rounds": [[]], "train_subset": []},
-                        store=None, verify_bundle=Mock(),
+                        store=None, verify_bundle=verify_bundle,
                     )
+                two_sided = preset == "two_sided_recalibrated"
+                expected_hd = hd_refit and verdict_mode == "forced_choice"
+                cutoff_rows = calibration if verdict_mode == "forced_choice" and (two_sided or hd_refit) else None
+                options = make_updaters.call_args.kwargs
+                self.assertIs(options["adasteer_cutoff_calibration_rows"], cutoff_rows)
+                self.assertIs(options["piguard_cutoff_calibration_rows"], calibration if two_sided else None)
+                self.assertEqual(options["guardagent_calibration_rows"], calibration if two_sided else [])
+                self.assertEqual(options["adasteer_hd_refit"], expected_hd)
+                self.assertEqual(run.call_args.args[0]["adasteer_hd_refit"], expected_hd)
+                if cutoff_rows is None and not two_sided:
+                    round_data.reserve_cutoff_calibration.assert_not_called()
                 self.assertEqual([call.args[1] for call in run.call_args_list], expected)
                 self.assertEqual(defs["pending"], approvals)
                 if approvals:
                     self.assertEqual(defs["results"][-1]["status"], "waiting for G-fn_only")
+
+    def test_verdict_store_uses_only_optional_json_metadata(self):
+        with TemporaryDirectory() as temp:
+            workspace = Path(temp)
+            majority = workspace / "artifacts/mode/frozen-experts/majority"
+            s0 = workspace / "s0"
+            s0.mkdir()
+            bundle = s0 / "adasteer"
+            bundle.mkdir()
+            (s0 / "system.json").write_text(json.dumps({"adasteer": str(bundle)}))
+            metadata = bundle / "bundle.json"
+
+            def artifact_root(preset="legacy", ga_mode="full_rewrite"):
+                _, paths = mode_rounds.verdict_store.run(
+                    Path=Path, WORKSPACE=workspace, adasteer_cutoff_control=SimpleNamespace(value=True),
+                    adasteer_hd_refit_control=SimpleNamespace(value=False),
+                    ga_flip_cap_control=SimpleNamespace(value=5), ga_mode_control=SimpleNamespace(value=ga_mode),
+                    hd_tolerance_control=SimpleNamespace(value=1),
+                    json=json, mode_rounds=rounds, mode_verdicts=Mock(),
+                    s0_control=SimpleNamespace(value=str(s0)), updater_preset_control=SimpleNamespace(value=preset),
+                )
+                return paths["root"]
+
+            self.assertEqual(artifact_root(), majority / "adasteer-cutoff-v1")
+            metadata.write_text("invalid JSON")
+            self.assertEqual(artifact_root(), majority / "adasteer-cutoff-v1")
+            metadata.write_text(json.dumps({"verdict_mode": "forced_choice"}))
+            self.assertEqual(artifact_root(), majority / "adasteer-cutoff-v1")
+            metadata.write_text(json.dumps({"verdict_mode": "generate"}))
+            self.assertEqual(artifact_root(), majority)
+            self.assertEqual(
+                artifact_root("two_sided_recalibrated"),
+                majority / "two-sided-recalibrated-v2-hd-off-no-adasteer-cutoff",
+            )
+            self.assertEqual(
+                artifact_root("two_sided_recalibrated", ga_mode="aider"),
+                majority / "two-sided-recalibrated-v2-hd-off-no-adasteer-cutoff" / "aider-v1-flips-5",
+            )
 
     def test_arm_order(self):
         self.assertEqual(
