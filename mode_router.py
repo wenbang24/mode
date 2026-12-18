@@ -451,13 +451,17 @@ def train_router_cell(
 
 
 @app.cell
-def upload(drive_control, fs, json, mo, mode_failures, router_dir, mode_storage, router_labels):
+def upload(
+    drive_control, fs, json, metadata, mo, mode_failures, mode_storage,
+    profile_path, router_dir, router_labels,
+):
     _view = None
     if drive_control.value and (router_dir / "done.json").exists():
         done = json.loads((router_dir / "done.json").read_text(encoding="utf-8"))
+        _provenance = router_labels.current_label_provenance(router_dir / "data", profile_path, metadata)
         if done.get("primary_vote") != mode_failures.PRIMARY_VOTE or done.get("label_recipe") != router_labels.LABEL_RECIPE:
             _view = mo.callout("Only a verified majority-vote run can be uploaded here.", kind="warn")
-        elif not router_labels.completed_label_dataset(router_dir, done):
+        elif _provenance is None or any(done.get(key) != value for key, value in _provenance.items()):
             _view = mo.callout("Train on the current labels before uploading results.", kind="warn")
         elif mode_storage.upload_tree(
             fs, router_dir, "MoDE/rq2/guardrail-mistakes-v1" + ("/stateful" if router_dir.name == "stateful" else ""),
