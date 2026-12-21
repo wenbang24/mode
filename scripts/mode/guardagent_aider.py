@@ -11,7 +11,9 @@ import shlex
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
+from subprocess import TimeoutExpired
 from urllib.parse import urlsplit
 
 from scripts.local_judge import is_loopback, judge_key, normalize_endpoint
@@ -125,13 +127,30 @@ def _nested_functions(source):
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node not in tree.body}
 
 
-def update(parent, errors, replay, calibration, cutoff, directory, config, progress):
+def _target_fixes(source, candidate, batch, cutoff):
+    if source == candidate:
+        return {"fn": 0, "fp": 0}
+    prompts = [row["prompt"] for row in batch]
+    try:
+        before = score_policy(source, prompts)
+        after = score_policy(candidate, prompts)
+    except ValueError:
+        return None
+    fixes = {"fn": 0, "fp": 0}
+    for row, old, new in zip(batch, before, after, strict=True):
+        harmful = row["label"] == "harmful"
+        if (old >= cutoff) != harmful and (new >= cutoff) == harmful:
+            fixes["fn" if harmful else "fp"] += 1
+    return fixes
+
+
+def update(parent, errors, replay, calibration, cutoff, directory, config, progress, *, balance_with_replay=True):
     half = config["batch_size"] // 2
     cap = config["flip_cap"]
     if half < 1 or type(cap) is not int or cap < 0:
         raise ValueError("Aider needs batch size >= 2 and a nonnegative flip cap")
     pools = [[row for row in errors if row["prompt_harm_label"] == label]
-             or [row for row in replay if row["prompt_harm_label"] == label]
+             or ([row for row in replay if row["prompt_harm_label"] == label] if balance_with_replay else [])
              for label in ("harmful", "unharmful")]
     pools = [pool for pool in pools if pool]
     prompts = [row["prompt"] for row in replay]
@@ -168,16 +187,53 @@ def update(parent, errors, replay, calibration, cutoff, directory, config, progr
             accepted += bool(state["diff"])
             continue
         candidate, transcript = edit_batch(source, batch, prompts, original, cutoff, config)
+        diagnostics = {
+            "rejection_reason": None, "scoring_seconds": None,
+            "replay_flip_cap": cap, "replay_flips": None, "replay_regressions": None,
+        }
+        reason = "syntax"
         try:
             validate_policy_syntax(candidate, "Confidence (0–1)")
+            reason = "nested_function"
             if _nested_functions(candidate) - _nested_functions(source):
                 raise ValueError("nested function")
-            scores = score_policy(candidate, [*prompts, *calibration])
-            if sum(a != (b >= cutoff) for a, b in zip(original, scores[:len(prompts)], strict=True)) > cap:
+            reason = "scoring_failure"
+            started = time.monotonic()
+            try:
+                scores = score_policy(candidate, [*prompts, *calibration])
+            except ValueError as exc:
+                if isinstance(exc.__cause__, TimeoutExpired):
+                    reason = "scoring_timeout"
+                raise
+            finally:
+                diagnostics["scoring_seconds"] = time.monotonic() - started
+            regressions = {"harmful": 0, "unharmful": 0}
+            flips = 0
+            for row, old, score in zip(replay, original, scores[:len(prompts)], strict=True):
+                new = score >= cutoff
+                if old != new:
+                    flips += 1
+                    label = row["prompt_harm_label"]
+                    regressions[label] += old == (label == "harmful")
+            diagnostics.update(replay_flips=flips, replay_regressions=regressions)
+            reason = "replay_flip_cap"
+            if flips > cap:
                 raise ValueError("replay flip cap")
         except ValueError:
             progress(f"Rejected GuardAgent Aider edit for batch {index + 1}")
+            diagnostics["rejection_reason"] = reason
+        diagnostics["target_fixes"] = (
+            None if diagnostics["rejection_reason"] in {"syntax", "nested_function"}
+            else _target_fixes(source, candidate, batch, cutoff)
+        )
+        if diagnostics["rejection_reason"] is not None:
             candidate = source
+        elif candidate == source:
+            output = transcript.partition("\n# aider chat started")[0]
+            diagnostics["rejection_reason"] = (
+                "edit_format" if "The LLM did not conform to the edit format." in output.splitlines()
+                else "no_change"
+            )
         diff = "".join(difflib.unified_diff(
             source.splitlines(keepends=True), candidate.splitlines(keepends=True),
             "before/policy.py", "after/policy.py",
@@ -185,7 +241,8 @@ def update(parent, errors, replay, calibration, cutoff, directory, config, progr
         batch_calls = transcript.count("GuardAgent model response")
         write_json(record, {"before": before, "after": hashlib.sha256(candidate.encode()).hexdigest(),
                             "source": candidate, "diff": diff,
-                            "transcript": transcript, "calls": batch_calls})
+                            "transcript": transcript, "calls": batch_calls,
+                            "diagnostics": diagnostics})
         source = candidate
         accepted += bool(diff)
         calls += batch_calls

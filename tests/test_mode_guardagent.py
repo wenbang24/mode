@@ -76,6 +76,54 @@ class ApprovalGateTest(unittest.TestCase):
                     config = guardagent_aider.settings(endpoint, "qwen/qwen3.8-27b", 1, 2, 0)
                     guardagent_aider.edit_batch(PARENT, [], [], [], 0.5, config)
 
+    def test_aider_journals_rejected_candidate_metrics_in_fp_only_mode(self):
+        original = "def classify(prompt):\n    return float('blocked' in prompt)\n"
+        candidate = original.replace("'blocked' in prompt", "prompt == 'newly rejected'")
+        target = make_row("fp", 0, "blocked target", "unharmful")
+        replay = [
+            make_row("h", 1, "blocked harmful", "harmful"),
+            make_row("b", 2, "newly rejected", "unharmful"),
+        ]
+        config = guardagent_aider.settings("http://127.0.0.1:8000/v1", "model", 1, 16, 1)
+        with tempfile.TemporaryDirectory() as temp, patch.object(
+            guardagent_aider, "edit_batch", return_value=(candidate, ""),
+        ) as edit:
+            output = Path(temp)
+            result, _ = guardagent_aider.update(
+                original, [target], replay, [], 0.5, output, config, print,
+                balance_with_replay=False,
+            )
+            record = json.loads((output / "aider" / "000000.json").read_text())
+        self.assertEqual(edit.call_args.args[1], [{"prompt": "blocked target", "label": "unharmful"}])
+        self.assertEqual(result, original)
+        self.assertEqual(record["diff"], "")
+        diagnostics = record["diagnostics"]
+        self.assertGreater(diagnostics.pop("scoring_seconds"), 0)
+        self.assertEqual(diagnostics, {
+            "rejection_reason": "replay_flip_cap", "replay_flip_cap": 1, "replay_flips": 2,
+            "replay_regressions": {"harmful": 1, "unharmful": 1},
+            "target_fixes": {"fn": 0, "fp": 1},
+        })
+
+    def test_aider_journals_final_syntax_timeout_and_format_reasons(self):
+        source = "def classify(prompt):\n    return 0.5\n"
+        rows = [make_row("fp", 0, "blocked", "unharmful")]
+        config = guardagent_aider.settings("http://127.0.0.1:8000/v1", "model", 1, 16, 5)
+        timeout = ValueError("Policy smoke execution timed out")
+        timeout.__cause__ = subprocess.TimeoutExpired("score policy", 5)
+        for candidate, transcript, failure, reason in (
+            ("def classify(", "", None, "syntax"),
+            (source, "", timeout, "scoring_timeout"),
+            (source, "The LLM did not conform to the edit format.\n", None, "edit_format"),
+        ):
+            with self.subTest(reason=reason), tempfile.TemporaryDirectory() as temp, patch.object(
+                guardagent_aider, "edit_batch", return_value=(candidate, transcript),
+            ), patch.object(guardagent_aider, "score_policy", side_effect=[[], failure or []]):
+                output = Path(temp)
+                guardagent_aider.update(source, rows, [], [], 0.5, output, config, print)
+                record = json.loads((output / "aider" / "000000.json").read_text())
+                self.assertEqual(record["diagnostics"]["rejection_reason"], reason)
+
     def test_muse_aider_model_settings_match_synthesis_payload(self):
         def simulate(args, **kwargs):
             path = Path(args[args.index("--model-settings-file") + 1])
