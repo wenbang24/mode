@@ -485,6 +485,15 @@ class LogitsToKeepTest(unittest.TestCase):
 
 
 class VerdictCutoffTest(unittest.TestCase):
+    def test_archived_forced_choice_batch_size_loads_without_changing_the_contract(self):
+        generation = {"system_prompt": adasteer_bundle.VERDICT_SYSTEM_PROMPT,
+                      "do_sample": False, "max_new_tokens": 0, "batch_size": 4}
+        adasteer_bundle._verify_verdict_generation(generation, "forced_choice")
+        with self.assertRaisesRegex(ValueError, "invalid generation contract"):
+            adasteer_bundle._verify_verdict_generation({**generation, "do_sample": True}, "forced_choice")
+        with self.assertRaisesRegex(ValueError, "invalid generation contract"):
+            adasteer_bundle._verify_verdict_generation({**generation, "batch_size": 8}, "forced_choice")
+
     def test_update_recalibrates_on_reserved_rows_with_new_laws(self):
         harmful = make_row("t1", 1, "harmful tuning prompt", "harmful")
         benign = make_row("t2", 2, "benign tuning prompt", "unharmful")

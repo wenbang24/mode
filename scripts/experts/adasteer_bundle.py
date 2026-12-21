@@ -2487,6 +2487,19 @@ def add_verdict_cutoff(
     return output_dir
 
 
+def _verify_verdict_generation(generation: dict[str, Any], mode: str) -> None:
+    batch_size = generation.get("batch_size")
+    # Archived S0 forced-choice bundles recorded batch size 4.
+    supported_sizes = {4, GENERATION_BATCH_SIZE} if mode == "forced_choice" else {GENERATION_BATCH_SIZE}
+    if type(batch_size) is not int or batch_size not in supported_sizes or generation != {
+        "system_prompt": VERDICT_SYSTEM_PROMPT,
+        "do_sample": False,
+        "max_new_tokens": VERDICT_MAX_NEW_TOKENS if mode == "generate" else 0,
+        "batch_size": batch_size,
+    }:
+        raise ValueError("verdict bundle has an invalid generation contract")
+
+
 def _verify_verdict_bundle(path: Path, metadata: dict[str, Any]) -> dict[str, Any]:
     """Verify a schema-v7 verdict bundle: identical structure to v6 except a
     verdict contract replaces the judge, and train rows are self-consistent
@@ -2662,14 +2675,7 @@ def _verify_verdict_bundle(path: Path, metadata: dict[str, Any]) -> dict[str, An
     mode = metadata.get("verdict_mode")
     if mode not in VERDICT_MODES:
         raise ValueError("verdict bundle has no valid verdict_mode")
-    generation = metadata.get("generation", {})
-    if generation != {
-        "system_prompt": VERDICT_SYSTEM_PROMPT,
-        "do_sample": False,
-        "max_new_tokens": VERDICT_MAX_NEW_TOKENS if mode == "generate" else 0,
-        "batch_size": GENERATION_BATCH_SIZE,
-    }:
-        raise ValueError("verdict bundle has an invalid generation contract")
+    _verify_verdict_generation(metadata.get("generation", {}), mode)
     verdict = metadata.get("verdict", {})
     if (
         verdict.get("mode") != mode
