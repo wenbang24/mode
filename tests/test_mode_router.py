@@ -121,7 +121,7 @@ class RepairLabelsTest(unittest.TestCase):
             self.assertNotEqual(muse_provenance["profile_sha256"], provenance["profile_sha256"])
 
     def test_pooled_update_change_invalidates_router_labels_and_checkpoint(self):
-        for case in ("unchanged", "same_policy_new_path", "other_profile", "changed_cutoff"):
+        for case in ("unchanged", "same_policy_new_path", "other_profile", "changed_cutoff", "generate"):
             with self.subTest(case=case), tempfile.TemporaryDirectory() as temporary:
                 self.check_pooled_update_provenance(case, Path(temporary))
 
@@ -155,25 +155,37 @@ class RepairLabelsTest(unittest.TestCase):
             return {"system": spec, "system_path": verdicts.write_system(system_path, spec)}
 
         steps = Mock()
-        spec = original if case == "unchanged" else {**original, "guardagent": str(root / "new")}
+        spec = original if case in ("unchanged", "generate") else {**original, "guardagent": str(root / "new")}
         steps.updates_step.side_effect = lambda *_args, **_kwargs: update(spec)
+        splits = {"validation": [], "train_subset": []}
+        tune_rows, calibration = self.rows[:2], self.rows[2:4]
+        reserve = Mock(return_value=(calibration, []))
         notebook.update_guardrails.run(
-            Path=Path, bundle_tune_rows=Mock(), ga_batch_control=SimpleNamespace(value=16), json=json,
-            generator=generator, metadata=meta, mo=mo, mode_guardagent=Mock(),
+            Path=Path, bundle_tune_rows=Mock(return_value=tune_rows),
+            ga_batch_control=SimpleNamespace(value=16), json=json,
+            generator=generator, metadata=meta, mo=mo, mode_data=SimpleNamespace(reserve_cutoff_calibration=reserve),
+            mode_guardagent=Mock(),
             mode_rounds=steps, mode_verdicts=verdicts, model_id="model", official_root=root,
             positive_timeout=float, profile_path=profile, root=root, router_dir=root,
             router_labels=router_labels, rows_by_id=self.by_id, s0=original,
-            shared=shared, splits={"validation": [], "train_subset": []},
+            shared=shared, splits=splits,
             timeout_control=SimpleNamespace(value=1), update_button=SimpleNamespace(value=True),
             upstream_control=SimpleNamespace(value=root), validation_control=SimpleNamespace(value=root),
-            verify_bundle=Mock(),
+            verify_bundle=Mock(return_value={"verdict_mode": "generate" if case == "generate" else "forced_choice"}),
         )
         self.assertEqual(steps.make_updaters.call_args.kwargs["ga_model"], generator.MODEL)
+        cutoff_rows = steps.make_updaters.call_args.kwargs["adasteer_cutoff_calibration_rows"]
+        if case == "generate":
+            self.assertIsNone(cutoff_rows)
+            reserve.assert_not_called()
+        else:
+            self.assertIs(cutoff_rows, calibration)
+            reserve.assert_called_once_with(splits, tune_rows)
         self.assertEqual((data / "provenance.json").exists(), case != "changed_cutoff")
         self.assertEqual((root / "done.json").exists(), case != "changed_cutoff")
         self.assertEqual(
             router_labels.current_label_provenance(data, profile, meta),
-            provenance if case in ("unchanged", "same_policy_new_path") else None,
+            provenance if case in ("unchanged", "same_policy_new_path", "generate") else None,
         )
 
     def test_missing_baseline_verdict_excludes_only_that_prompt(self):

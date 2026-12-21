@@ -303,7 +303,7 @@ def update_controls(mo):
 @app.cell
 def update_guardrails(
     Path, bundle_tune_rows, ga_batch_control, generator, json, metadata, mo,
-    mode_guardagent, mode_rounds, mode_verdicts, model_id, official_root,
+    mode_data, mode_guardagent, mode_rounds, mode_verdicts, model_id, official_root,
     positive_timeout, profile_path, root, router_dir, router_labels, rows_by_id, s0,
     shared, splits, timeout_control, update_button,
     upstream_control, validation_control, verify_bundle,
@@ -315,14 +315,17 @@ def update_guardrails(
         _api_base = generator.API_BASE
         _model = generator.MODEL
         _timeout = positive_timeout(timeout_control.value)
-        _tune_rows = bundle_tune_rows(
-            verify_bundle(s0["adasteer"]), Path(validation_control.value).expanduser()
-        )
+        _adasteer = verify_bundle(s0["adasteer"])
+        _tune_rows = bundle_tune_rows(_adasteer, Path(validation_control.value).expanduser())
+        _calibration = None
+        if _adasteer.get("verdict_mode") == "forced_choice":
+            _calibration, _ = mode_data.reserve_cutoff_calibration(splits, _tune_rows)
         _updaters = mode_rounds.make_updaters(
             upstream_dir=Path(upstream_control.value).expanduser(),
             official_root=official_root, valid_rows=splits["validation"], tune_rows=_tune_rows,
             ga_api_base=_api_base, ga_model=_model, ga_timeout=_timeout,
             ga_batch_size=int(ga_batch_control.value), adasteer_model_id=model_id, progress=print,
+            adasteer_cutoff_calibration_rows=_calibration,
             guardagent_calibration_rows=splits["train_subset"],
         )
         def _approve(candidate):
