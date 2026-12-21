@@ -59,7 +59,7 @@ from scripts.mode.verdicts import (
     verdict_map,
     write_system,
 )
-from scripts.training_cases import normalize_prompt
+from scripts.training_cases import normalize_prompt, prompt_label_sha256
 from scripts.mode.storage import read_jsonl, write_json
 
 VERDICTS_FILE = "verdicts.jsonl"
@@ -697,6 +697,9 @@ def updates_step(
             }
             if "verified_fp_rows" in plan:
                 settings["verified_fp_rows"] = sorted(replay_mod.norm_key(row) for row in plan["verified_fp_rows"])
+            cutoff_sha256 = getattr(updaters[kind], "cutoff_calibration_sha256", None)
+            if cutoff_sha256 is not None:
+                settings["adasteer_cutoff_calibration"] = cutoff_sha256
         guardagent_config = getattr(updaters[kind], "aider_cache_settings", None)
         if guardagent_config is not None:
             settings["guardagent_aider"] = guardagent_config(plan)
@@ -912,6 +915,9 @@ def make_updaters(
             **kwargs,
         )
         return {"artifact": "bundle", "llm_calls": 0}
+
+    if adasteer_cutoff_calibration_rows is not None:
+        _adasteer.cutoff_calibration_sha256 = prompt_label_sha256(adasteer_cutoff_calibration_rows)
 
     calibration_prompts = [row["prompt"] for row in guardagent_calibration_rows or ()]
 
