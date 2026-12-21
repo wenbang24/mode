@@ -2623,7 +2623,7 @@ def _verify_verdict_bundle(path: Path, metadata: dict[str, Any]) -> dict[str, An
         direct = validation.get("direct_margin_fit", {})
         if (direct.get("optimizer") != "coordinate_pattern_search"
                 or direct.get("tune_rows") != datasets["validation"]["rows"]
-                or direct.get("selected") not in {"parent", "candidate"}
+                or direct.get("selected") not in {"parent", "joint", "candidate"}
                 or not all(isinstance(direct.get(key), (int, float)) and math.isfinite(direct[key])
                            for key in ("cutoff", "parent_objective", "candidate_objective"))):
             raise ValueError("bundle has invalid direct margin-fit validation")
@@ -2881,7 +2881,7 @@ def _alternate_update_cutoff(initial, fit, refit, iterations):
         cutoff = proposed
 
 
-def _direct_margin_fit(runtime, rows, positions, tune, tune_positions, laws, cutoff, progress):
+def _direct_margin_fit(runtime, rows, positions, tune, tune_positions, laws, cutoff, progress, *, joint=None):
     """Class-balanced logistic objective with a parent-centered pattern search."""
     if any({row["prompt_harm_label"] for row in data} != {"harmful", "unharmful"} for data in (rows, tune)):
         raise ValueError("direct margin fitting requires both classes in training and tuning")
@@ -2920,6 +2920,11 @@ def _direct_margin_fit(runtime, rows, positions, tune, tune_positions, laws, cut
 
     delta = np.zeros(4)
     loss = parent_loss = objective(delta)
+    if joint is not None:
+        joint_delta = (np.array([joint[k][p] for k in order for p in ("slope", "intercept")]) - center) / scale
+        joint_loss = objective(joint_delta)
+        if joint_loss <= loss:
+            delta, loss = joint_delta, joint_loss
     step = 1.0
     for _ in range(8):
         options = [delta + sign * step * axis for axis in np.eye(4) for sign in (-1, 1)]
@@ -2931,13 +2936,16 @@ def _direct_margin_fit(runtime, rows, positions, tune, tune_positions, laws, cut
     fitted = candidate(delta)
     parent_validation = metrics(tune, tune_positions, laws)
     fit_validation = metrics(tune, tune_positions, fitted)
-    use_fit = (fit_validation["balanced_accuracy"], -fit_validation["logistic_loss"]) > (
-        parent_validation["balanced_accuracy"], -parent_validation["logistic_loss"])
-    progress(f"Direct AdaSteer margin fit: {'candidate' if use_fit else 'parent'} selected on tune rows")
-    return fitted, fitted if use_fit else laws, {
+    choices = {"parent": (laws, parent_validation), "candidate": (fitted, fit_validation)}
+    if joint is not None:
+        choices = {"joint": (joint, metrics(tune, tune_positions, joint)), **choices}
+    selected = max(choices, key=lambda k: (choices[k][1]["balanced_accuracy"], -choices[k][1]["logistic_loss"]))
+    progress(f"Direct AdaSteer margin fit: {selected} selected on tune rows")
+    return fitted, choices[selected][0], {
         "optimizer": "coordinate_pattern_search", "cutoff": cutoff, "train_rows": len(rows),
         "tune_rows": len(tune), "parent_objective": parent_loss, "candidate_objective": loss,
-        "parent": parent_validation, "candidate": fit_validation, "selected": "candidate" if use_fit else "parent",
+        "parent": parent_validation, "candidate": fit_validation, "selected": selected,
+        **({"joint": choices["joint"][1]} if joint is not None else {}),
     }
 
 
@@ -2996,8 +3004,8 @@ def update_bundle(
     mode = metadata.get("verdict_mode")
     if mode not in VERDICT_MODES:
         raise ValueError("update_bundle requires a verdict-mode bundle")
-    if direct_margin_fit and (mode != "forced_choice" or joint_fp_search):
-        raise ValueError("direct margin fitting requires forced choice and replaces joint FP search")
+    if direct_margin_fit and mode != "forced_choice":
+        raise ValueError("direct margin fitting requires forced choice")
     if alternate_cutoff and cutoff_calibration_rows is None:
         raise ValueError("alternating the AdaSteer cutoff requires a separate calibration split")
     fn_rows = validate_update_rows(fn_rows) if fn_rows else []
@@ -3107,13 +3115,16 @@ def update_bundle(
             pass_cache = work_dir / f"evaluations-cutoff-{attempt}-{search_cutoff.hex()}.jsonl" if alternate_cutoff else cache_path
             if alternate_cutoff:
                 runtime.verdict_cutoff = search_cutoff
-            if direct_margin_fit:
+            def fit_direct(joint=None):
                 training = _unique_update_rows([*fn_rows, *fp_rows, *training_replay])
-                fit, tuned, direct_validation = _direct_margin_fit(
+                return _direct_margin_fit(
                     runtime, training, _position_records(runtime, training, position_cache, fingerprint, progress),
                     tune_rows, _position_records(runtime, tune_rows, position_cache, fingerprint, progress),
-                    metadata["coefficient_laws"], search_cutoff, progress,
+                    metadata["coefficient_laws"], search_cutoff, progress, joint=joint,
                 )
+
+            if direct_margin_fit and not joint_fp_search:
+                fit, tuned, direct_validation = fit_direct()
                 return fit, tuned, {"direct_margin_fit": direct_validation}, [], [], [], []
             new_rd_records: list[dict[str, Any]] = []
             unfixable_rd: list[int] = []
@@ -3190,11 +3201,11 @@ def update_bundle(
                 fingerprint,
                 progress,
             )
-            return (
-                {"rd": fitted_rd, "hd": fitted_hd}, {"rd": tuned_rd, "hd": tuned_hd},
-                {"rd_grid": rd_grid, "hd_grid": hd_grid, "selected_rd": selected_rd, "selected_hd": selected_hd},
-                new_rd_records, new_hd_records, unfixable_rd, unfixable_hd,
-            )
+            fit, tuned = {"rd": fitted_rd, "hd": fitted_hd}, {"rd": tuned_rd, "hd": tuned_hd}
+            validation = {"rd_grid": rd_grid, "hd_grid": hd_grid, "selected_rd": selected_rd, "selected_hd": selected_hd}
+            if direct_margin_fit:
+                fit, tuned, validation["direct_margin_fit"] = fit_direct(joint=tuned)
+            return fit, tuned, validation, new_rd_records, new_hd_records, unfixable_rd, unfixable_hd
 
         def refit(result):
             margins = _score_verdict_margins(runtime, calibration_rows, result[1], "calibration", progress)
