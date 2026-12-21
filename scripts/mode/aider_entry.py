@@ -19,7 +19,7 @@ def check(smoke_path, replay_path):
     except (OSError, ValueError):
         print("Policy failed smoke or returned invalid scores.")
         return 1
-    if sum(a != b for a, b in zip(original, predictions, strict=True)) > cap:
+    if cap is not None and sum(a != b for a, b in zip(original, predictions, strict=True)) > cap:
         print("Policy exceeded the replay verdict flip cap.")
         return 1
     print("Policy checks passed.")

@@ -25,6 +25,16 @@ def _validate_cutoff(value: Any) -> float:
     return float(value)
 
 
+def _fit_policy_cutoff(scores, rows, *, bounded):
+    from scripts.experts.adasteer_bundle import _fit_verdict_cutoff
+
+    harmful, benign = [], []
+    for score, row in zip(scores, rows, strict=True):
+        (harmful if row["prompt_harm_label"] == "harmful" else benign).append(score)
+    fitted = _fit_verdict_cutoff(harmful, benign)
+    return _validate_cutoff(min(1.0, fitted) if bounded else fitted)
+
+
 def policy_cutoff(directory: Path) -> float:
     provenance = Path(directory) / "provenance.json"
     if not provenance.exists():
@@ -153,7 +163,6 @@ def auto_approve_update(
     cutoff_split: str = "round0_train",
 ) -> Path:
     """Fit and approve without judging policy content, repairing only validation failures."""
-    from scripts.experts.adasteer_bundle import _fit_verdict_cutoff
     from scripts.policy_smoke import score_policy
     from scripts.unified_policy import validate_or_repair_policy, validate_policy_syntax
     from scripts.training_cases import prompt_label_sha256
@@ -178,15 +187,25 @@ def auto_approve_update(
     def fit(source):
         nonlocal cutoff
         scores = score_policy(source, [row["prompt"] for row in train_rows])
-        harmful = [score for score, label in zip(scores, labels) if label == "harmful"]
-        benign = [score for score, label in zip(scores, labels) if label == "unharmful"]
-        fitted = _fit_verdict_cutoff(harmful, benign)
-        cutoff = _validate_cutoff(min(1.0, fitted) if cutoff_split == "calibration" else fitted)
+        cutoff = _fit_policy_cutoff(
+            scores, train_rows, bounded=cutoff_split == "calibration" or "accepted_cutoff" in provenance,
+        )
 
     if provenance.get("strategy") in {"Aider policy edits", "Additive rule patches"}:
         source, repairs = original.decode("utf-8"), 0
         validate_policy_syntax(source, "Confidence (0–1)")
-        fit(source)
+        if "accepted_cutoff" in provenance:
+            if provenance.get("acceptance_calibration_sha256") != prompt_label_sha256(train_rows):
+                raise ValueError("GuardAgent acceptance and approval calibration rows differ")
+            cutoff = _validate_cutoff(provenance["accepted_cutoff"])
+            if provenance["aider_edits_accepted"]:
+                fit(source)
+                if cutoff != provenance["accepted_cutoff"]:
+                    raise ValueError("GuardAgent acceptance cutoff differs from approval cutoff")
+            elif cutoff != parent_approval["cutoff"]:
+                raise ValueError("Unchanged GuardAgent policy must retain the parent cutoff")
+        else:
+            fit(source)
     else:
         source, repairs = validate_or_repair_policy(
             original.decode("utf-8"), "Confidence (0–1)", api_base, model, timeout,
@@ -200,6 +219,8 @@ def auto_approve_update(
         write_candidate(directory, source, provenance)
     sha = source_sha256(source)
     fit_record = {"split": cutoff_split, "rows": len(train_rows), "objective": "balanced_accuracy"}
+    if "accepted_cutoff" in provenance and not provenance["aider_edits_accepted"]:
+        fit_record = {"split": "parent", "rows": 0, "objective": "unchanged_policy"}
     if cutoff_split != "round0_train":
         fit_record["prompt_label_sha256"] = prompt_label_sha256(train_rows)
     write_json(provenance_path, {**provenance, "sha256": sha, "cutoff": cutoff, "cutoff_fit": fit_record})
@@ -259,6 +280,10 @@ def build_guardagent_update(
     error_rows: list[dict[str, Any]] | None = None,
     calibration_prompts: Iterable[str] = (),
     replay_flip_cap: int = 5,
+    reasoning_effort: str | None = None,
+    new_replay_misses: int | None = None,
+    calibration_rows: Iterable[dict[str, Any]] = (),
+    fp_neighbors: dict | None = None,
 ) -> tuple[Path, int]:
     """Iterative policy update starting from the approved parent source.
 
@@ -275,11 +300,21 @@ def build_guardagent_update(
         from scripts.mode import guardagent_aider
 
         strategy = "Aider policy edits"
-        config = guardagent_aider.settings(api_base, model, timeout, batch_size, replay_flip_cap)
+        calibration_rows = tuple(calibration_rows)
+        config = guardagent_aider.settings(
+            api_base, model, timeout, batch_size, replay_flip_cap,
+            reasoning_effort=reasoning_effort, new_replay_misses=new_replay_misses,
+            fp_neighbors=fp_neighbors is not None,
+        )
         source, stats = guardagent_aider.update(
             parent_source, train_rows if error_rows is None else error_rows, list(replay_rows),
             tuple(calibration_prompts), policy_cutoff(parent_policy_dir), directory, config, progress,
+            calibration_rows=calibration_rows, neighbors=fp_neighbors,
         )
+        if new_replay_misses is not None:
+            from scripts.training_cases import prompt_label_sha256
+
+            stats["acceptance_calibration_sha256"] = prompt_label_sha256(calibration_rows)
         stats["aider_settings"] = config
     elif mode == "full_rewrite":
         strategy = "Iterative policy update"

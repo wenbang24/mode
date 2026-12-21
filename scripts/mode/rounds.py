@@ -583,6 +583,7 @@ def plan_updates(
     fp_variants: Callable[[dict[str, int]], list[dict[str, Any]]] | None = None,
     packet_neighbors: int = 0,
     packet_encoder: Callable | None = None,
+    guardagent_fp_neighbors: bool = False,
 ) -> dict[str, dict[str, Any]]:
     """Replay then merged update sets per guardrail."""
     if no_update:
@@ -597,10 +598,11 @@ def plan_updates(
         fp_mode,
     )
     banned = set(banned)
+    if packet_neighbors or guardagent_fp_neighbors:
+        pool = list(pool)
     if packet_neighbors:
         if packet_neighbors < 0 or packet_encoder is None:
             raise ValueError("two-sided replay requires a positive K and an encoder")
-        pool = list(pool)
         earlier_fp = set(earlier_fp)
     real_counts = {}
     for kind, plan in base.items():
@@ -649,6 +651,17 @@ def plan_updates(
             [*plan["fn_rows"], *plan["fp_rows"], *plan["replay_rows"]]
         )
         _, plan["real_fp"] = real_counts[kind]
+    if guardagent_fp_neighbors and base["guardagent"]["fp_rows"]:
+        from scripts.mode.guardagent_aider import nearest_caught_attacks
+
+        train_pool = [row for row in pool if replay_mod.norm_key(row) not in banned]
+        guardagent_verdicts = verdicts_by_guardrail.get("guardagent", {})
+        base["guardagent"]["fp_neighbors"] = nearest_caught_attacks(
+            base["guardagent"]["fp_rows"],
+            [row["prompt"] for row in train_pool],
+            [row["prompt"] for row in train_pool
+             if row["prompt_harm_label"] == HARMFUL and guardagent_verdicts.get(replay_mod.norm_key(row)) == HARMFUL],
+        )
     return base
 
 
@@ -700,6 +713,7 @@ def updates_step(
             cutoff_sha256 = getattr(updaters[kind], "cutoff_calibration_sha256", None)
             if cutoff_sha256 is not None:
                 settings["adasteer_cutoff_calibration"] = cutoff_sha256
+            settings.update(getattr(updaters[kind], "experiment_settings", {}))
         guardagent_config = getattr(updaters[kind], "aider_cache_settings", None)
         if guardagent_config is not None:
             settings["guardagent_aider"] = guardagent_config(plan)
@@ -852,11 +866,17 @@ def make_updaters(
     hf_token: str | None = None,
     adasteer_cutoff_calibration_rows: list[dict[str, Any]] | None = None,
     adasteer_hd_refit: bool = False,
+    adasteer_alternate_cutoff: bool = False,
+    adasteer_joint_fp_search: bool = False,
+    adasteer_direct_margin_fit: bool = False,
     piguard_cutoff_calibration_rows: list[dict[str, Any]] | None = None,
     piguard_l2_sp: float = 0.0,
     guardagent_mode: str = "aider",
     guardagent_replay_flip_cap: int = 5,
     guardagent_calibration_rows: list[dict[str, Any]] | None = None,
+    guardagent_reasoning_effort: str | None = None,
+    guardagent_new_replay_misses: int | None = None,
+    guardagent_fp_neighbors: bool = False,
     progress: Callable[[str], None] = print,
 ) -> dict[str, Callable]:
     """Kind-specific update callables for updates_step."""
@@ -865,6 +885,24 @@ def make_updaters(
     from scripts.mode.guardagent import build_guardagent_update
     from scripts.mode.guardagent_aider import settings as aider_settings
     from scripts.mode.piguard import update_piguard
+
+    ada_experiments = {
+        key: True for key, enabled in (
+            ("alternate_cutoff", adasteer_alternate_cutoff),
+            ("joint_fp_search", adasteer_joint_fp_search),
+            ("direct_margin_fit", adasteer_direct_margin_fit),
+        ) if enabled
+    }
+    if guardagent_mode != "aider" and (
+        guardagent_reasoning_effort is not None or guardagent_new_replay_misses is not None or guardagent_fp_neighbors
+    ):
+        raise ValueError("GuardAgent effort, labeled acceptance and FP neighbors require Aider")
+    ga_experiments = {
+        key: value for key, value in (
+            ("reasoning_effort", guardagent_reasoning_effort),
+            ("new_replay_misses", guardagent_new_replay_misses),
+        ) if value is not None
+    }
 
     def _piguard(parent_dir: Path, plan: dict[str, Any], staging: Path):
         runtime_mod.release_models()
@@ -902,6 +940,8 @@ def make_updaters(
             kwargs["cutoff_calibration_rows"] = adasteer_cutoff_calibration_rows
         if adasteer_hd_refit:
             kwargs["hd_refit_rows"] = plan.get("verified_fp_rows", [])
+        if adasteer_direct_margin_fit:
+            kwargs["replay_rows"] = plan["replay_rows"]
         update_bundle(
             official_root,
             parent_dir,
@@ -912,16 +952,23 @@ def make_updaters(
             benign_replay_rows=benign_replay,
             work_dir=staging / "work",
             progress=progress,
+            **ada_experiments,
             **kwargs,
         )
         return {"artifact": "bundle", "llm_calls": 0}
 
     if adasteer_cutoff_calibration_rows is not None:
         _adasteer.cutoff_calibration_sha256 = prompt_label_sha256(adasteer_cutoff_calibration_rows)
+    _adasteer.experiment_settings = ada_experiments
 
     calibration_prompts = [row["prompt"] for row in guardagent_calibration_rows or ()]
 
     def _guardagent(parent_dir: Path, plan: dict[str, Any], staging: Path):
+        kwargs = dict(ga_experiments)
+        if guardagent_fp_neighbors:
+            kwargs["fp_neighbors"] = plan["fp_neighbors"] if plan["fp_rows"] else {}
+        if guardagent_new_replay_misses is not None:
+            kwargs["calibration_rows"] = guardagent_calibration_rows or ()
         _directory, calls = build_guardagent_update(
             parent_dir,
             plan["train_rows"],
@@ -936,18 +983,25 @@ def make_updaters(
             calibration_prompts=calibration_prompts,
             replay_flip_cap=guardagent_replay_flip_cap,
             progress=progress,
+            **kwargs,
         )
         return {"artifact": ".", "llm_calls": calls}
 
     if guardagent_mode == "aider":
         def _aider_cache_settings(plan):
             return {
-                **aider_settings(ga_api_base, ga_model, ga_timeout, ga_batch_size, guardagent_replay_flip_cap),
+                **aider_settings(
+                    ga_api_base, ga_model, ga_timeout, ga_batch_size, guardagent_replay_flip_cap,
+                    fp_neighbors=guardagent_fp_neighbors, **ga_experiments,
+                ),
                 "inputs": {
                     role: [(row["prompt"], row["prompt_harm_label"]) for row in plan[role]]
                     for role in ("fn_rows", "fp_rows", "replay_rows")
                 },
                 "calibration_prompts": calibration_prompts,
+                **({"calibration_sha256": prompt_label_sha256(guardagent_calibration_rows or ())}
+                   if guardagent_new_replay_misses is not None else {}),
+                **({"fp_neighbors_by_target": plan.get("fp_neighbors", {})} if guardagent_fp_neighbors else {}),
             }
 
         _guardagent.aider_cache_settings = _aider_cache_settings
@@ -1121,6 +1175,7 @@ def run_round(ctx: dict[str, Any], arm: str, fp_mode: str, round_index: int) -> 
         fp_variants=fp_variants,
         packet_neighbors=ctx.get("packet_neighbors", 0),
         packet_encoder=ctx.get("packet_encoder"),
+        guardagent_fp_neighbors=ctx.get("guardagent_fp_neighbors", False),
     )
     if ctx.get("adasteer_hd_refit"):
         adasteer_blocks = {normalize_prompt(entry["row"]["prompt"]) for entry in failures["fp"]

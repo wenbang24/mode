@@ -50,6 +50,11 @@ class ArmAssignmentTest(unittest.TestCase):
         self.assertEqual(defs["ga_mode_control"].value, "aider")
         self.assertTrue(defs["adasteer_cutoff_control"].value)
         self.assertFalse(defs["adasteer_hd_refit_control"].value)
+        self.assertEqual(defs["ada_experiment_control"].value, [])
+        self.assertFalse(defs["ga_accept_control"].value)
+        self.assertFalse(defs["ga_neighbors_control"].value)
+        self.assertEqual(defs["ga_effort_control"].value, "default")
+        self.assertEqual(defs["ga_update_timeout_control"].value, 0)
 
     def test_batch_driver_passes_content_blind_approver(self):
         train = [make_row("a", 0, "alpha", "harmful")]
@@ -159,6 +164,12 @@ class ArmAssignmentTest(unittest.TestCase):
             ):
                 _, defs = mode_rounds.run_arms.run(
                     **{name: SimpleNamespace(value=value) for name, value in controls.items()},
+                    ada_experiment_control=SimpleNamespace(value=["a1", "a2"]),
+                    ga_accept_control=SimpleNamespace(value=True),
+                    ga_effort_control=SimpleNamespace(value="high"),
+                    ga_miss_limit_control=SimpleNamespace(value=2),
+                    ga_neighbors_control=SimpleNamespace(value=True),
+                    ga_update_timeout_control=SimpleNamespace(value=600),
                     adasteer_cutoff_control=defaults["adasteer_cutoff_control"],
                     adasteer_hd_refit_control=defaults["adasteer_hd_refit_control"],
                     updater_preset_control=defaults["updater_preset_control"],
@@ -184,11 +195,18 @@ class ArmAssignmentTest(unittest.TestCase):
                 )
             self.assertIs(make_updaters.call_args.kwargs["adasteer_cutoff_calibration_rows"], calibration)
             self.assertFalse(make_updaters.call_args.kwargs["adasteer_hd_refit"])
+            self.assertTrue(make_updaters.call_args.kwargs["adasteer_alternate_cutoff"])
+            self.assertTrue(make_updaters.call_args.kwargs["adasteer_joint_fp_search"])
+            self.assertEqual(make_updaters.call_args.kwargs["guardagent_new_replay_misses"], 2)
+            self.assertEqual(make_updaters.call_args.kwargs["guardagent_reasoning_effort"], "high")
+            self.assertEqual(make_updaters.call_args.kwargs["ga_timeout"], 600)
+            self.assertTrue(run.call_args.args[0]["guardagent_fp_neighbors"])
             self.assertFalse(run.call_args.args[0]["adasteer_hd_refit"])
             args, options = approval.auto_approve_update.call_args
-            self.assertEqual(args, (Path("candidate"), train))
+            self.assertEqual(args, (Path("candidate"), calibration))
+            self.assertEqual(options["cutoff_split"], "calibration")
             self.assertEqual((options["api_base"], options["model"], options["timeout"]),
-                             ("https://openrouter.ai/api/v1", "meta/muse-ember-1.1", 1))
+                             ("https://openrouter.ai/api/v1", "meta/muse-ember-1.1", 600))
             runtime.LazyRouter.assert_called_once_with(checkpoint, "cuda", checkpoint_sha256=router_sha256)
             self.assertEqual([call.args[1] for call in run.call_args_list], ["router", "random", "all_on", "fp_only", "no_update"])
             self.assertTrue(all(result["status"] == "done" for result in defs["results"]))
@@ -293,6 +311,12 @@ class ArmAssignmentTest(unittest.TestCase):
                 ):
                     _, defs = mode_rounds.run_arms.run(
                         **{name: SimpleNamespace(value=value) for name, value in controls.items()},
+                        ada_experiment_control=SimpleNamespace(value=[]),
+                        ga_accept_control=SimpleNamespace(value=False),
+                        ga_effort_control=SimpleNamespace(value="default"),
+                        ga_miss_limit_control=SimpleNamespace(value=0),
+                        ga_neighbors_control=SimpleNamespace(value=False),
+                        ga_update_timeout_control=SimpleNamespace(value=0),
                         adasteer_cutoff_control=cutoff_control,
                         adasteer_hd_refit_control=SimpleNamespace(value=hd_refit),
                         updater_preset_control=SimpleNamespace(value=preset),
@@ -346,6 +370,12 @@ class ArmAssignmentTest(unittest.TestCase):
             def artifact_root(preset="legacy", ga_mode="full_rewrite", batch=16):
                 _, paths = mode_rounds.verdict_store.run(
                     Path=Path, WORKSPACE=workspace, adasteer_cutoff_control=SimpleNamespace(value=True),
+                    ada_experiment_control=SimpleNamespace(value=[]),
+                    ga_accept_control=SimpleNamespace(value=False),
+                    ga_effort_control=SimpleNamespace(value="default"),
+                    ga_miss_limit_control=SimpleNamespace(value=0),
+                    ga_neighbors_control=SimpleNamespace(value=False),
+                    ga_update_timeout_control=SimpleNamespace(value=0),
                     adasteer_hd_refit_control=SimpleNamespace(value=False),
                     ga_flip_cap_control=SimpleNamespace(value=5), ga_mode_control=SimpleNamespace(value=ga_mode),
                     ga_batch_control=SimpleNamespace(value=batch), timeout_control=SimpleNamespace(value=180),

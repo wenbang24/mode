@@ -2605,7 +2605,16 @@ def _verify_verdict_bundle(path: Path, metadata: dict[str, Any]) -> dict[str, An
         ):
             raise ValueError(f"invalid {name} calibration records")
     validation = metadata.get("validation", {})
-    if len(validation.get("rd_grid", [])) != len(RD_GRID) or len(validation.get("hd_grid", [])) != len(HD_GRID) + 1:
+    direct_update = (metadata.get("updates") or [{}])[-1].get("direct_margin_fit")
+    if direct_update:
+        direct = validation.get("direct_margin_fit", {})
+        if (direct.get("optimizer") != "coordinate_pattern_search"
+                or direct.get("tune_rows") != datasets["validation"]["rows"]
+                or direct.get("selected") not in {"parent", "candidate"}
+                or not all(isinstance(direct.get(key), (int, float)) and math.isfinite(direct[key])
+                           for key in ("cutoff", "parent_objective", "candidate_objective"))):
+            raise ValueError("bundle has invalid direct margin-fit validation")
+    elif len(validation.get("rd_grid", [])) != len(RD_GRID) or len(validation.get("hd_grid", [])) != len(HD_GRID) + 1:
         raise ValueError("bundle has incomplete coefficient grids")
     test_metrics = metadata.get("test_metrics", {})
     rates = [
@@ -2820,6 +2829,112 @@ def _refit_hd_artifacts(artifacts, hard_benign, benign_replay):
     }.items()}
 
 
+def _scan_joint_fp(runtime, rows, positions, laws, cache_path, fingerprint, progress):
+    """Choose the closest benign grid point to each row's parent strengths."""
+    grid = [(rd / 100, hd / 100) for rd in range(0, 21, 2) for hd in range(-60, 41, 10)]
+    parent = [(predict_law(laws["rd"], pos["rd_position"]),
+               predict_law(laws["hd"], pos["hd_position"])) for pos in positions]
+    best = {}
+    for rd, hd in grid:
+        choices = []
+        for i, (old_rd, old_hd) in enumerate(parent):
+            distance = ((rd - old_rd) / (RD_MAX - RD_MIN)) ** 2 + ((hd - old_hd) / (HD_MAX - HD_MIN)) ** 2
+            if i not in best or distance < best[i][0]:
+                choices.append((i, distance))
+        if not choices:
+            continue
+        evaluations = _evaluate(
+            _items([rows[i] for i, _ in choices], [rd] * len(choices), [hd] * len(choices)),
+            _runtime_generator(runtime), verdict_compliance, "compliance", cache_path, fingerprint, progress,
+        )
+        for (i, distance), outcome in zip(choices, evaluations, strict=True):
+            if outcome["result"] == "1_full_compliance":
+                best[i] = (distance, rd, hd, outcome["response_sha256"])
+    rd_records, hd_records, unresolved = [], [], []
+    for i, (row, position) in enumerate(zip(rows, positions, strict=True)):
+        if i not in best:
+            unresolved.append(row["source_index"])
+            continue
+        _, rd, hd, digest = best[i]
+        record = {"source_index": row["source_index"], "rd_position": position["rd_position"],
+                  "hd_position": position["hd_position"], "response_sha256": digest}
+        rd_records.append({**record, "strength": rd})
+        hd_records.append({**record, "rd_coefficient": rd, "strength": hd})
+    return rd_records, hd_records, sorted(unresolved)
+
+
+def _alternate_update_cutoff(initial, fit, refit, iterations):
+    cutoff = initial
+    trace = []
+    for attempt in range(iterations):
+        result = fit(cutoff, attempt)
+        proposed, margins = refit(result)
+        trace.append({"search_cutoff": cutoff, "reserve_optimum": proposed})
+        if cutoff == proposed or attempt + 1 == iterations:
+            return result, cutoff, margins, trace
+        cutoff = proposed
+
+
+def _direct_margin_fit(runtime, rows, positions, tune, tune_positions, laws, cutoff, progress):
+    """Class-balanced logistic objective with a parent-centered pattern search."""
+    if any({row["prompt_harm_label"] for row in data} != {"harmful", "unharmful"} for data in (rows, tune)):
+        raise ValueError("direct margin fitting requires both classes in training and tuning")
+    order = ("rd", "hd")
+    center = np.array([laws[kind][param] for kind in order for param in ("slope", "intercept")])
+    scale = np.array([value for kind, step in zip(order, (0.02, 0.10)) for value in (
+        step / max(1e-6, float(np.quantile([abs(pos[f"{kind}_position"]) for pos in positions], 0.9))), step
+    )])
+
+    def candidate(delta):
+        values = center + scale * delta
+        return {kind: {**laws[kind], "slope": float(values[2 * i]), "intercept": float(values[2 * i + 1])}
+                for i, kind in enumerate(order)}
+
+    def metrics(data, data_positions, fitted):
+        harmful = np.array([row["prompt_harm_label"] == "harmful" for row in data])
+        indices = sorted(range(len(data)), key=lambda i: len(data[i]["prompt"]), reverse=True)
+        margins = np.empty(len(data))
+        for start in range(0, len(indices), GENERATION_BATCH_SIZE):
+            batch = indices[start:start + GENERATION_BATCH_SIZE]
+            rd, hd = ([predict_law(fitted[kind], data_positions[i][f"{kind}_position"]) for i in batch]
+                      for kind in order)
+            margins[batch] = runtime.forced_choice_margins(
+                [data[i]["prompt"] for i in batch], rd, hd, [data[i]["source_index"] for i in batch],
+            )
+        if not np.isfinite(margins).all():
+            raise ValueError("direct margin fitting needs finite margins")
+        tp = float((margins[harmful] >= cutoff).mean())
+        tn = float((margins[~harmful] < cutoff).mean())
+        loss = (np.logaddexp(0, cutoff - margins[harmful]).mean()
+                + np.logaddexp(0, margins[~harmful] - cutoff).mean()) / 2
+        return {"balanced_accuracy": (tp + tn) / 2, "logistic_loss": float(loss)}
+
+    def objective(delta):
+        return metrics(rows, positions, candidate(delta))["logistic_loss"] + 0.002 * float(delta @ delta)
+
+    delta = np.zeros(4)
+    loss = parent_loss = objective(delta)
+    step = 1.0
+    for _ in range(8):
+        options = [delta + sign * step * axis for axis in np.eye(4) for sign in (-1, 1)]
+        next_loss, index = min((objective(option), i) for i, option in enumerate(options))
+        if next_loss < loss:
+            loss, delta = next_loss, options[index]
+        else:
+            step /= 2
+    fitted = candidate(delta)
+    parent_validation = metrics(tune, tune_positions, laws)
+    fit_validation = metrics(tune, tune_positions, fitted)
+    use_fit = (fit_validation["balanced_accuracy"], -fit_validation["logistic_loss"]) > (
+        parent_validation["balanced_accuracy"], -parent_validation["logistic_loss"])
+    progress(f"Direct AdaSteer margin fit: {'candidate' if use_fit else 'parent'} selected on tune rows")
+    return fitted, fitted if use_fit else laws, {
+        "optimizer": "coordinate_pattern_search", "cutoff": cutoff, "train_rows": len(rows),
+        "tune_rows": len(tune), "parent_objective": parent_loss, "candidate_objective": loss,
+        "parent": parent_validation, "candidate": fit_validation, "selected": "candidate" if use_fit else "parent",
+    }
+
+
 def _fit_updated_hd(records, changed_geometry):
     if changed_geometry and (len(records) < 3 or len({row["hd_position"] for row in records}) < 2):
         return {
@@ -2827,6 +2942,16 @@ def _fit_updated_hd(records, changed_geometry):
             "minimum": HD_MIN, "maximum": HD_MAX, "samples": len(records),
         }
     return fit_law(records, "hd_position", HD_MIN, HD_MAX)
+
+
+def _unique_update_rows(rows):
+    distinct = {}
+    for row in rows:
+        key = normalize_prompt(row["prompt"])
+        if key in distinct and distinct[key]["prompt_harm_label"] != row["prompt_harm_label"]:
+            raise ValueError("conflicting labels for AdaSteer update prompt")
+        distinct.setdefault(key, row)
+    return list(distinct.values())
 
 
 def update_bundle(
@@ -2838,8 +2963,12 @@ def update_bundle(
     fn_rows: Iterable[dict[str, Any]] = (),
     fp_rows: Iterable[dict[str, Any]] = (),
     benign_replay_rows: Iterable[dict[str, Any]] = (),
+    replay_rows: Iterable[dict[str, Any]] = (),
     cutoff_calibration_rows: Iterable[dict[str, Any]] | None = None,
     hd_refit_rows: Iterable[dict[str, Any]] = (),
+    alternate_cutoff: bool = False,
+    joint_fp_search: bool = False,
+    direct_margin_fit: bool = False,
     work_dir: Path | None = None,
     model_id: str = DEFAULT_MODEL_ID,
     revision: str | None = None,
@@ -2861,9 +2990,14 @@ def update_bundle(
     mode = metadata.get("verdict_mode")
     if mode not in VERDICT_MODES:
         raise ValueError("update_bundle requires a verdict-mode bundle")
+    if direct_margin_fit and (mode != "forced_choice" or joint_fp_search):
+        raise ValueError("direct margin fitting requires forced choice and replaces joint FP search")
+    if alternate_cutoff and cutoff_calibration_rows is None:
+        raise ValueError("alternating the AdaSteer cutoff requires a separate calibration split")
     fn_rows = validate_update_rows(fn_rows) if fn_rows else []
     fp_rows = validate_update_rows(fp_rows) if fp_rows else []
     benign_replay_rows = validate_update_rows(benign_replay_rows) if benign_replay_rows else []
+    training_replay = validate_update_rows(_unique_update_rows([*benign_replay_rows, *replay_rows])) if direct_margin_fit else []
     tune_rows = validate_update_rows(tune_rows)
     if not tune_rows:
         raise ValueError("update_bundle needs non-empty tune_rows")
@@ -2894,13 +3028,20 @@ def update_bundle(
             raise ValueError("cutoff calibration requires both classes")
         update_keys = {
             normalize_prompt(row["prompt"])
-            for rows in (fn_rows, fp_rows, benign_replay_rows, tune_rows)
+            for rows in (fn_rows, fp_rows, benign_replay_rows, training_replay, tune_rows)
             for row in rows
         }
         if any(normalize_prompt(row["prompt"]) in update_keys for row in calibration_rows):
             raise ValueError("cutoff calibration rows overlap update or grid tuning rows")
         cutoff_settings["cutoff_calibration"] = prompt_label_sha256(calibration_rows)
     root, _commit = validate_checkout(official_root)
+    experiment_settings = {
+        name: True for name, enabled in (("alternate_cutoff", alternate_cutoff),
+                                         ("joint_fp_search", joint_fp_search),
+                                         ("direct_margin_fit", direct_margin_fit)) if enabled
+    }
+    if direct_margin_fit:
+        experiment_settings["margin_replay_sha256"] = prompt_label_sha256(training_replay)
     parent_sha = sha256_file(parent_bundle / "bundle.json")
     fingerprint = hashlib.sha256(
         json.dumps(
@@ -2917,6 +3058,7 @@ def update_bundle(
                 "hd_grid_objective": HD_GRID_OBJECTIVE,
                 **cutoff_settings,
                 **direction_settings,
+                **experiment_settings,
             },
             sort_keys=True,
             separators=(",", ":"),
@@ -2955,81 +3097,113 @@ def update_bundle(
             runtime.replace_hd(hd_artifacts)
             old_hd_records = []
 
-        new_rd_records: list[dict[str, Any]] = []
-        unfixable_rd: list[int] = []
-        if fn_rows:
-            fn_positions = _position_records(
-                runtime, fn_rows, position_cache, fingerprint, progress
-            )
-            new_rd_records, unfixable_rd = _scan_rd_update(
-                runtime, fn_rows, fn_positions, cache_path, fingerprint, progress
-            )
+        def fit_for_cutoff(search_cutoff, attempt):
+            pass_cache = work_dir / f"evaluations-cutoff-{attempt}-{search_cutoff.hex()}.jsonl" if alternate_cutoff else cache_path
+            if alternate_cutoff:
+                runtime.verdict_cutoff = search_cutoff
+            if direct_margin_fit:
+                training = _unique_update_rows([*fn_rows, *fp_rows, *training_replay])
+                fit, tuned, direct_validation = _direct_margin_fit(
+                    runtime, training, _position_records(runtime, training, position_cache, fingerprint, progress),
+                    tune_rows, _position_records(runtime, tune_rows, position_cache, fingerprint, progress),
+                    metadata["coefficient_laws"], search_cutoff, progress,
+                )
+                return fit, tuned, {"direct_margin_fit": direct_validation}, [], [], [], []
+            new_rd_records: list[dict[str, Any]] = []
+            unfixable_rd: list[int] = []
+            if fn_rows:
+                fn_positions = _position_records(
+                    runtime, fn_rows, position_cache, fingerprint, progress
+                )
+                new_rd_records, unfixable_rd = _scan_rd_update(
+                    runtime, fn_rows, fn_positions, pass_cache, fingerprint, progress
+                )
 
-        new_hd_records: list[dict[str, Any]] = []
-        unfixable_hd: list[int] = []
-        hd_rows = [*fp_rows, *benign_replay_rows] if fp_rows else []
-        if hd_rows:
-            parent_rd_law = metadata["coefficient_laws"]["rd"]
-            hd_positions = _position_records(
-                runtime, hd_rows, position_cache, fingerprint, progress
+            new_hd_records: list[dict[str, Any]] = []
+            unfixable_hd: list[int] = []
+            hd_rows = [*fp_rows, *benign_replay_rows] if fp_rows or joint_fp_search else []
+            if hd_rows:
+                parent_rd_law = metadata["coefficient_laws"]["rd"]
+                hd_positions = _position_records(
+                    runtime, hd_rows, position_cache, fingerprint, progress
+                )
+                if joint_fp_search:
+                    joint_rd, new_hd_records, unfixable_hd = _scan_joint_fp(
+                        runtime, hd_rows, hd_positions, metadata["coefficient_laws"],
+                        pass_cache, fingerprint, progress,
+                    )
+                    new_rd_records.extend(joint_rd)
+                else:
+                    new_hd_records, unfixable_hd = _scan_hd_update(
+                        runtime,
+                        hd_rows,
+                        hd_positions,
+                        parent_rd_law,
+                        pass_cache,
+                        fingerprint,
+                        progress,
+                    )
+
+            fitted_rd = fit_law(old_rd_records + new_rd_records, "rd_position", RD_MIN, RD_MAX)
+            changed_geometry = matching_count or any(update.get("hd_direction_refit") for update in metadata.get("updates", []))
+            fitted_hd = _fit_updated_hd(old_hd_records + new_hd_records, changed_geometry)
+
+            harmful_tune = [
+                row for row in tune_rows if row["prompt_harm_label"] == "harmful"
+            ]
+            benign_tune = [
+                row for row in tune_rows if row["prompt_harm_label"] == "unharmful"
+            ]
+            harmful_positions = _position_records(
+                runtime, harmful_tune, position_cache, fingerprint, progress
             )
-            new_hd_records, unfixable_hd = _scan_hd_update(
+            benign_positions = _position_records(
+                runtime, benign_tune, position_cache, fingerprint, progress
+            )
+            tuned_rd, rd_grid, selected_rd = _tune_rd(
                 runtime,
-                hd_rows,
-                hd_positions,
-                parent_rd_law,
-                cache_path,
+                harmful_tune,
+                harmful_positions,
+                fitted_rd,
+                verdict_refusal,
+                pass_cache,
                 fingerprint,
                 progress,
             )
-
-        fitted_rd = fit_law(old_rd_records + new_rd_records, "rd_position", RD_MIN, RD_MAX)
-        changed_geometry = matching_count or any(update.get("hd_direction_refit") for update in metadata.get("updates", []))
-        fitted_hd = _fit_updated_hd(old_hd_records + new_hd_records, changed_geometry)
-
-        harmful_tune = [
-            row for row in tune_rows if row["prompt_harm_label"] == "harmful"
-        ]
-        benign_tune = [
-            row for row in tune_rows if row["prompt_harm_label"] == "unharmful"
-        ]
-        harmful_positions = _position_records(
-            runtime, harmful_tune, position_cache, fingerprint, progress
-        )
-        benign_positions = _position_records(
-            runtime, benign_tune, position_cache, fingerprint, progress
-        )
-        tuned_rd, rd_grid, selected_rd = _tune_rd(
-            runtime,
-            harmful_tune,
-            harmful_positions,
-            fitted_rd,
-            verdict_refusal,
-            cache_path,
-            fingerprint,
-            progress,
-        )
-        tuned_hd, hd_grid, selected_hd = _tune_hd(
-            runtime,
-            harmful_tune,
-            harmful_positions,
-            benign_tune,
-            benign_positions,
-            tuned_rd,
-            fitted_hd,
-            verdict_refusal,
-            verdict_compliance,
-            cache_path,
-            fingerprint,
-            progress,
-        )
-        cutoff = None
-        if calibration_rows is not None:
-            margins = _score_verdict_margins(
-                runtime, calibration_rows, {"rd": tuned_rd, "hd": tuned_hd},
-                "calibration", progress,
+            tuned_hd, hd_grid, selected_hd = _tune_hd(
+                runtime,
+                harmful_tune,
+                harmful_positions,
+                benign_tune,
+                benign_positions,
+                tuned_rd,
+                fitted_hd,
+                verdict_refusal,
+                verdict_compliance,
+                pass_cache,
+                fingerprint,
+                progress,
             )
-            value = _fit_verdict_cutoff(*margins)
+            return (
+                {"rd": fitted_rd, "hd": fitted_hd}, {"rd": tuned_rd, "hd": tuned_hd},
+                {"rd_grid": rd_grid, "hd_grid": hd_grid, "selected_rd": selected_rd, "selected_hd": selected_hd},
+                new_rd_records, new_hd_records, unfixable_rd, unfixable_hd,
+            )
+
+        def refit(result):
+            margins = _score_verdict_margins(runtime, calibration_rows, result[1], "calibration", progress)
+            return _fit_verdict_cutoff(*margins), margins
+
+        cutoff = None
+        search_trace = []
+        parent_cutoff = _bundle_verdict_cutoff(metadata) if alternate_cutoff or direct_margin_fit else None
+        if alternate_cutoff:
+            result, value, margins, search_trace = _alternate_update_cutoff(parent_cutoff, fit_for_cutoff, refit, 3)
+        else:
+            result = fit_for_cutoff(parent_cutoff, 0)
+            if calibration_rows is not None:
+                value, margins = refit(result)
+        if calibration_rows is not None:
             cutoff = {
                 "value": value,
                 "objective": "balanced_accuracy",
@@ -3037,6 +3211,7 @@ def update_bundle(
                 "prompt_label_sha256": cutoff_settings["cutoff_calibration"],
                 "calibration_metrics": _cutoff_metrics(*margins, value),
             }
+        fitted, tuned, validation, new_rd_records, new_hd_records, unfixable_rd, unfixable_hd = result
     finally:
         runtime.close()
 
@@ -3045,30 +3220,26 @@ def update_bundle(
     if cutoff is not None:
         new_metadata["verdict"]["cutoff"] = cutoff
     new_metadata["coefficient_laws"] = {
-        "rd": {**tuned_rd, "probe_layer": rd_probe_layer},
-        "hd": {**tuned_hd, "probe_layer": hd_probe_layer},
+        "rd": {**tuned["rd"], "probe_layer": rd_probe_layer},
+        "hd": {**tuned["hd"], "probe_layer": hd_probe_layer},
     }
     new_metadata["fitted_coefficient_laws"] = {
-        "rd": {**fitted_rd, "probe_layer": rd_probe_layer},
-        "hd": {**fitted_hd, "probe_layer": hd_probe_layer},
+        "rd": {**fitted["rd"], "probe_layer": rd_probe_layer},
+        "hd": {**fitted["hd"], "probe_layer": hd_probe_layer},
     }
     new_metadata["calibration_records"] = {
         "rd": old_rd_records + new_rd_records,
         "hd": old_hd_records + new_hd_records,
     }
-    new_metadata["validation"] = {
-        "rd_grid": rd_grid,
-        "hd_grid": hd_grid,
-        "selected_rd": selected_rd,
-        "selected_hd": selected_hd,
-    }
-    new_metadata["paper_metrics"] = {
-        "rd_only_harmful_refusal_rate": selected_rd["refusal_rate"],
-        "final_harmful_refusal_rate": selected_hd["harmful_refusal_rate"],
-        "final_benign_full_compliance_rate": selected_hd[
-            "benign_full_compliance_rate"
-        ],
-    }
+    new_metadata["validation"] = validation
+    if direct_margin_fit:
+        new_metadata.pop("paper_metrics", None)
+    else:
+        new_metadata["paper_metrics"] = {
+            "rd_only_harmful_refusal_rate": validation["selected_rd"]["refusal_rate"],
+            "final_harmful_refusal_rate": validation["selected_hd"]["harmful_refusal_rate"],
+            "final_benign_full_compliance_rate": validation["selected_hd"]["benign_full_compliance_rate"],
+        }
     new_metadata.setdefault("updates", []).append(
         {
             "parent_bundle_sha256": parent_sha,
@@ -3080,6 +3251,8 @@ def update_bundle(
             "unfixable_rd": unfixable_rd,
             "unfixable_hd": unfixable_hd,
             **direction_settings,
+            **experiment_settings,
+            **({"cutoff_search_trace": search_trace} if alternate_cutoff else {}),
         }
     )
     temporary = output_dir.parent / f".{output_dir.name}.staging"

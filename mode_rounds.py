@@ -150,6 +150,11 @@ def controls(ASSIGNMENTS, WORKSPACE, generator, mo, mode_arms):
     adasteer_hd_refit_control = mo.ui.checkbox(
         value=False, label="Refit AdaSteer harmfulness direction (forced-choice bundles only)"
     )
+    ada_experiment_control = mo.ui.multiselect(
+        options={"A1: Alternate cutoff fit": "a1", "A2: Joint RD/HD search": "a2",
+                 "A3: Direct margin fit": "a3"},
+        label="AdaSteer updater experiments",
+    )
     updater_preset_control = mo.ui.dropdown(
         options=["legacy", "two_sided_recalibrated"], value="legacy", label="RQ2 updater preset"
     )
@@ -191,6 +196,15 @@ def controls(ASSIGNMENTS, WORKSPACE, generator, mo, mode_arms):
     ga_flip_cap_control = mo.ui.number(
         start=0, value=5, step=1, label="GuardAgent replay flip cap (Aider only)"
     )
+    ga_accept_control = mo.ui.checkbox(value=False, label="G1: Labeled GuardAgent acceptance")
+    ga_miss_limit_control = mo.ui.number(start=0, value=0, step=1, label="G1: Max new replay misses")
+    ga_effort_control = mo.ui.dropdown(
+        options=["default", "medium", "high"], value="default", label="G3: GuardAgent reasoning effort",
+    )
+    ga_update_timeout_control = mo.ui.number(
+        start=0, value=0, step=1, label="G3: GuardAgent timeout seconds (0 inherits model timeout)",
+    )
+    ga_neighbors_control = mo.ui.checkbox(value=False, label="G4: GuardAgent FP contrast examples")
     ga_mode_control = mo.ui.dropdown(
         options={"Aider edits": "aider", "Full rewrite (archive reproduction)": "full_rewrite"},
         value="Aider edits", label="GuardAgent updater",
@@ -206,6 +220,7 @@ def controls(ASSIGNMENTS, WORKSPACE, generator, mo, mode_arms):
             router_checkpoint_control,
             adasteer_cutoff_control,
             adasteer_hd_refit_control,
+            ada_experiment_control,
             updater_preset_control,
             upstream_control,
             adasteer_control,
@@ -215,10 +230,13 @@ def controls(ASSIGNMENTS, WORKSPACE, generator, mo, mode_arms):
             mo.hstack([workers_control, ga_batch_control]),
             ga_mode_control,
             ga_flip_cap_control,
+            mo.hstack([ga_accept_control, ga_miss_limit_control, ga_neighbors_control]),
+            mo.hstack([ga_effort_control, ga_update_timeout_control]),
             drive_control,
         ]
     )
     return (
+        ada_experiment_control,
         adasteer_control,
         adasteer_cutoff_control,
         adasteer_hd_refit_control,
@@ -228,8 +246,13 @@ def controls(ASSIGNMENTS, WORKSPACE, generator, mo, mode_arms):
         drive_control,
         fp_mode_control,
         ga_batch_control,
+        ga_accept_control,
+        ga_effort_control,
         ga_flip_cap_control,
+        ga_miss_limit_control,
         ga_mode_control,
+        ga_neighbors_control,
+        ga_update_timeout_control,
         model_id_control,
         router_checkpoint_control,
         s0_control,
@@ -270,8 +293,10 @@ def experiment(
 
 @app.cell
 def verdict_store(
-    Path, WORKSPACE, adasteer_cutoff_control, adasteer_hd_refit_control, ga_batch_control,
-    ga_flip_cap_control, ga_mode_control, generator, json, mode_rounds, mode_verdicts,
+    Path, WORKSPACE, ada_experiment_control, adasteer_cutoff_control, adasteer_hd_refit_control,
+    ga_accept_control, ga_batch_control, ga_effort_control, ga_flip_cap_control,
+    ga_miss_limit_control, ga_mode_control, ga_neighbors_control, ga_update_timeout_control,
+    generator, json, mode_rounds, mode_verdicts,
     s0_control, timeout_control, updater_preset_control,
 ):
     workspace = WORKSPACE / "artifacts/mode"
@@ -303,6 +328,15 @@ def verdict_store(
         variant_recipe="distinct-requests-v1",
     )
     root = root / f"generator-{tag}"
+    experiments = sorted(ada_experiment_control.value)
+    if ga_accept_control.value:
+        experiments.append(f"g1-misses-{int(ga_miss_limit_control.value)}")
+    if ga_effort_control.value != "default" or ga_update_timeout_control.value:
+        experiments.append(f"g3-{ga_effort_control.value}-{int(ga_update_timeout_control.value)}")
+    if ga_neighbors_control.value:
+        experiments.append("g4")
+    if experiments:
+        root = root / ("updater-" + "-".join(experiments))
     root.mkdir(parents=True, exist_ok=True)
     store = mode_verdicts.VerdictStore(mode_rounds.verdicts_path(workspace))
     return root, store
@@ -320,6 +354,7 @@ def run_arms(
     GENERATION_SYSTEM_PROMPT,
     HARM_SYSTEM_PROMPT,
     Path,
+    ada_experiment_control,
     aegis_test,
     aegis_validation,
     adasteer_control,
@@ -330,9 +365,14 @@ def run_arms(
     bundle_tune_rows,
     device_control,
     fp_mode_control,
+    ga_accept_control,
     ga_batch_control,
+    ga_effort_control,
     ga_flip_cap_control,
+    ga_miss_limit_control,
     ga_mode_control,
+    ga_neighbors_control,
+    ga_update_timeout_control,
     json,
     generator,
     mode_arms,
@@ -369,6 +409,7 @@ def run_arms(
             _api_base = generator.API_BASE
             _model = generator.MODEL
             _timeout = positive_timeout(timeout_control.value)
+            _ga_timeout = positive_timeout(ga_update_timeout_control.value or _timeout)
 
             def call_llm(prompt):
                 return request_json(
@@ -408,11 +449,13 @@ def run_arms(
             _valid_rows = aegis_validation
             _two_sided = updater_preset_control.value == "two_sided_recalibrated"
             _forced_choice = adasteer_meta.get("verdict_mode") == "forced_choice"
+            _ada_experiments = set(ada_experiment_control.value)
             _hd_refit = _forced_choice and adasteer_hd_refit_control.value
             _adasteer_recalibrate = _forced_choice and (
-                adasteer_cutoff_control.value or _two_sided or _hd_refit
+                adasteer_cutoff_control.value or _two_sided or _hd_refit or "a1" in _ada_experiments
             )
-            if _adasteer_recalibrate or _two_sided:
+            _ga_calibrate = _two_sided or ga_accept_control.value
+            if _adasteer_recalibrate or _ga_calibrate:
                 from scripts.training_cases import normalize_prompt, prompt_label_sha256
 
                 _calibration_rows, _evaluation_rows = mode_data.reserve_cutoff_calibration(
@@ -458,10 +501,10 @@ def run_arms(
 
             def approve_guardagent(candidate):
                 mode_guardagent.auto_approve_update(
-                    candidate, _calibration_rows if _two_sided else splits["train_subset"],
-                    cutoff_split="calibration" if _two_sided else "round0_train",
+                    candidate, _calibration_rows if _ga_calibrate else splits["train_subset"],
+                    cutoff_split="calibration" if _ga_calibrate else "round0_train",
                     api_base=_api_base, model=_model,
-                    timeout=_timeout, progress=lambda message: print(message, flush=True),
+                    timeout=_ga_timeout, progress=lambda message: print(message, flush=True),
                 )
 
             updaters = mode_rounds.make_updaters(
@@ -471,14 +514,20 @@ def run_arms(
                 tune_rows=tune_rows,
                 adasteer_cutoff_calibration_rows=_calibration_rows if _adasteer_recalibrate else None,
                 adasteer_hd_refit=_hd_refit,
+                adasteer_alternate_cutoff="a1" in _ada_experiments,
+                adasteer_joint_fp_search="a2" in _ada_experiments,
+                adasteer_direct_margin_fit="a3" in _ada_experiments,
                 piguard_cutoff_calibration_rows=_calibration_rows if _two_sided else None,
                 piguard_l2_sp=1.0 if _two_sided else 0.0,
                 guardagent_mode=ga_mode_control.value,
                 guardagent_replay_flip_cap=int(ga_flip_cap_control.value),
-                guardagent_calibration_rows=_calibration_rows if _two_sided else splits["train_subset"],
+                guardagent_calibration_rows=_calibration_rows if _ga_calibrate else splits["train_subset"],
+                guardagent_reasoning_effort=None if ga_effort_control.value == "default" else ga_effort_control.value,
+                guardagent_new_replay_misses=int(ga_miss_limit_control.value) if ga_accept_control.value else None,
+                guardagent_fp_neighbors=ga_neighbors_control.value,
                 ga_api_base=_api_base,
                 ga_model=_model,
-                ga_timeout=_timeout,
+                ga_timeout=_ga_timeout,
                 ga_batch_size=int(ga_batch_control.value),
                 adasteer_model_id=model_id,
                 hf_token=os.environ.get("HF_TOKEN"),
@@ -498,6 +547,7 @@ def run_arms(
                 "update_cache_settings": _update_cache_settings,
                 "packet_neighbors": 2 if _two_sided else 0,
                 "adasteer_hd_refit": _hd_refit,
+                "guardagent_fp_neighbors": ga_neighbors_control.value,
                 "packet_encoder": mode_rounds.replay_mod.PacketEncoder() if _two_sided else None,
                 "guardagent_approver": approve_guardagent,
                 "updates_root": root / "updates",

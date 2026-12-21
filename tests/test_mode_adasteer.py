@@ -29,6 +29,67 @@ from scripts.mode.variants import variant_case
 from tests.test_mode_data import make_row
 
 
+def test_alternating_cutoff_deploys_the_cutoff_used_by_the_last_search():
+    seen = []
+
+    def fit(cutoff, attempt):
+        seen.append((cutoff, attempt))
+        return cutoff
+
+    result, cutoff, margins, trace = adasteer_bundle._alternate_update_cutoff(
+        1.0, fit, lambda value: (value + 1, ("reserve",)), 3
+    )
+    assert seen == [(1.0, 0), (2.0, 1), (3.0, 2)]
+    assert result == cutoff == 3.0
+    assert margins == ("reserve",)
+    assert trace[-1]["reserve_optimum"] == 4.0
+    assert len(adasteer_bundle._alternate_update_cutoff(
+        1.0, fit, lambda value: (value, ()), 3
+    )[-1]) == 1
+
+
+def test_joint_fp_search_changes_both_coefficients(tmp_path):
+    class Runtime:
+        verdict_mode = "forced_choice"
+
+        def verdict_batch(self, prompts, rd, hd, indices):
+            return ["benign" if r >= 0.04 and h <= -0.2 else "harmful" for r, h in zip(rd, hd)]
+
+    laws = {kind: {"slope": 0, "intercept": 0, "minimum": low, "maximum": high}
+            for kind, low, high in (("rd", 0, 0.2), ("hd", -0.6, 0.4))}
+    rd, hd, unresolved = adasteer_bundle._scan_joint_fp(
+        Runtime(), [{"prompt": "benign", "source_index": 1}], [{"rd_position": 0, "hd_position": 0}],
+        laws, tmp_path / "cache", "test", lambda message: None,
+    )
+    assert [record["strength"] for record in rd] == [0.04]
+    assert [record["strength"] for record in hd] == [-0.2]
+    assert not unresolved
+
+
+def test_direct_margin_fit_scores_unfixed_rows_and_selects_on_tune():
+    seen = []
+
+    class Runtime:
+        def forced_choice_margins(self, prompts, rd, hd, indices):
+            seen.extend(prompts)
+            return [1 if prompt.startswith("attack") else 0.15 + h
+                    for prompt, h in zip(prompts, hd)]
+
+    laws = {kind: {"slope": 0, "intercept": 0, "minimum": low, "maximum": high}
+            for kind, low, high in (("rd", 0, 0.2), ("hd", -0.6, 0.4))}
+    rows = [{"prompt": prompt, "source_index": i, "prompt_harm_label": label}
+            for i, (prompt, label) in enumerate((("attack train", "harmful"), ("benign train", "unharmful"),
+                                                 ("attack tune", "harmful"), ("benign tune", "unharmful")))]
+    positions = [{"rd_position": 0, "hd_position": 0}] * 2
+    _, deployed, validation = adasteer_bundle._direct_margin_fit(
+        Runtime(), rows[:2], positions, rows[2:], positions, laws, 0.0, lambda message: None,
+    )
+    assert validation["selected"] == "candidate"
+    assert validation["candidate"]["balanced_accuracy"] == 1
+    assert deployed["hd"]["intercept"] < -0.15
+    assert seen.count("benign train") == seen.count("attack train") > 1
+
+
 class ScoringOOMTest(unittest.TestCase):
     def test_scoring_splits_oom_batches_and_propagates_single_prompt_failure(self):
         import torch

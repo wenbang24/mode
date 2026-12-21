@@ -17,6 +17,86 @@ UPDATED = "def classify(prompt: str) -> bool:\n    return 'worse' in prompt\n"
 
 
 class ApprovalGateTest(unittest.TestCase):
+    def test_labeled_acceptance_refits_and_ignores_the_flip_cap(self):
+        parent = "def classify(prompt):\n    return 0.9 if prompt in ('caught', 'blocked') else 0.7\n"
+        improved = "def classify(prompt):\n    return 0.8 if prompt in ('caught', 'miss', 'harmful reserve') else 0.1\n"
+        regression = "def classify(prompt):\n    return 0.8 if prompt in ('miss', 'harmful reserve') else 0.1\n"
+        accuracy_drop = "def classify(prompt):\n    return 0.1 if prompt in ('clean', 'miss') else 0.8\n"
+        replay = [make_row("r", 0, "caught", "harmful"),
+                  make_row("b", 1, "blocked", "unharmful"),
+                  make_row("s", 5, "safe", "unharmful")]
+        errors = [make_row("m", 2, "miss", "harmful")]
+        calibration = [make_row("p", 3, "harmful reserve", "harmful"),
+                       make_row("n", 4, "clean", "unharmful")]
+        for edited, reason in ((improved, None), (regression, "new_replay_misses"),
+                               (accuracy_drop, "balanced_accuracy_drop")):
+            accepted = reason is None
+            with self.subTest(reason=reason), tempfile.TemporaryDirectory() as temp, patch.object(
+                guardagent_aider, "edit_batch", return_value=(edited, ""),
+            ):
+                original, candidate = (Path(temp) / name for name in ("original", "candidate"))
+                guardagent.write_candidate(original, parent, {"cutoff": 0.8})
+                guardagent.approve(original)
+                guardagent.build_guardagent_update(
+                    original, errors, candidate, api_base="", model="", timeout=1,
+                    replay_rows=replay, error_rows=errors, batch_size=2, replay_flip_cap=0,
+                    new_replay_misses=0, calibration_rows=calibration,
+                    calibration_prompts=["harmful reserve", "clean"],
+                )
+                guardagent.auto_approve_update(
+                    candidate, calibration, api_base="", model="", timeout=1, cutoff_split="calibration",
+                )
+                state = guardagent.status(candidate)
+                self.assertTrue(state["approved"])
+                self.assertEqual(state["source"], improved if accepted else parent)
+                self.assertEqual(state["cutoff"], (0.1 + 0.8) / 2 if accepted else 0.8)
+                record = json.loads((candidate / "aider/000000.json").read_text())
+                self.assertIsNone(record["diagnostics"]["replay_flip_cap"])
+                self.assertGreater(record["diagnostics"]["replay_flips"], 0)
+                self.assertEqual(record["diagnostics"]["rejection_reason"], reason)
+
+    def test_aider_configurable_reasoning_and_timeout(self):
+        for effort in ("medium", "high"):
+            def simulate(args, **kwargs):
+                settings = Path(args[args.index("--model-settings-file") + 1])
+                params = json.loads(settings.read_text())[0]["extra_params"]
+                self.assertEqual(params["extra_body"]["reasoning"], {"effort": effort})
+                self.assertEqual(kwargs["timeout"], 600)
+                return subprocess.CompletedProcess(args, 0, "GuardAgent model response\n", "")
+
+            config = guardagent_aider.settings(generator.API_BASE, generator.MODEL, 600, 2, 5, reasoning_effort=effort)
+            with self.subTest(effort=effort), patch.dict("os.environ", {"OPENROUTER_API_KEY": "fixture-key"}), patch.object(
+                guardagent_aider.subprocess, "run", side_effect=simulate,
+            ):
+                guardagent_aider.edit_batch(PARENT, [], [], [], 0.5, config)
+
+    def test_fp_batches_contain_only_labeled_nearest_caught_attack_contrasts(self):
+        rows = [make_row("fp", 1, "printer troubleshooting jam", "unharmful"),
+                make_row("fn", 2, "printer troubleshooting", "harmful")]
+        nearest = "printer jam malicious"
+        other = "router passwords"
+        plans = rounds.plan_updates(
+            {"printer troubleshooting": ["guardagent"]},
+            {"fn_update_rows": {"printer troubleshooting": [rows[1]]}},
+            [{"row": rows[0], "blocking": ["guardagent"]}],
+            {"guardagent": {nearest: "harmful", other: "harmful", rows[1]["prompt"]: "benign"}},
+            [*rows, make_row("attack", 3, nearest, "harmful"), make_row("other", 4, other, "harmful")],
+            [], [], "fn_fp_merged", guardagent_fp_neighbors=True,
+        )
+        plan = plans["guardagent"]
+        neighbors = plan["fp_neighbors"]
+        config = guardagent_aider.settings("http://127.0.0.1:8000/v1", "model", 1, 2, 5, fp_neighbors=True)
+        source = "def classify(prompt):\n    return 0.5\n"
+        with tempfile.TemporaryDirectory() as temp, patch.object(
+            guardagent_aider, "edit_batch", return_value=(source, ""),
+        ) as edit:
+            guardagent_aider.update(source, rows, [], [], 0.5, Path(temp), config, print, neighbors=neighbors)
+        self.assertEqual(edit.call_args.args[1], [
+            {"prompt": rows[1]["prompt"], "label": "harmful"},
+            {"prompt": rows[0]["prompt"], "label": "unharmful",
+             "caught_attack_neighbor": {"prompt": nearest, "label": "harmful", "status": "caught_attack"}},
+        ])
+
     def test_aider_truncation_leaves_batch_pending(self):
         source = "def classify(prompt):\n    return 0.5\n"
         rows = [make_row("h", 0, "missed", "harmful"), make_row("b", 1, "blocked", "unharmful")]
