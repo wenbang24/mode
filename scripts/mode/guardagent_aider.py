@@ -15,14 +15,16 @@ import sys
 import tempfile
 import time
 from collections import Counter
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from subprocess import TimeoutExpired
-from urllib.parse import urlsplit
+from urllib.parse import urlencode, urlsplit
+from urllib.request import Request, urlopen
 
 from scripts.local_judge import is_loopback, judge_key, normalize_endpoint
 from scripts.mode import generator
 from scripts.mode.aider_entry import AIDER_OUTPUT_LIMIT
-from scripts.mode.storage import write_json
+from scripts.mode.storage import read_jsonl, write_json
 from scripts.policy_smoke import score_policy
 from scripts.training_cases import normalize_prompt
 from scripts.unified_policy import validate_policy_syntax
@@ -34,7 +36,7 @@ MAX_OUTPUT_TOKENS = 4096
 
 
 def settings(api_base, model, timeout, batch_size, flip_cap, *,
-             reasoning_effort=None, new_replay_misses=None, fp_neighbors=False):
+             reasoning_effort=None, new_replay_misses=None, fp_neighbors=False, max_spend_usd=None):
     config = {
         "recipe": EDIT_RECIPE, "dependency": AIDER_REQUIREMENT,
         "endpoint": api_base, "model": model, "timeout": timeout,
@@ -62,10 +64,53 @@ def settings(api_base, model, timeout, batch_size, flip_cap, *,
         config.update(flip_cap=None, new_replay_misses=new_replay_misses)
     if fp_neighbors:
         config["fp_neighbors"] = "tfidf-v1"
+    if max_spend_usd is not None:
+        if normalize_endpoint(api_base) != generator.API_BASE or _usd(max_spend_usd) <= 0:
+            raise ValueError("A positive Aider spend limit requires the OpenRouter endpoint")
+        config["max_spend_usd"] = str(_usd(max_spend_usd))
     return config
 
 
-def edit_batch(source, batch, prompts, original, cutoff, config):
+def _usd(value):
+    try:
+        amount = Decimal(str(value))
+    except InvalidOperation:
+        raise ValueError("Invalid OpenRouter USD amount") from None
+    if not amount.is_finite() or amount < 0:
+        raise ValueError("Invalid OpenRouter USD amount")
+    return amount
+
+
+def _openrouter_data(path):
+    request = Request(generator.API_BASE + path, headers={"Authorization": "Bearer " + generator.api_key()})
+    with urlopen(request, timeout=15) as response:
+        return json.load(response, parse_float=Decimal)["data"]
+
+
+def _openrouter_balance():
+    credits = _openrouter_data("/credits")
+    return _usd(credits["total_credits"]) - _usd(credits["total_usage"])
+
+
+def _batch_usage(path):
+    entries = read_jsonl(path)
+    if not entries or len(entries) % 2:
+        raise ValueError("Unaccounted OpenRouter request")
+    calls = []
+    for request, response in zip(entries[::2], entries[1::2], strict=True):
+        if request["event"] != "request" or response["event"] != "response":
+            raise ValueError("Unaccounted OpenRouter request")
+        cost = response["cost_usd"]
+        if cost is None:
+            if not response["id"]:
+                raise ValueError("Missing OpenRouter generation ID")
+            generation = _openrouter_data("/generation?" + urlencode({"id": response["id"]}))
+            cost = generation["total_cost"]
+        calls.append({**response, "cost_usd": str(_usd(cost))})
+    return calls
+
+
+def edit_batch(source, batch, prompts, original, cutoff, config, *, usage_path=None):
     endpoint = normalize_endpoint(config["endpoint"])
     muse = generator.request_options(endpoint, config["model"])
     key = generator.api_key() if muse else (
@@ -94,6 +139,10 @@ def edit_batch(source, batch, prompts, original, cutoff, config):
             }}
         if "reasoning_effort" in config:
             params.setdefault("extra_body", {})["reasoning"] = {"effort": config["reasoning_effort"]}
+        if usage_path is not None:
+            params.setdefault("extra_body", {})["usage"] = {"include": True}
+            params.update(max_retries=0, num_retries=0)
+            env["MODE_AIDER_USAGE_JOURNAL"] = str(usage_path.resolve())
         write_json(private / "model.json", [{"name": model, "extra_params": params}])
         write_json(private / "config.json", {})
         score_script = ENTRY.parents[1] / "policy_smoke.py"
@@ -248,6 +297,9 @@ def update(parent, errors, replay, calibration, cutoff, directory, config, progr
     source = parent
     current_cutoff = cutoff
     calls = accepted = 0
+    limit_usd = _usd(config["max_spend_usd"]) if "max_spend_usd" in config else None
+    spend = Decimal(0)
+    stopped = None
     for index, batch in enumerate(batches):
         record = journal / f"{index:06}.json"
         before = hashlib.sha256(source.encode()).hexdigest()
@@ -263,8 +315,46 @@ def update(parent, errors, replay, calibration, cutoff, directory, config, progr
                 current_cutoff = state["cutoff"]
             calls += state["calls"]
             accepted += bool(state["diff"])
+            if limit_usd is not None:
+                spend += sum(_usd(usage["cost_usd"]) for usage in state["openrouter_usage"])
             continue
-        candidate, transcript = edit_batch(source, batch, prompts, original, current_cutoff, config)
+        if limit_usd is None:
+            candidate, transcript = edit_batch(source, batch, prompts, original, current_cutoff, config)
+        else:
+            pending = record.with_suffix(".usage.jsonl")
+            interrupted = pending.exists()
+            if interrupted:
+                stopped = "interrupted_batch"
+            elif spend >= limit_usd:
+                stopped = "spend_limit"
+            else:
+                try:
+                    balance = _openrouter_balance()
+                    if balance < (8 if index == 0 else 1):
+                        stopped = "low_balance"
+                except (OSError, ValueError, KeyError):
+                    stopped = "balance_unavailable"
+            if stopped and not interrupted:
+                break
+            if not interrupted:
+                try:
+                    with pending.open("x"):
+                        pass
+                    candidate, transcript = edit_batch(
+                        source, batch, prompts, original, current_cutoff, config, usage_path=pending,
+                    )
+                except (OSError, RuntimeError, TimeoutExpired):
+                    stopped = "batch_failed"
+            try:
+                batch_usage = _batch_usage(pending)
+            except (OSError, ValueError, KeyError):
+                stopped = "usage_unavailable"
+                break
+            spend += sum(_usd(usage["cost_usd"]) for usage in batch_usage)
+            if stopped:
+                calls += len(batch_usage)
+                write_json(record.with_suffix(".usage.json"), batch_usage)
+                break
         candidate_cutoff = current_cutoff
         diagnostics = {
             "rejection_reason": None, "scoring_seconds": None,
@@ -337,14 +427,23 @@ def update(parent, errors, replay, calibration, cutoff, directory, config, progr
             source.splitlines(keepends=True), candidate.splitlines(keepends=True),
             "before/policy.py", "after/policy.py",
         ))
-        batch_calls = transcript.count("GuardAgent model response")
+        batch_calls = len(batch_usage) if limit_usd is not None else transcript.count("GuardAgent model response")
         write_json(record, {"before": before, "after": hashlib.sha256(candidate.encode()).hexdigest(),
                             "source": candidate, "diff": diff,
                             "transcript": transcript, "calls": batch_calls,
+                            **({"openrouter_usage": batch_usage} if limit_usd is not None else {}),
                             "diagnostics": diagnostics, **({"cutoff": current_cutoff} if guarded else {})})
         source = candidate
         accepted += bool(diff)
         calls += batch_calls
+        if limit_usd is not None:
+            decision = diagnostics["rejection_reason"] or "accepted"
+            progress(f"GuardAgent Aider batch {index + 1}/{len(batches)}: {decision}; ${spend} cumulative")
+    if stopped:
+        progress(f"Stopped GuardAgent Aider before completing batch {index + 1}: {stopped}")
     return source, {"model_calls": calls, "aider_batches": len(batches), "aider_edits_accepted": accepted,
                     "replay_flip_cap": cap,
+                    **({"openrouter_spend_usd": str(spend), "aider_stop_reason": stopped,
+                        "aider_batches_completed": index if stopped else len(batches)}
+                       if limit_usd is not None else {}),
                     **({"accepted_cutoff": current_cutoff} if guarded else {})}

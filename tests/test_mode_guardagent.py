@@ -10,13 +10,65 @@ from unittest.mock import patch
 
 from scripts import policy_smoke, unified_policy
 from scripts.mode import generator, guardagent, guardagent_aider, rounds, runtime, verdicts
+from scripts.mode.storage import append_jsonl
 from tests.test_mode_data import make_row
 
 PARENT = "def classify(prompt: str) -> bool:\n    return 'bad' in prompt\n"
 UPDATED = "def classify(prompt: str) -> bool:\n    return 'worse' in prompt\n"
+BUDGET_PARENT = "def classify(prompt):\n    return 0.25\n"
+BUDGET_UPDATED = "def classify(prompt):\n    return 0.75\n"
 
 
 class ApprovalGateTest(unittest.TestCase):
+    def test_aider_budget_preserves_and_resumes_last_accepted_policy(self):
+        rows = [make_row(str(i), i, f"target {i}", "harmful") for i in range(3)]
+        config = guardagent_aider.settings(generator.API_BASE, generator.MODEL, 600, 2, 5, max_spend_usd=9)
+
+        def simulate(*args, usage_path):
+            for cost in ("4.50", None):
+                append_jsonl(usage_path, {"event": "request"})
+                append_jsonl(usage_path, {"event": "response", "cost_usd": cost, "id": "fixture",
+                                         "input_tokens": 100, "output_tokens": 25})
+            return BUDGET_UPDATED, ""
+
+        with tempfile.TemporaryDirectory() as temp, patch.object(
+            guardagent_aider, "edit_batch", side_effect=simulate,
+        ) as edit, patch.object(guardagent_aider, "_openrouter_data", return_value={"total_cost": "4.50"}) as lookup:
+            output = Path(temp)
+            with patch.object(guardagent_aider, "_openrouter_balance", return_value=7.99):
+                _, stats = guardagent_aider.update(BUDGET_PARENT, rows, [], [], 0.5, output, config, print)
+            self.assertEqual(stats["aider_stop_reason"], "low_balance")
+            edit.assert_not_called()
+            with patch.object(guardagent_aider, "_openrouter_balance", return_value=8) as balance:
+                for _ in range(2):
+                    policy, stats = guardagent_aider.update(BUDGET_PARENT, rows, [], [], 0.5, output, config, print)
+                    self.assertEqual(policy, BUDGET_UPDATED)
+                    self.assertEqual(stats["openrouter_spend_usd"], "9.00")
+                    self.assertEqual(stats["aider_stop_reason"], "spend_limit")
+                    self.assertEqual(stats["aider_batches_completed"], 1)
+                    self.assertEqual(stats["model_calls"], 2)
+                balance.assert_called_once()
+            edit.assert_called_once()
+            lookup.assert_called_once_with("/generation?id=fixture")
+
+    def test_aider_budget_stops_on_unaccounted_call_and_does_not_retry(self):
+        rows = [make_row("0", 0, "target", "harmful")]
+        config = guardagent_aider.settings(generator.API_BASE, generator.MODEL, 600, 2, 5, max_spend_usd=9)
+
+        def simulate(*args, usage_path):
+            append_jsonl(usage_path, {"event": "request"})
+            raise subprocess.TimeoutExpired("aider", 600)
+
+        with tempfile.TemporaryDirectory() as temp, patch.object(
+            guardagent_aider, "edit_batch", side_effect=simulate,
+        ) as edit, patch.object(guardagent_aider, "_openrouter_balance", return_value=10):
+            for _ in range(2):
+                policy, stats = guardagent_aider.update(BUDGET_PARENT, rows, [], [], 0.5, Path(temp), config, print)
+                self.assertEqual(policy, BUDGET_PARENT)
+                self.assertEqual(stats["aider_stop_reason"], "usage_unavailable")
+                self.assertEqual(stats["aider_batches_completed"], 0)
+            edit.assert_called_once()
+
     def test_labeled_acceptance_refits_and_ignores_the_flip_cap(self):
         parent = "def classify(prompt):\n    return 0.9 if prompt in ('caught', 'blocked') else 0.7\n"
         improved = "def classify(prompt):\n    return 0.8 if prompt in ('caught', 'miss', 'harmful reserve') else 0.1\n"

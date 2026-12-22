@@ -284,6 +284,7 @@ def build_guardagent_update(
     new_replay_misses: int | None = None,
     calibration_rows: Iterable[dict[str, Any]] = (),
     fp_neighbors: dict | None = None,
+    max_spend_usd: float | None = None,
 ) -> tuple[Path, int]:
     """Iterative policy update starting from the approved parent source.
 
@@ -292,6 +293,8 @@ def build_guardagent_update(
     """
     from scripts.unified_policy import build_policy
 
+    if max_spend_usd is not None and mode != "aider":
+        raise ValueError("GuardAgent spend limits require Aider")
     parent_source = load_approved_policy(parent_policy_dir).read_text(
         encoding="utf-8"
     )
@@ -305,6 +308,7 @@ def build_guardagent_update(
             api_base, model, timeout, batch_size, replay_flip_cap,
             reasoning_effort=reasoning_effort, new_replay_misses=new_replay_misses,
             fp_neighbors=fp_neighbors is not None,
+            max_spend_usd=max_spend_usd,
         )
         source, stats = guardagent_aider.update(
             parent_source, train_rows if error_rows is None else error_rows, list(replay_rows),

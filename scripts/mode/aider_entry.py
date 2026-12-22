@@ -1,6 +1,7 @@
 """Headless Aider entry point with a fixed edit scope and a trusted test command."""
 
 import json
+import os
 import runpy
 import sys
 from pathlib import Path
@@ -47,14 +48,33 @@ def edit(args):
     Coder.max_reflections = 1
     send = Model.send_completion
     finish_reason = None
+    usage_path = os.environ.get("MODE_AIDER_USAGE_JOURNAL")
+    if usage_path:
+        append_usage = runpy.run_path(str(Path(__file__).with_name("storage.py")))["append_jsonl"]
 
     def count_usage(model, *args, **kwargs):
         nonlocal finish_reason
-        result = send(model, *args, **kwargs)
-        choices = result[1].choices
+        if usage_path:
+            append_usage(Path(usage_path), {"event": "request"})
+        try:
+            result = send(model, *args, **kwargs)
+        except Exception:
+            if usage_path:
+                raise SystemExit(1) from None
+            raise
+        response = result[1]
+        usage = getattr(response, "usage", None)
+        if usage_path:
+            cost = getattr(usage, "cost", None)
+            append_usage(Path(usage_path), {
+                "event": "response", "id": getattr(response, "id", None),
+                "cost_usd": str(cost) if cost is not None else None,
+                "input_tokens": getattr(usage, "prompt_tokens", None),
+                "output_tokens": getattr(usage, "completion_tokens", None),
+            })
+        choices = response.choices
         finish_reason = choices[0].finish_reason if choices else None
         print("GuardAgent model response", flush=True)
-        usage = getattr(result[1], "usage", None)
         if usage is not None:
             print(f"GuardAgent model usage: {usage.prompt_tokens} input, {usage.completion_tokens} output")
         return result
