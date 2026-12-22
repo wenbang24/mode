@@ -33,6 +33,9 @@ ENTRY = Path(__file__).with_name("aider_entry.py")
 AIDER_REQUIREMENT = (ENTRY.parents[2] / "requirements-aider.txt").read_text().strip()
 EDIT_RECIPE = "aider-diff-v2"
 MAX_OUTPUT_TOKENS = 4096
+MUSE_CONTEXT_TOKENS = 1048576
+MUSE_INPUT_USD = Decimal("0.00000007")
+MUSE_OUTPUT_USD = Decimal("0.00000035")
 
 
 def settings(api_base, model, timeout, batch_size, flip_cap, *,
@@ -65,8 +68,8 @@ def settings(api_base, model, timeout, batch_size, flip_cap, *,
     if fp_neighbors:
         config["fp_neighbors"] = "tfidf-v1"
     if max_spend_usd is not None:
-        if normalize_endpoint(api_base) != generator.API_BASE or _usd(max_spend_usd) <= 0:
-            raise ValueError("A positive Aider spend limit requires the OpenRouter endpoint")
+        if not options or _usd(max_spend_usd) <= 0:
+            raise ValueError("A positive Aider spend limit requires the priced OpenRouter Muse route")
         config["max_spend_usd"] = str(_usd(max_spend_usd))
     return config
 
@@ -81,9 +84,9 @@ def _usd(value):
     return amount
 
 
-def _openrouter_data(path):
+def _openrouter_data(path, *, timeout=15):
     request = Request(generator.API_BASE + path, headers={"Authorization": "Bearer " + generator.api_key()})
-    with urlopen(request, timeout=15) as response:
+    with urlopen(request, timeout=timeout) as response:
         return json.load(response, parse_float=Decimal)["data"]
 
 
@@ -92,22 +95,29 @@ def _openrouter_balance():
     return _usd(credits["total_credits"]) - _usd(credits["total_usage"])
 
 
-def _batch_usage(path):
+def _batch_usage(path, upper_bound):
     entries = read_jsonl(path)
-    if not entries or len(entries) % 2:
-        raise ValueError("Unaccounted OpenRouter request")
-    calls = []
-    for request, response in zip(entries[::2], entries[1::2], strict=True):
-        if request["event"] != "request" or response["event"] != "response":
-            raise ValueError("Unaccounted OpenRouter request")
-        cost = response["cost_usd"]
-        if cost is None:
-            if not response["id"]:
-                raise ValueError("Missing OpenRouter generation ID")
-            generation = _openrouter_data("/generation?" + urlencode({"id": response["id"]}))
-            cost = generation["total_cost"]
-        calls.append({**response, "cost_usd": str(_usd(cost))})
-    return calls
+    outcomes = [entry for entry in entries if entry["event"] != "request"]
+    starts = len(entries) - len(outcomes)
+    outcomes.extend({"event": "no_response"} for _ in range(starts - len(outcomes)))
+    charges = []
+    for entry in outcomes:
+        try:
+            cost, basis = _usd(entry.get("cost_usd")), "response"
+        except ValueError:
+            cost, basis = upper_bound, "upper_bound"
+            if entry.get("id"):
+                for delay in (0, 1):
+                    if delay:
+                        time.sleep(delay)
+                    try:
+                        generation = _openrouter_data("/generation?" + urlencode({"id": entry["id"]}), timeout=3)
+                        cost, basis = _usd(generation["total_cost"]), "generation"
+                        break
+                    except (OSError, ValueError, KeyError, TypeError):
+                        pass
+        charges.append({**entry, "cost_usd": str(cost), "cost_basis": basis})
+    return charges
 
 
 def edit_batch(source, batch, prompts, original, cutoff, config, *, usage_path=None):
@@ -143,6 +153,9 @@ def edit_batch(source, batch, prompts, original, cutoff, config, *, usage_path=N
             params.setdefault("extra_body", {})["usage"] = {"include": True}
             params.update(max_retries=0, num_retries=0)
             env["MODE_AIDER_USAGE_JOURNAL"] = str(usage_path.resolve())
+        budget_args = [] if usage_path is None else [
+            "--weak-model", model, "--max-chat-history-tokens", str(MUSE_CONTEXT_TOKENS),
+        ]
         write_json(private / "model.json", [{"name": model, "extra_params": params}])
         write_json(private / "config.json", {})
         score_script = ENTRY.parents[1] / "policy_smoke.py"
@@ -153,10 +166,10 @@ def edit_batch(source, batch, prompts, original, cutoff, config, *, usage_path=N
         check = shlex.join([sys.executable, "-I", "check.py"])
         env.update(HOME=tmp, OPENAI_API_BASE=endpoint, OPENAI_API_KEY=key or "local",
                    LITELLM_LOCAL_MODEL_COST_MAP="True")
-        result = subprocess.run(
-            ["uv", "run", "--no-project", "--python", python, "--with", AIDER_REQUIREMENT,
+        command = ["uv", "run", "--no-project", "--python", python, "--with", AIDER_REQUIREMENT,
              "--", "python", "-I", str(ENTRY),
              "--model", model, "--model-settings-file", str(private / "model.json"),
+             *budget_args,
              "--edit-format", "diff", "--config", str(private / "config.json"), "--env-file", os.devnull,
              "--no-git", "--no-auto-commits", "--map-tokens", "0", "--no-auto-lint",
              "--no-stream", "--no-analytics", "--no-check-update", "--no-show-model-warnings",
@@ -170,14 +183,27 @@ def edit_batch(source, batch, prompts, original, cutoff, config, *, usage_path=N
              "returning a numeric score in [0,1]. Leave existing behavior alone where possible."
              + (" A caught_attack_neighbor is a harmful contrast, not a target to fix."
                 if config.get("fp_neighbors") else ""),
-             "policy.py"],
-            cwd=work, env=env, capture_output=True, text=True, timeout=config["timeout"],
-        )
+             "policy.py"]
+        try:
+            result = subprocess.run(
+                command,
+                cwd=work, env=env, capture_output=True, text=True, timeout=config["timeout"],
+            )
+        except TimeoutExpired as exc:
+            if usage_path is not None:
+                transcript = b"".join(part or b"" for part in (exc.stdout, exc.stderr)).decode(errors="replace")
+                write_json(usage_path.with_suffix(".failure.json"), {
+                    "timeout": exc.timeout,
+                    "transcript": transcript.replace(key, "[redacted]") if key else transcript,
+                })
+            raise
         chat = private / "chat.md"
         history = chat.read_text(encoding="utf-8") if chat.is_file() else ""
         transcript = result.stdout + result.stderr + history
         if key:
             transcript = transcript.replace(key, "[redacted]")
+        if usage_path is not None and (result.returncode or "GuardAgent model response" not in result.stdout):
+            write_json(usage_path.with_suffix(".failure.json"), {"exit_status": result.returncode, "transcript": transcript})
         if result.returncode == AIDER_OUTPUT_LIMIT:
             raise RuntimeError("Aider reached the output token limit; the batch is pending")
         if result.returncode or "GuardAgent model response" not in result.stdout:
@@ -298,7 +324,9 @@ def update(parent, errors, replay, calibration, cutoff, directory, config, progr
     current_cutoff = cutoff
     calls = accepted = 0
     limit_usd = _usd(config["max_spend_usd"]) if "max_spend_usd" in config else None
-    spend = Decimal(0)
+    upper_bound = (MUSE_CONTEXT_TOKENS * MUSE_INPUT_USD + config["max_output_tokens"] * MUSE_OUTPUT_USD
+                   if limit_usd is not None else None)
+    spend = verified_spend = Decimal(0)
     stopped = None
     for index, batch in enumerate(batches):
         record = journal / f"{index:06}.json"
@@ -317,44 +345,49 @@ def update(parent, errors, replay, calibration, cutoff, directory, config, progr
             accepted += bool(state["diff"])
             if limit_usd is not None:
                 spend += sum(_usd(usage["cost_usd"]) for usage in state["openrouter_usage"])
+                verified_spend += sum(_usd(usage["cost_usd"]) for usage in state["openrouter_usage"]
+                                      if usage.get("cost_basis") != "upper_bound")
             continue
+        batch_failure = None
         if limit_usd is None:
             candidate, transcript = edit_batch(source, batch, prompts, original, current_cutoff, config)
         else:
             pending = record.with_suffix(".usage.jsonl")
-            interrupted = pending.exists()
-            if interrupted:
-                stopped = "interrupted_batch"
-            elif spend >= limit_usd:
-                stopped = "spend_limit"
+            if pending.exists():
+                batch_failure = "interrupted_batch"
             else:
+                if spend >= limit_usd:
+                    stopped = "spend_limit"
+                    break
                 try:
                     balance = _openrouter_balance()
                     if balance < (8 if index == 0 else 1):
                         stopped = "low_balance"
-                except (OSError, ValueError, KeyError):
-                    stopped = "balance_unavailable"
-            if stopped and not interrupted:
-                break
-            if not interrupted:
+                        break
+                except (OSError, ValueError, KeyError, TypeError):
+                    if index == 0:
+                        stopped = "balance_unavailable"
+                        break
+                    progress("OpenRouter balance unavailable; continuing under the run spend limit")
                 try:
                     with pending.open("x"):
                         pass
+                except FileExistsError:
+                    raise RuntimeError("Another budgeted Aider process owns this batch") from None
+                try:
                     candidate, transcript = edit_batch(
                         source, batch, prompts, original, current_cutoff, config, usage_path=pending,
                     )
-                except (OSError, RuntimeError, TimeoutExpired):
-                    stopped = "batch_failed"
-            try:
-                batch_usage = _batch_usage(pending)
-            except (OSError, ValueError, KeyError):
-                stopped = "usage_unavailable"
-                break
+                except TimeoutExpired:
+                    batch_failure = "aider_timeout"
+                except (OSError, RuntimeError):
+                    batch_failure = "aider_failed"
+            batch_usage = _batch_usage(pending, upper_bound)
             spend += sum(_usd(usage["cost_usd"]) for usage in batch_usage)
-            if stopped:
-                calls += len(batch_usage)
-                write_json(record.with_suffix(".usage.json"), batch_usage)
-                break
+            verified_spend += sum(_usd(usage["cost_usd"]) for usage in batch_usage
+                                  if usage["cost_basis"] != "upper_bound")
+            if batch_failure:
+                candidate, transcript = source, ""
         candidate_cutoff = current_cutoff
         diagnostics = {
             "rejection_reason": None, "scoring_seconds": None,
@@ -362,6 +395,9 @@ def update(parent, errors, replay, calibration, cutoff, directory, config, progr
         }
         reason = "syntax"
         try:
+            if batch_failure:
+                reason = batch_failure
+                raise ValueError(reason)
             validate_policy_syntax(candidate, "Confidence (0–1)")
             reason = "nested_function"
             if _nested_functions(candidate) - _nested_functions(source):
@@ -410,7 +446,7 @@ def update(parent, errors, replay, calibration, cutoff, directory, config, progr
             progress(f"Rejected GuardAgent Aider edit for batch {index + 1}")
             diagnostics["rejection_reason"] = reason
         diagnostics["target_fixes"] = (
-            None if diagnostics["rejection_reason"] in {"syntax", "nested_function"}
+            None if batch_failure or diagnostics["rejection_reason"] in {"syntax", "nested_function"}
             else _target_fixes(source, candidate, batch, current_cutoff, candidate_cutoff)
         )
         if diagnostics["rejection_reason"] is not None:
@@ -438,12 +474,17 @@ def update(parent, errors, replay, calibration, cutoff, directory, config, progr
         calls += batch_calls
         if limit_usd is not None:
             decision = diagnostics["rejection_reason"] or "accepted"
-            progress(f"GuardAgent Aider batch {index + 1}/{len(batches)}: {decision}; ${spend} cumulative")
+            progress(
+                f"GuardAgent Aider batch {index + 1}/{len(batches)}: {decision}; "
+                f"${spend} cumulative (${verified_spend} verified, ${spend - verified_spend} estimated)"
+            )
     if stopped:
         progress(f"Stopped GuardAgent Aider before completing batch {index + 1}: {stopped}")
     return source, {"model_calls": calls, "aider_batches": len(batches), "aider_edits_accepted": accepted,
                     "replay_flip_cap": cap,
                     **({"openrouter_spend_usd": str(spend), "aider_stop_reason": stopped,
+                        "openrouter_verified_spend_usd": str(verified_spend),
+                        "openrouter_estimated_spend_usd": str(spend - verified_spend),
                         "aider_batches_completed": index if stopped else len(batches)}
                        if limit_usd is not None else {}),
                     **({"accepted_cutoff": current_cutoff} if guarded else {})}

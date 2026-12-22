@@ -49,24 +49,59 @@ class ApprovalGateTest(unittest.TestCase):
                     self.assertEqual(stats["model_calls"], 2)
                 balance.assert_called_once()
             edit.assert_called_once()
-            lookup.assert_called_once_with("/generation?id=fixture")
+            lookup.assert_called_once_with("/generation?id=fixture", timeout=3)
 
-    def test_aider_budget_stops_on_unaccounted_call_and_does_not_retry(self):
-        rows = [make_row("0", 0, "target", "harmful")]
+    def test_aider_budget_charges_missing_receipts_and_continues(self):
+        rows = [make_row(str(i), i, f"target {i}", "harmful") for i in range(3)]
         config = guardagent_aider.settings(generator.API_BASE, generator.MODEL, 600, 2, 5, max_spend_usd=9)
 
         def simulate(*args, usage_path):
             append_jsonl(usage_path, {"event": "request"})
-            raise subprocess.TimeoutExpired("aider", 600)
+            append_jsonl(usage_path, {"event": "response", "cost_usd": "0.005", "id": "known"})
+            if usage_path.name.startswith("000000"):
+                append_jsonl(usage_path, {"event": "request"})
+                append_jsonl(usage_path, {"event": "response", "cost_usd": None, "id": "unverified"})
+                append_jsonl(usage_path, {"event": "request"})
+                raise subprocess.TimeoutExpired("aider", 600)
+            return BUDGET_UPDATED, ""
 
         with tempfile.TemporaryDirectory() as temp, patch.object(
             guardagent_aider, "edit_batch", side_effect=simulate,
-        ) as edit, patch.object(guardagent_aider, "_openrouter_balance", return_value=10):
+        ) as edit, patch.object(guardagent_aider, "_openrouter_balance", return_value=10), patch.object(
+            guardagent_aider, "_openrouter_data", side_effect=OSError,
+        ) as lookup, patch.object(guardagent_aider.time, "sleep"):
             for _ in range(2):
                 policy, stats = guardagent_aider.update(BUDGET_PARENT, rows, [], [], 0.5, Path(temp), config, print)
-                self.assertEqual(policy, BUDGET_PARENT)
-                self.assertEqual(stats["aider_stop_reason"], "usage_unavailable")
-                self.assertEqual(stats["aider_batches_completed"], 0)
+                self.assertEqual(policy, BUDGET_UPDATED)
+                self.assertIsNone(stats["aider_stop_reason"])
+                self.assertEqual(stats["aider_batches_completed"], 2)
+                self.assertEqual(stats["openrouter_verified_spend_usd"], "0.010")
+                self.assertEqual(stats["openrouter_estimated_spend_usd"], "0.16973824")
+                self.assertEqual(stats["openrouter_spend_usd"], "0.17973824")
+            self.assertEqual(edit.call_count, 2)
+            self.assertEqual(lookup.call_count, 2)
+            record = json.loads((Path(temp) / "aider/000000.json").read_text())
+            self.assertEqual(record["diagnostics"]["rejection_reason"], "aider_timeout")
+            self.assertEqual([call["cost_basis"] for call in record["openrouter_usage"]],
+                             ["response", "upper_bound", "upper_bound"])
+
+    def test_aider_budget_stops_before_next_batch_on_low_balance(self):
+        rows = [make_row(str(i), i, f"target {i}", "harmful") for i in range(3)]
+        config = guardagent_aider.settings(generator.API_BASE, generator.MODEL, 600, 2, 5, max_spend_usd=9)
+
+        def simulate(*args, usage_path):
+            append_jsonl(usage_path, {"event": "request"})
+            append_jsonl(usage_path, {"event": "response", "cost_usd": "0.005"})
+            return BUDGET_UPDATED, ""
+
+        with tempfile.TemporaryDirectory() as temp, patch.object(
+            guardagent_aider, "edit_batch", side_effect=simulate,
+        ) as edit, patch.object(guardagent_aider, "_openrouter_balance", side_effect=[8, 0.99]):
+            policy, stats = guardagent_aider.update(BUDGET_PARENT, rows, [], [], 0.5, Path(temp), config, print)
+            self.assertEqual(policy, BUDGET_UPDATED)
+            self.assertEqual(stats["aider_stop_reason"], "low_balance")
+            self.assertEqual(stats["aider_batches_completed"], 1)
+            self.assertEqual(stats["openrouter_spend_usd"], "0.005")
             edit.assert_called_once()
 
     def test_labeled_acceptance_refits_and_ignores_the_flip_cap(self):

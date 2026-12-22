@@ -58,8 +58,12 @@ def edit(args):
             append_usage(Path(usage_path), {"event": "request"})
         try:
             result = send(model, *args, **kwargs)
-        except Exception:
+        except Exception as exc:
             if usage_path:
+                append_usage(Path(usage_path), {
+                    "event": "error", "type": type(exc).__name__,
+                    "status": getattr(exc, "status_code", None),
+                })
                 raise SystemExit(1) from None
             raise
         response = result[1]
