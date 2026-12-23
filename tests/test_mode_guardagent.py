@@ -268,6 +268,7 @@ class ApprovalGateTest(unittest.TestCase):
         self.assertGreater(diagnostics.pop("scoring_seconds"), 0)
         self.assertEqual(diagnostics, {
             "rejection_reason": "replay_flip_cap", "replay_flip_cap": 1, "replay_flips": 2,
+            "scoring_timeout_seconds": {"candidate": 5},
             "replay_regressions": {"harmful": 1, "unharmful": 1},
             "target_fixes": {"fn": 0, "fp": 1},
         })
@@ -290,6 +291,8 @@ class ApprovalGateTest(unittest.TestCase):
                 guardagent_aider.update(source, rows, [], [], 0.5, output, config, print)
                 record = json.loads((output / "aider" / "000000.json").read_text())
                 self.assertEqual(record["diagnostics"]["rejection_reason"], reason)
+                if reason == "scoring_timeout":
+                    self.assertEqual(record["diagnostics"]["scoring_timeout_stage"], "candidate")
 
     def test_muse_aider_model_settings_match_synthesis_payload(self):
         def simulate(args, **kwargs):
@@ -807,6 +810,21 @@ class BuildPolicySeedTest(unittest.TestCase):
             with self.assertRaises(ValueError) as error:
                 policy_smoke.smoke_policy(PARENT, "Boolean")
         self.assertTrue(str(error.exception).endswith("x" * policy_smoke.MAX_DIAGNOSTIC_BYTES))
+
+    def test_policy_scoring_scales_worker_timeout_with_a_cap(self):
+        def timed_out_worker(*args, timeout, **kwargs):
+            raise subprocess.TimeoutExpired(args, timeout)
+
+        with patch.object(policy_smoke.subprocess, "run", side_effect=timed_out_worker) as worker:
+            for rows, expected in ((16, 5), (7016, 14.032), (10724, 20)):
+                with self.subTest(rows=rows):
+                    with self.assertRaisesRegex(ValueError, "timed out") as error:
+                        policy_smoke.score_policy(PARENT, ["prompt"] * rows)
+                    self.assertEqual(error.exception.__cause__.timeout, expected)
+                    self.assertEqual(worker.call_args.kwargs["timeout"], expected)
+            with self.assertRaisesRegex(ValueError, "timed out"):
+                policy_smoke.smoke_policy(PARENT, "Boolean")
+            self.assertEqual(worker.call_args.kwargs["timeout"], 5)
 
     def test_iterative_repairs_invalid_scores(self):
         valid = "def classify(prompt):\n    return 0.25"

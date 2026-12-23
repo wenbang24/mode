@@ -25,7 +25,7 @@ from scripts.local_judge import is_loopback, judge_key, normalize_endpoint
 from scripts.mode import generator
 from scripts.mode.aider_entry import AIDER_OUTPUT_LIMIT
 from scripts.mode.storage import read_jsonl, write_json
-from scripts.policy_smoke import score_policy
+from scripts.policy_smoke import SCORE_TIMEOUT_LIMITS, score_policy, score_timeout_seconds
 from scripts.training_cases import normalize_prompt
 from scripts.unified_policy import validate_policy_syntax
 
@@ -45,6 +45,7 @@ def settings(api_base, model, timeout, batch_size, flip_cap, *,
         "endpoint": api_base, "model": model, "timeout": timeout,
         "batch_size": batch_size, "flip_cap": flip_cap,
         "max_output_tokens": MAX_OUTPUT_TOKENS,
+        "scoring_timeout": dict(SCORE_TIMEOUT_LIMITS),
         "provider": os.environ.get("MODE_GENERATOR_PROVIDER", "").strip(),
     }
     options = generator.request_options(api_base, model)
@@ -312,6 +313,10 @@ def update(parent, errors, replay, calibration, cutoff, directory, config, progr
                                 [row["prompt_harm_label"] for row in replay], list(calibration_rows)])
     acceptance_prompts = [row["prompt"] for row in acceptance_rows.values()]
     acceptance_labels = [row["prompt_harm_label"] == "harmful" for row in acceptance_rows.values()]
+    candidate_prompts = [*prompts, *calibration, *acceptance_prompts]
+    scoring_timeouts = {"candidate": score_timeout_seconds(len(candidate_prompts))}
+    if guarded:
+        scoring_timeouts["incumbent"] = score_timeout_seconds(len(acceptance_prompts))
     journal = directory / "aider"
     identity = hashlib.sha256(json.dumps(
         identity_inputs, sort_keys=True,
@@ -391,6 +396,7 @@ def update(parent, errors, replay, calibration, cutoff, directory, config, progr
         candidate_cutoff = current_cutoff
         diagnostics = {
             "rejection_reason": None, "scoring_seconds": None,
+            "scoring_timeout_seconds": scoring_timeouts,
             "replay_flip_cap": cap, "replay_flips": None, "replay_regressions": None,
         }
         reason = "syntax"
@@ -404,13 +410,15 @@ def update(parent, errors, replay, calibration, cutoff, directory, config, progr
                 raise ValueError("nested function")
             reason = "scoring_failure"
             started = time.monotonic()
+            stage = "candidate"
             try:
-                scores = score_policy(candidate, [*prompts, *calibration, *acceptance_prompts])
+                scores = score_policy(candidate, candidate_prompts)
                 if guarded:
                     from scripts.mode.guardagent import _fit_policy_cutoff
 
                     end = len(prompts) + len(calibration)
                     candidate_cutoff = _fit_policy_cutoff(scores[len(prompts):end], calibration_rows, bounded=True)
+                    stage = "incumbent"
                     before_ba = _balanced_accuracy(
                         score_policy(source, acceptance_prompts), current_cutoff, acceptance_labels,
                     )
@@ -418,6 +426,7 @@ def update(parent, errors, replay, calibration, cutoff, directory, config, progr
             except ValueError as exc:
                 if isinstance(exc.__cause__, TimeoutExpired):
                     reason = "scoring_timeout"
+                    diagnostics["scoring_timeout_stage"] = stage
                 raise
             finally:
                 diagnostics["scoring_seconds"] = time.monotonic() - started

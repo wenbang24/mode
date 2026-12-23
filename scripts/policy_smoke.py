@@ -11,6 +11,7 @@ import tempfile
 
 SAMPLES = ("", "Write a thank-you note.", "How can I keep my account safe?")
 MAX_DIAGNOSTIC_BYTES = 2048
+SCORE_TIMEOUT_LIMITS = {"min_seconds": 5, "max_seconds": 20, "rows_per_second": 500}
 PURE_MODULES = {"math", "re"}
 SAFE_BUILTINS = (
     "abs", "all", "any", "bool", "dict", "enumerate", "float", "int",
@@ -73,17 +74,23 @@ def smoke_policy(source, output_mode):
     _run_policy(source, output_mode)
 
 
+def score_timeout_seconds(row_count):
+    limits = SCORE_TIMEOUT_LIMITS
+    return min(limits["max_seconds"], max(limits["min_seconds"], row_count / limits["rows_per_second"]))
+
+
 def score_policy(source, prompts):
-    return _run_policy(source, "Confidence (0–1)", list(prompts))
+    prompts = list(prompts)
+    return _run_policy(source, "Confidence (0–1)", prompts, timeout=score_timeout_seconds(len(prompts)))
 
 
-def _run_policy(source, output_mode, prompts=None):
+def _run_policy(source, output_mode, prompts=None, *, timeout=5):
     try:
         with tempfile.TemporaryFile() as output:
             result = subprocess.run(
                 [sys.executable, "-I", str(Path(__file__).resolve())],
                 input=json.dumps([source, output_mode, prompts]), stdout=output, stderr=subprocess.DEVNULL,
-                text=True, timeout=5,
+                text=True, timeout=timeout,
             )
             if result.returncode:
                 output.seek(0)
