@@ -157,6 +157,46 @@ class ApprovalGateTest(unittest.TestCase):
             ):
                 guardagent_aider.edit_batch(PARENT, [], [], [], 0.5, config)
 
+    def test_policy_compaction_uses_g1_and_resumes_without_repaying(self):
+        parent = "def classify(prompt):\n    return 0.9 if prompt == 'caught' else 0.1\n"
+        edit = "def classify(prompt):\n    return 0.9 if prompt in ('caught', 'miss', 'reserve') else 0.1\n"
+        equivalent = edit.replace("    return ", "    return (").rstrip() + ")\n"
+        regression = edit.replace("'caught', ", "")
+        replay = [make_row("r", 0, "caught", "harmful")]
+        errors = [make_row("e", 1, "miss", "harmful")]
+        calibration = [make_row("p", 2, "reserve", "harmful"), make_row("n", 3, "clean", "unharmful")]
+        config = guardagent_aider.settings(
+            generator.API_BASE, generator.MODEL, 600, 2, 5, new_replay_misses=0,
+            max_spend_usd=9, compact_policy=True,
+        )
+        config["compact_policy"]["accepted_interval"] = 1
+        for rewritten, reason in ((equivalent, None), (regression, "new_replay_misses")):
+            def simulate(source, batch, *_args, usage_path, rewrite=False):
+                self.assertEqual(source, edit if rewrite else parent)
+                self.assertEqual(bool(batch), not rewrite)
+                append_jsonl(usage_path, {"event": "request"})
+                append_jsonl(usage_path, {"event": "response", "cost_usd": "0.01"})
+                return (rewritten if rewrite else edit), ""
+
+            with self.subTest(reason=reason), tempfile.TemporaryDirectory() as temp, patch.object(
+                guardagent_aider, "edit_batch", side_effect=simulate,
+            ) as model, patch.object(guardagent_aider, "_openrouter_balance", return_value=9):
+                for _ in range(2):
+                    policy, stats = guardagent_aider.update(
+                        parent, errors, replay, ["reserve", "clean"], 0.5, Path(temp), config, print,
+                        calibration_rows=calibration, balance_with_replay=False,
+                    )
+                    self.assertEqual(policy, edit if reason else equivalent)
+                    self.assertEqual(stats["aider_batches_completed"], 1)
+                    self.assertEqual(stats["aider_rewrites_attempted"], 1)
+                    self.assertEqual(stats["aider_rewrites_accepted"], int(reason is None))
+                    self.assertEqual(stats["openrouter_spend_usd"], "0.02")
+                self.assertEqual(model.call_count, 2)
+                record = json.loads((Path(temp) / "aider/000000-rewrite.json").read_text())
+                self.assertEqual(record["proposal"], "rewrite")
+                self.assertEqual(record["diagnostics"]["rejection_reason"], reason)
+                self.assertEqual(record["diagnostics"]["policy_lines_after"], 2)
+
     def test_fp_batches_contain_only_labeled_nearest_caught_attack_contrasts(self):
         rows = [make_row("fp", 1, "printer troubleshooting jam", "unharmful"),
                 make_row("fn", 2, "printer troubleshooting", "harmful")]

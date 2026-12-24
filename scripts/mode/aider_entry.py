@@ -17,7 +17,10 @@ def check(smoke_path, replay_path):
         prompts, original, cutoff, cap = json.loads(Path(replay_path).read_text())
         score = runpy.run_path(smoke_path)["score_policy"]
         predictions = [value >= cutoff for value in score(policy.read_text(), prompts)]
-    except (OSError, ValueError):
+    except (OSError, ValueError) as exc:
+        failure = str(exc).removeprefix("Policy smoke execution failed: builtins.ValueError: ")
+        if failure.startswith(("Smoke execution does not support ", "Smoke execution does not permit ")):
+            print(failure)
         print("Policy failed smoke or returned invalid scores.")
         return 1
     if cap is not None and sum(a != b for a, b in zip(original, predictions, strict=True)) > cap:
