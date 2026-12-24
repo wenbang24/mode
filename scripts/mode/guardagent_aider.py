@@ -191,7 +191,8 @@ def edit_batch(source, batch, prompts, original, cutoff, config, *, usage_path=N
                 )
             message += (
                 f" Aim for at most {target} lines. Consolidate overlapping rules instead of appending rules. "
-                "Use bounded regexes and do not use try/except or .decode(); the policy sandbox rejects them."
+                "Use literal checks before regex searches when equivalent; avoid broad repeated searches "
+                "on long prompts and bound regex spans. Do not use try/except or .decode(); the policy sandbox rejects them."
             )
         command = ["uv", "run", "--no-project", "--python", python, "--with", AIDER_REQUIREMENT,
              "--", "python", "-I", str(ENTRY),
@@ -295,6 +296,13 @@ def _balanced_accuracy(scores, cutoff, labels):
     return sum(rates) / len(rates)
 
 
+def _cacheable_incumbent(source):
+    # A set's iteration order can vary between isolated workers.
+    return not any(isinstance(node, (ast.Set, ast.SetComp))
+                   or isinstance(node, ast.Name) and node.id == "set"
+                   for node in ast.walk(ast.parse(source)))
+
+
 def update(parent, errors, replay, calibration, cutoff, directory, config, progress, *,
            balance_with_replay=True, calibration_rows=(), neighbors=None):
     half = config["batch_size"] // 2
@@ -347,6 +355,7 @@ def update(parent, errors, replay, calibration, cutoff, directory, config, progr
     write_json(marker, identity)
     source = parent
     current_cutoff = cutoff
+    incumbent_ba = None
     calls = accepted = 0
     completed = rewrites = rewrites_accepted = edits_since_rewrite = 0
     accepted_scoring_seconds = 0
@@ -380,6 +389,8 @@ def update(parent, errors, replay, calibration, cutoff, directory, config, progr
             source = state["source"]
             if guarded:
                 current_cutoff = state["cutoff"]
+                if state["diff"]:
+                    incumbent_ba = None
             calls += state["calls"]
             accepted += bool(state["diff"])
             if rewrite:
@@ -470,9 +481,14 @@ def update(parent, errors, replay, calibration, cutoff, directory, config, progr
                     end = len(prompts) + len(calibration)
                     candidate_cutoff = _fit_policy_cutoff(scores[len(prompts):end], calibration_rows, bounded=True)
                     stage = "incumbent"
-                    before_ba = _balanced_accuracy(
-                        score_policy(source, acceptance_prompts), current_cutoff, acceptance_labels,
-                    )
+                    if incumbent_ba is None:
+                        before_ba = _balanced_accuracy(
+                            score_policy(source, acceptance_prompts), current_cutoff, acceptance_labels,
+                        )
+                        if _cacheable_incumbent(source):
+                            incumbent_ba = before_ba
+                    else:
+                        before_ba = incumbent_ba
                     after_ba = _balanced_accuracy(scores[end:], candidate_cutoff, acceptance_labels)
             except ValueError as exc:
                 if isinstance(exc.__cause__, TimeoutExpired):
@@ -523,6 +539,7 @@ def update(parent, errors, replay, calibration, cutoff, directory, config, progr
             )
         elif guarded:
             current_cutoff = candidate_cutoff
+            incumbent_ba = None
         diff = "".join(difflib.unified_diff(
             source.splitlines(keepends=True), candidate.splitlines(keepends=True),
             "before/policy.py", "after/policy.py",

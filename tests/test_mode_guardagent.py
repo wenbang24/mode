@@ -142,6 +142,31 @@ class ApprovalGateTest(unittest.TestCase):
                 self.assertGreater(record["diagnostics"]["replay_flips"], 0)
                 self.assertEqual(record["diagnostics"]["rejection_reason"], reason)
 
+    def test_guarded_aider_reuses_only_the_current_incumbent(self):
+        parent = "def classify(prompt):\n    return 0.9 if prompt == 'caught' else 0.1\n"
+        improved = parent.replace("prompt == 'caught'", "prompt in ('caught', 'miss 0', 'reserve')")
+        regression = parent.replace("prompt == 'caught'", "prompt == 'reserve'")
+        replay = [make_row("r", 0, "caught", "harmful")]
+        errors = [make_row(str(i), i, f"miss {i}", "harmful") for i in range(8)]
+        calibration = [make_row("p", 9, "reserve", "harmful"), make_row("n", 10, "benign", "unharmful")]
+        config = guardagent_aider.settings("", "", 1, 2, 5, new_replay_misses=0)
+        acceptance = ["caught", *[row["prompt"] for row in errors]]
+        with tempfile.TemporaryDirectory() as temp, patch.object(
+            guardagent_aider, "edit_batch", side_effect=[(regression, ""), (regression, ""),
+                                                        (improved, ""), (regression, "")],
+        ), patch.object(guardagent_aider, "score_policy", wraps=policy_smoke.score_policy) as scorer:
+            result, _ = guardagent_aider.update(
+                parent, errors, replay, ["reserve", "benign"], 0.5, Path(temp), config, print,
+                balance_with_replay=False, calibration_rows=calibration,
+            )
+            self.assertEqual(result, improved)
+            self.assertEqual([call.args[0] for call in scorer.call_args_list if call.args[1] == acceptance],
+                             [parent, improved])
+            self.assertEqual(
+                [json.loads(p.read_text())["diagnostics"]["previous_balanced_accuracy"]
+                 for p in sorted((Path(temp) / "aider").glob("0*.json"))], [1/9, 1/9, 1/9, 2/9],
+            )
+
     def test_aider_configurable_reasoning_and_timeout(self):
         for effort in ("medium", "high"):
             def simulate(args, **kwargs):
