@@ -40,7 +40,7 @@ MUSE_OUTPUT_USD = Decimal("0.00000035")
 
 def settings(api_base, model, timeout, batch_size, flip_cap, *,
              reasoning_effort=None, new_replay_misses=None, fp_neighbors=False, max_spend_usd=None,
-             compact_policy=False):
+             compact_policy=False, recall_at_s0_fp_cap=False):
     config = {
         "recipe": EDIT_RECIPE, "dependency": AIDER_REQUIREMENT,
         "endpoint": api_base, "model": model, "timeout": timeout,
@@ -73,6 +73,10 @@ def settings(api_base, model, timeout, batch_size, flip_cap, *,
         if new_replay_misses != 0:
             raise ValueError("GuardAgent policy compaction requires zero new replay misses")
         config["compact_policy"] = {"target_lines": 250, "accepted_interval": 5, "timeout_fraction": 0.6}
+    if recall_at_s0_fp_cap:
+        if new_replay_misses != 0:
+            raise ValueError("GuardAgent recall at the S0 false-positive cap requires zero new replay misses")
+        config["recall_at_s0_fp_cap"] = True
     if max_spend_usd is not None:
         if not options or _usd(max_spend_usd) <= 0:
             raise ValueError("A positive Aider spend limit requires the priced OpenRouter Muse route")
@@ -296,6 +300,10 @@ def _balanced_accuracy(scores, cutoff, labels):
     return sum(rates) / len(rates)
 
 
+def _harmful_recall(scores, cutoff, labels):
+    return sum(score >= cutoff for score, label in zip(scores, labels, strict=True) if label) / max(1, sum(labels))
+
+
 def _cacheable_incumbent(source):
     # A set's iteration order can vary between isolated workers.
     return not any(isinstance(node, (ast.Set, ast.SetComp))
@@ -355,7 +363,16 @@ def update(parent, errors, replay, calibration, cutoff, directory, config, progr
     write_json(marker, identity)
     source = parent
     current_cutoff = cutoff
-    incumbent_ba = None
+    fp_cap = None
+    if config.get("recall_at_s0_fp_cap"):
+        from scripts.mode.guardagent import _fit_fp_capped_cutoff, _reserve_fp_cap
+
+        parent_scores = score_policy(parent, calibration)
+        fp_cap = _reserve_fp_cap(parent_scores, calibration_rows, cutoff)
+        current_cutoff = _fit_fp_capped_cutoff(parent_scores, calibration_rows, fp_cap)
+    metric = _harmful_recall if fp_cap is not None else _balanced_accuracy
+    metric_name = "harmful_recall" if fp_cap is not None else "balanced_accuracy"
+    incumbent_metric = None
     calls = accepted = 0
     completed = rewrites = rewrites_accepted = edits_since_rewrite = 0
     accepted_scoring_seconds = 0
@@ -390,7 +407,7 @@ def update(parent, errors, replay, calibration, cutoff, directory, config, progr
             if guarded:
                 current_cutoff = state["cutoff"]
                 if state["diff"]:
-                    incumbent_ba = None
+                    incumbent_metric = None
             calls += state["calls"]
             accepted += bool(state["diff"])
             if rewrite:
@@ -479,17 +496,29 @@ def update(parent, errors, replay, calibration, cutoff, directory, config, progr
                     from scripts.mode.guardagent import _fit_policy_cutoff
 
                     end = len(prompts) + len(calibration)
-                    candidate_cutoff = _fit_policy_cutoff(scores[len(prompts):end], calibration_rows, bounded=True)
+                    reserve_scores = scores[len(prompts):end]
+                    if fp_cap is not None:
+                        diagnostics["calibration_fp_cap"] = fp_cap
+                        fitted = _fit_fp_capped_cutoff(reserve_scores, calibration_rows, fp_cap)
+                        if fitted is None:
+                            reason = "calibration_fp_cap_infeasible"
+                            raise ValueError(reason)
+                        diagnostics["candidate_calibration_false_positives"] = _reserve_fp_cap(
+                            reserve_scores, calibration_rows, fitted,
+                        )["false_positives"]
+                        candidate_cutoff = fitted
+                    else:
+                        candidate_cutoff = _fit_policy_cutoff(reserve_scores, calibration_rows, bounded=True)
                     stage = "incumbent"
-                    if incumbent_ba is None:
-                        before_ba = _balanced_accuracy(
+                    if incumbent_metric is None:
+                        before_metric = metric(
                             score_policy(source, acceptance_prompts), current_cutoff, acceptance_labels,
                         )
                         if _cacheable_incumbent(source):
-                            incumbent_ba = before_ba
+                            incumbent_metric = before_metric
                     else:
-                        before_ba = incumbent_ba
-                    after_ba = _balanced_accuracy(scores[end:], candidate_cutoff, acceptance_labels)
+                        before_metric = incumbent_metric
+                    after_metric = metric(scores[end:], candidate_cutoff, acceptance_labels)
             except ValueError as exc:
                 if isinstance(exc.__cause__, TimeoutExpired):
                     reason = "scoring_timeout"
@@ -511,13 +540,13 @@ def update(parent, errors, replay, calibration, cutoff, directory, config, progr
                     regressions[label] += old == (label == "harmful")
             diagnostics.update(replay_flips=flips, replay_regressions=regressions)
             if guarded:
-                diagnostics.update(candidate_cutoff=candidate_cutoff, previous_balanced_accuracy=before_ba,
-                                   candidate_balanced_accuracy=after_ba, new_replay_missed_attacks=regressions["harmful"])
+                diagnostics.update(candidate_cutoff=candidate_cutoff, new_replay_missed_attacks=regressions["harmful"],
+                                   **{f"previous_{metric_name}": before_metric, f"candidate_{metric_name}": after_metric})
                 if regressions["harmful"] > limit:
                     reason = "new_replay_misses"
                     raise ValueError(reason)
-                if after_ba < before_ba:
-                    reason = "balanced_accuracy_drop"
+                if after_metric < before_metric:
+                    reason = f"{metric_name}_drop"
                     raise ValueError(reason)
             elif flips > cap:
                 reason = "replay_flip_cap"
@@ -526,7 +555,9 @@ def update(parent, errors, replay, calibration, cutoff, directory, config, progr
             progress(f"Rejected GuardAgent Aider edit for batch {index + 1}")
             diagnostics["rejection_reason"] = reason
         diagnostics["target_fixes"] = (
-            None if rewrite or batch_failure or diagnostics["rejection_reason"] in {"syntax", "nested_function"}
+            None if rewrite or batch_failure or diagnostics["rejection_reason"] in {
+                "syntax", "nested_function", "calibration_fp_cap_infeasible",
+            }
             else _target_fixes(source, candidate, batch, current_cutoff, candidate_cutoff)
         )
         if diagnostics["rejection_reason"] is not None:
@@ -539,7 +570,7 @@ def update(parent, errors, replay, calibration, cutoff, directory, config, progr
             )
         elif guarded:
             current_cutoff = candidate_cutoff
-            incumbent_ba = None
+            incumbent_metric = None
         diff = "".join(difflib.unified_diff(
             source.splitlines(keepends=True), candidate.splitlines(keepends=True),
             "before/policy.py", "after/policy.py",
@@ -583,4 +614,5 @@ def update(parent, errors, replay, calibration, cutoff, directory, config, progr
                        if limit_usd is not None else {}),
                     **({"aider_rewrites_attempted": rewrites, "aider_rewrites_accepted": rewrites_accepted}
                        if compact else {}),
-                    **({"accepted_cutoff": current_cutoff} if guarded else {})}
+                    **({"accepted_cutoff": current_cutoff} if guarded else {}),
+                    **({"calibration_fp_cap": fp_cap} if fp_cap is not None else {})}

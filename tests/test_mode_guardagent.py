@@ -2,6 +2,7 @@
 
 import io
 import json
+import math
 import subprocess
 import tempfile
 import unittest
@@ -141,6 +142,47 @@ class ApprovalGateTest(unittest.TestCase):
                 self.assertIsNone(record["diagnostics"]["replay_flip_cap"])
                 self.assertGreater(record["diagnostics"]["replay_flips"], 0)
                 self.assertEqual(record["diagnostics"]["rejection_reason"], reason)
+
+    def test_recall_at_s0_fp_cap_gates_and_approves_at_the_same_cutoff(self):
+        parent = ("def classify(prompt):\n"
+                  "    return {'caught': 0.9, 'known': 0.8, 'reserve': 0.9,"
+                  " 'bad benign': 0.8, 'tied benign': 0.3}.get(prompt, 0.1)\n")
+        improved = parent.replace("'known': 0.8", "'known': 0.8, 'miss': 0.8")
+        recall_drop = parent.replace("'known': 0.8", "'known': 0.1")
+        replay_drop = improved.replace("'caught': 0.9", "'caught': 0.1")
+        no_feasible_cutoff = improved.replace("'bad benign': 0.8, 'tied benign': 0.3",
+                                              "'bad benign': 1.0, 'tied benign': 1.0")
+        replay = [make_row("caught", 0, "caught", "harmful")]
+        errors = [make_row(p, i, p, "harmful") for i, p in enumerate(("known", "miss"), 1)]
+        reserve = [make_row("p", 3, "reserve", "harmful")] + [
+            make_row(p, i, p, "unharmful") for i, p in enumerate(("bad benign", "tied benign", "clean"), 4)
+        ]
+        prompts = [row["prompt"] for row in reserve]
+        model = {"api_base": "", "model": "", "timeout": 1}
+        for proposal, reason in ((improved, None), (recall_drop, "harmful_recall_drop"),
+                                 (replay_drop, "new_replay_misses"),
+                                 (no_feasible_cutoff, "calibration_fp_cap_infeasible")):
+            with self.subTest(reason=reason), tempfile.TemporaryDirectory() as temp, patch.object(
+                guardagent_aider, "edit_batch", return_value=(proposal, ""),
+            ):
+                original, candidate = (Path(temp) / name for name in ("original", "candidate"))
+                guardagent.write_candidate(original, parent, {}, cutoff=0.5)
+                guardagent.approve(original)
+                guardagent.build_guardagent_update(
+                    original, errors, candidate, **model, replay_rows=replay,
+                    calibration_rows=reserve, calibration_prompts=prompts, new_replay_misses=0,
+                    recall_at_s0_fp_cap=True,
+                )
+                guardagent.auto_approve_update(candidate, reserve, **model, cutoff_split="calibration")
+                state = guardagent.status(candidate)
+                self.assertTrue(state["approved"])
+                self.assertEqual(state["source"], parent if reason else improved)
+                self.assertEqual(state["cutoff"], math.nextafter(0.3, math.inf))
+                record = json.loads((candidate / "aider/000000.json").read_text())
+                self.assertEqual(record["diagnostics"]["rejection_reason"], reason)
+                provenance = json.loads((candidate / "provenance.json").read_text())
+                self.assertEqual(provenance["cutoff_fit"]["objective"], "recall_at_s0_fp_cap")
+                self.assertEqual(provenance["cutoff_fit"]["fp_cap"], {"false_positives": 1, "benign_rows": 3})
 
     def test_guarded_aider_reuses_only_the_current_incumbent(self):
         parent = "def classify(prompt):\n    return 0.9 if prompt == 'caught' else 0.1\n"

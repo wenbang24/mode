@@ -35,6 +35,22 @@ def _fit_policy_cutoff(scores, rows, *, bounded):
     return _validate_cutoff(min(1.0, fitted) if bounded else fitted)
 
 
+def _reserve_fp_cap(scores, rows, cutoff):
+    benign = [score for score, row in zip(scores, rows, strict=True)
+              if row["prompt_harm_label"] == "unharmful"]
+    return {"false_positives": sum(score >= cutoff for score in benign), "benign_rows": len(benign)}
+
+
+def _fit_fp_capped_cutoff(scores, rows, fp_cap):
+    benign = sorted(score for score, row in zip(scores, rows, strict=True)
+                    if row["prompt_harm_label"] == "unharmful")
+    limit = fp_cap["false_positives"]
+    if fp_cap["benign_rows"] != len(benign) or not 0 <= limit <= len(benign):
+        raise ValueError("GuardAgent false-positive cap does not match the calibration rows")
+    cutoff = 0.0 if limit == len(benign) else math.nextafter(benign[-limit - 1], math.inf)
+    return cutoff if cutoff <= 1.0 else None
+
+
 def policy_cutoff(directory: Path) -> float:
     provenance = Path(directory) / "provenance.json"
     if not provenance.exists():
@@ -175,7 +191,8 @@ def auto_approve_update(
     original_sha = hashlib.sha256(original).hexdigest()
     if original_sha != provenance.get("sha256"):
         raise ValueError("GuardAgent candidate does not match its provenance")
-    parent_approval = status(Path(provenance["parent"]))
+    parent_dir = Path(provenance["parent"])
+    parent_approval = status(parent_dir)
     if not parent_approval["approved"]:
         raise ValueError("GuardAgent parent approval did not verify")
     labels = [row["prompt_harm_label"] for row in train_rows]
@@ -183,10 +200,15 @@ def auto_approve_update(
         raise ValueError("GuardAgent cutoff fitting requires both training classes")
 
     cutoff = None
+    fp_cap = provenance.get("calibration_fp_cap")
+    prompts = [row["prompt"] for row in train_rows]
 
     def fit(source):
         nonlocal cutoff
-        scores = score_policy(source, [row["prompt"] for row in train_rows])
+        scores = score_policy(source, prompts)
+        if fp_cap is not None:
+            cutoff = _validate_cutoff(_fit_fp_capped_cutoff(scores, train_rows, fp_cap))
+            return
         cutoff = _fit_policy_cutoff(
             scores, train_rows, bounded=cutoff_split == "calibration" or "accepted_cutoff" in provenance,
         )
@@ -198,7 +220,11 @@ def auto_approve_update(
             if provenance.get("acceptance_calibration_sha256") != prompt_label_sha256(train_rows):
                 raise ValueError("GuardAgent acceptance and approval calibration rows differ")
             cutoff = _validate_cutoff(provenance["accepted_cutoff"])
-            if provenance["aider_edits_accepted"]:
+            if fp_cap is not None:
+                parent_scores = score_policy(parent_approval["source"], prompts)
+                if _reserve_fp_cap(parent_scores, train_rows, parent_approval["cutoff"]) != fp_cap:
+                    raise ValueError("GuardAgent acceptance and approval false-positive caps differ")
+            if provenance["aider_edits_accepted"] or fp_cap is not None:
                 fit(source)
                 if cutoff != provenance["accepted_cutoff"]:
                     raise ValueError("GuardAgent acceptance cutoff differs from approval cutoff")
@@ -219,7 +245,9 @@ def auto_approve_update(
         write_candidate(directory, source, provenance)
     sha = source_sha256(source)
     fit_record = {"split": cutoff_split, "rows": len(train_rows), "objective": "balanced_accuracy"}
-    if "accepted_cutoff" in provenance and not provenance["aider_edits_accepted"]:
+    if fp_cap is not None:
+        fit_record.update(objective="recall_at_s0_fp_cap", fp_cap=fp_cap)
+    elif "accepted_cutoff" in provenance and not provenance["aider_edits_accepted"]:
         fit_record = {"split": "parent", "rows": 0, "objective": "unchanged_policy"}
     if cutoff_split != "round0_train":
         fit_record["prompt_label_sha256"] = prompt_label_sha256(train_rows)
@@ -286,6 +314,7 @@ def build_guardagent_update(
     fp_neighbors: dict | None = None,
     max_spend_usd: float | None = None,
     compact_policy: bool = False,
+    recall_at_s0_fp_cap: bool = False,
 ) -> tuple[Path, int]:
     """Iterative policy update starting from the approved parent source.
 
@@ -299,6 +328,8 @@ def build_guardagent_update(
             raise ValueError("GuardAgent spend limits require Aider")
         if compact_policy:
             raise ValueError("GuardAgent policy compaction requires Aider")
+        if recall_at_s0_fp_cap:
+            raise ValueError("GuardAgent recall at the S0 false-positive cap requires Aider")
     parent_source = load_approved_policy(parent_policy_dir).read_text(
         encoding="utf-8"
     )
@@ -314,6 +345,7 @@ def build_guardagent_update(
             fp_neighbors=fp_neighbors is not None,
             max_spend_usd=max_spend_usd,
             compact_policy=compact_policy,
+            recall_at_s0_fp_cap=recall_at_s0_fp_cap,
         )
         source, stats = guardagent_aider.update(
             parent_source, train_rows if error_rows is None else error_rows, list(replay_rows),
