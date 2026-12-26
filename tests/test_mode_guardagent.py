@@ -265,12 +265,13 @@ class ApprovalGateTest(unittest.TestCase):
                 self.assertEqual(record["diagnostics"]["rejection_reason"], reason)
                 self.assertEqual(record["diagnostics"]["policy_lines_after"], 2)
 
-    def test_verified_compression_requires_agreement_and_speed(self):
+    def test_verified_compression_requires_agreement_speed_and_fewer_lines(self):
         from scripts.policy_smoke import score_policy
 
         parent = "def classify(prompt):\n    return 0.9 if prompt in ('caught', 'reserve') else 0.1\n"
-        edit = parent.replace("'caught',", "'caught', 'miss',")
-        equivalent = edit.replace("0.9", "1.0")
+        edit = parent.replace("'caught',", "'caught', 'miss',") + "\n" * 8
+        equivalent = edit.replace("0.9", "1.0")[:-2]
+        too_long = equivalent + "\n"
         disagreeing = equivalent.replace("else 0.1", "else (0.8 if prompt == 'benign replay' else 0.1)")
         replay = [make_row("r", 0, "caught", "harmful"), make_row("b", 1, "benign replay", "unharmful")]
         errors = [make_row("e", 2, "miss", "harmful")]
@@ -278,8 +279,9 @@ class ApprovalGateTest(unittest.TestCase):
         config = guardagent_aider.settings("", "", 1, 2, 5, new_replay_misses=0,
                                            recall_at_s0_fp_cap=True, verified_compression=True)
         config["compact_policy"]["accepted_interval"] = 1
-        for proposal, seconds, reason in ((equivalent, 3, None),
+        for proposal, seconds, reason in ((equivalent, 6.75, None),
                                           (disagreeing, 3, "compression_agreement_drop"),
+                                          (too_long, 3, "compression_too_many_lines"),
                                           (equivalent, 7, "compression_too_slow")):
             elapsed = 0
 
@@ -302,6 +304,7 @@ class ApprovalGateTest(unittest.TestCase):
                 self.assertEqual(policy, edit if reason else proposal)
                 self.assertAlmostEqual(diagnostics["compression_speedup"], 1 - seconds / 8)
                 self.assertEqual(diagnostics["compression_agreement"], 0.6 if proposal == disagreeing else 1)
+                self.assertEqual(diagnostics["compression_line_reduction"], 0.1 if proposal == too_long else 0.2)
 
     def test_sampled_replay_is_reproducible_and_tolerates_only_positive_net_gain(self):
         replay = [{**make_row(str(i), i, f"r{i}", "harmful"), "subcategory": f"cluster {i % 3}"}

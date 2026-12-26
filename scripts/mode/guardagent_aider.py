@@ -78,7 +78,7 @@ def settings(api_base, model, timeout, batch_size, flip_cap, *,
             raise ValueError("GuardAgent policy compaction requires zero new replay misses")
         config["compact_policy"] = {"target_lines": 250, "accepted_interval": 5, "timeout_fraction": 0.6}
     if verified_compression:
-        config["verified_compression"] = {"agreement": 0.99, "speedup": 0.25}
+        config["verified_compression"] = {"agreement": 0.99, "speedup": 0.15, "line_reduction_percent": 20}
     if sampled_replay:
         config["sampled_replay"] = {"size": 1024, "seed": 42, "miss_tolerance": 1, "min_net_gain": 2}
     if recall_at_s0_fp_cap:
@@ -201,6 +201,10 @@ def edit_batch(source, batch, prompts, original, cutoff, config, *, usage_path=N
                     "Keep one flat classify(prompt) returning a numeric score in [0,1]. "
                     "Merge duplicate regexes, precompile reused expressions outside classify, and remove dead rules."
                 )
+                if compression := config.get("verified_compression"):
+                    reduction = compression["line_reduction_percent"]
+                    max_lines = len(source.splitlines()) * (100 - reduction) // 100
+                    message += f" The rewrite must have at least {reduction}% fewer lines: at most {max_lines} lines."
             message += (
                 f" Aim for at most {target} lines. Consolidate overlapping rules instead of appending rules. "
                 "Use literal checks before regex searches when equivalent; avoid broad repeated searches "
@@ -603,6 +607,12 @@ def update(parent, errors, replay, calibration, cutoff, directory, config, progr
                             and net_gain >= replay_config["min_net_gain"]):
                         tolerated = regressions["harmful"]
                 if rewrite and compression:
+                    lines_before = diagnostics["policy_lines_before"]
+                    lines_after = diagnostics["candidate_lines"]
+                    diagnostics["compression_line_reduction"] = (lines_before - lines_after) / lines_before
+                    if lines_after * 100 > lines_before * (100 - compression["line_reduction_percent"]):
+                        reason = "compression_too_many_lines"
+                        raise ValueError(reason)
                     new_misses = sum(
                         row["prompt_harm_label"] == "harmful"
                         and old >= current_cutoff and new < candidate_cutoff
@@ -618,7 +628,7 @@ def update(parent, errors, replay, calibration, cutoff, directory, config, progr
                     if agreement < compression["agreement"]:
                         reason = "compression_agreement_drop"
                         raise ValueError(reason)
-                    if speedup < compression["speedup"]:
+                    if diagnostics["candidate_scoring_seconds"] > incumbent_seconds * (1 - compression["speedup"]):
                         reason = "compression_too_slow"
                         raise ValueError(reason)
                 if regressions["harmful"] > limit and not tolerated:
