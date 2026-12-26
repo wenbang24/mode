@@ -7,6 +7,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from scripts import policy_smoke, unified_policy
@@ -263,6 +264,76 @@ class ApprovalGateTest(unittest.TestCase):
                 self.assertEqual(record["proposal"], "rewrite")
                 self.assertEqual(record["diagnostics"]["rejection_reason"], reason)
                 self.assertEqual(record["diagnostics"]["policy_lines_after"], 2)
+
+    def test_verified_compression_requires_agreement_and_speed(self):
+        from scripts.policy_smoke import score_policy
+
+        parent = "def classify(prompt):\n    return 0.9 if prompt in ('caught', 'reserve') else 0.1\n"
+        edit = parent.replace("'caught',", "'caught', 'miss',")
+        equivalent = edit.replace("0.9", "1.0")
+        disagreeing = equivalent.replace("else 0.1", "else (0.8 if prompt == 'benign replay' else 0.1)")
+        replay = [make_row("r", 0, "caught", "harmful"), make_row("b", 1, "benign replay", "unharmful")]
+        errors = [make_row("e", 2, "miss", "harmful")]
+        reserve = [make_row("p", 3, "reserve", "harmful"), make_row("n", 4, "clean", "unharmful")]
+        config = guardagent_aider.settings("", "", 1, 2, 5, new_replay_misses=0,
+                                           recall_at_s0_fp_cap=True, verified_compression=True)
+        config["compact_policy"]["accepted_interval"] = 1
+        for proposal, seconds, reason in ((equivalent, 3, None),
+                                          (disagreeing, 3, "compression_agreement_drop"),
+                                          (equivalent, 7, "compression_too_slow")):
+            elapsed = 0
+
+            def score(source, prompts):
+                nonlocal elapsed
+                elapsed += 8 if source == edit else (seconds if source == proposal else 1)
+                return score_policy(source, prompts)
+
+            with self.subTest(reason=reason), tempfile.TemporaryDirectory() as temp, patch.object(
+                guardagent_aider, "edit_batch", side_effect=[(edit, ""), (proposal, "")],
+            ), patch.object(guardagent_aider, "score_policy", side_effect=score), patch.object(
+                guardagent_aider, "time", SimpleNamespace(monotonic=lambda: elapsed),
+            ):
+                policy, _ = guardagent_aider.update(
+                    parent, errors, replay, ["reserve", "clean"], 0.5, Path(temp), config, print,
+                    calibration_rows=reserve, balance_with_replay=False,
+                )
+                diagnostics = json.loads((Path(temp) / "aider/000000-rewrite.json").read_text())["diagnostics"]
+                self.assertEqual(diagnostics["rejection_reason"], reason)
+                self.assertEqual(policy, edit if reason else proposal)
+                self.assertAlmostEqual(diagnostics["compression_speedup"], 1 - seconds / 8)
+                self.assertEqual(diagnostics["compression_agreement"], 0.6 if proposal == disagreeing else 1)
+
+    def test_sampled_replay_is_reproducible_and_tolerates_only_positive_net_gain(self):
+        replay = [{**make_row(str(i), i, f"r{i}", "harmful"), "subcategory": f"cluster {i % 3}"}
+                  for i in range(8)]
+        sampled = guardagent_aider._sample_replay(replay, 3, 42)
+        self.assertEqual({row["subcategory"] for row in sampled}, {row["subcategory"] for row in replay})
+        self.assertEqual(sampled, guardagent_aider._sample_replay(list(reversed(replay)), 3, 42))
+        errors = [make_row(f"e{i}", i + 8, f"miss {i}", "harmful") for i in range(3)]
+        reserve = [make_row("p", 11, "reserve", "harmful"), make_row("n", 12, "clean", "unharmful")]
+        parent = "def classify(prompt):\n    return 0.9 if prompt.startswith('r') else 0.1\n"
+        lost = sampled[0]["prompt"]
+        config = guardagent_aider.settings("", "", 1, 4, 5, new_replay_misses=0,
+                                           recall_at_s0_fp_cap=True, sampled_replay=True)
+        config["sampled_replay"]["size"] = 3
+        for recovered in (2, 3):
+            fixed = tuple(row["prompt"] for row in errors[:recovered])
+            candidate = ("def classify(prompt):\n"
+                         f"    return 0.9 if (prompt.startswith('r') and prompt != {lost!r})"
+                         f" or prompt in {fixed!r} else 0.1\n")
+            with self.subTest(recovered=recovered), tempfile.TemporaryDirectory() as temp, patch.object(
+                guardagent_aider, "edit_batch", return_value=(candidate, ""),
+            ):
+                policy, stats = guardagent_aider.update(
+                    parent, errors, replay, ["reserve", "clean"], 0.5, Path(temp), config, print,
+                    calibration_rows=reserve, balance_with_replay=False,
+                )
+                diagnostics = json.loads((Path(temp) / "aider/000000.json").read_text())["diagnostics"]
+                self.assertEqual(diagnostics["net_harmful_gain"], recovered - 1)
+                self.assertEqual(diagnostics["replay_miss_tolerance_used"], int(recovered == 3))
+                self.assertEqual(diagnostics["rejection_reason"], None if recovered == 3 else "new_replay_misses")
+                self.assertEqual(policy, candidate if recovered == 3 else parent)
+                self.assertEqual((stats["replay_rows_sampled"], stats["replay_rows_available"]), (3, 8))
 
     def test_fp_batches_contain_only_labeled_nearest_caught_attack_contrasts(self):
         rows = [make_row("fp", 1, "printer troubleshooting jam", "unharmful"),

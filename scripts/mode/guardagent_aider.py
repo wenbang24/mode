@@ -14,9 +14,10 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections import Counter
+from collections import Counter, defaultdict
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
+from random import Random
 from subprocess import TimeoutExpired
 from urllib.parse import urlencode, urlsplit
 from urllib.request import Request, urlopen
@@ -40,7 +41,7 @@ MUSE_OUTPUT_USD = Decimal("0.00000035")
 
 def settings(api_base, model, timeout, batch_size, flip_cap, *,
              reasoning_effort=None, new_replay_misses=None, fp_neighbors=False, max_spend_usd=None,
-             compact_policy=False, recall_at_s0_fp_cap=False):
+             compact_policy=False, recall_at_s0_fp_cap=False, verified_compression=False, sampled_replay=False):
     config = {
         "recipe": EDIT_RECIPE, "dependency": AIDER_REQUIREMENT,
         "endpoint": api_base, "model": model, "timeout": timeout,
@@ -69,10 +70,17 @@ def settings(api_base, model, timeout, batch_size, flip_cap, *,
         config.update(flip_cap=None, new_replay_misses=new_replay_misses)
     if fp_neighbors:
         config["fp_neighbors"] = "tfidf-v1"
-    if compact_policy:
+    if verified_compression or sampled_replay:
+        if not recall_at_s0_fp_cap:
+            raise ValueError("GuardAgent verified compression and sampled replay require the S0 FP cap")
+    if compact_policy or verified_compression:
         if new_replay_misses != 0:
             raise ValueError("GuardAgent policy compaction requires zero new replay misses")
         config["compact_policy"] = {"target_lines": 250, "accepted_interval": 5, "timeout_fraction": 0.6}
+    if verified_compression:
+        config["verified_compression"] = {"agreement": 0.99, "speedup": 0.25}
+    if sampled_replay:
+        config["sampled_replay"] = {"size": 1024, "seed": 42, "miss_tolerance": 1, "min_net_gain": 2}
     if recall_at_s0_fp_cap:
         if new_replay_misses != 0:
             raise ValueError("GuardAgent recall at the S0 false-positive cap requires zero new replay misses")
@@ -311,6 +319,31 @@ def _cacheable_incumbent(source):
                    for node in ast.walk(ast.parse(source)))
 
 
+def _sample_replay(rows, size, seed):
+    clusters = defaultdict(list)
+    for row in rows:
+        clusters[row["prompt_harm_label"], row.get("source_dataset") or "",
+                 row.get("subcategory") or ""].append(row)
+    rng = Random(seed)
+    queues = []
+    for key in sorted(clusters):
+        cluster = sorted(clusters[key], key=lambda row: row["prompt"])
+        rng.shuffle(cluster)
+        queues.append(iter(cluster))
+    selected = []
+    while queues and len(selected) < size:
+        active = []
+        for queue in queues:
+            row = next(queue, None)
+            if row is not None:
+                selected.append(row)
+                active.append(queue)
+                if len(selected) == size:
+                    break
+        queues = active
+    return selected
+
+
 def update(parent, errors, replay, calibration, cutoff, directory, config, progress, *,
            balance_with_replay=True, calibration_rows=(), neighbors=None):
     half = config["batch_size"] // 2
@@ -322,6 +355,10 @@ def update(parent, errors, replay, calibration, cutoff, directory, config, progr
     if guarded and ({row["prompt_harm_label"] for row in calibration_rows} != {"harmful", "unharmful"}
                     or list(calibration) != [row["prompt"] for row in calibration_rows]):
         raise ValueError("GuardAgent labeled acceptance requires both cutoff calibration classes")
+    replay_config = config.get("sampled_replay")
+    replay_total = len(replay)
+    if replay_config and replay_total > replay_config["size"]:
+        replay = _sample_replay(replay, replay_config["size"], replay_config["seed"])
     neighbors = neighbors or {}
     pools = [[row for row in errors if row["prompt_harm_label"] == label]
              or ([row for row in replay if row["prompt_harm_label"] == label] if balance_with_replay else [])
@@ -377,6 +414,7 @@ def update(parent, errors, replay, calibration, cutoff, directory, config, progr
     completed = rewrites = rewrites_accepted = edits_since_rewrite = 0
     accepted_scoring_seconds = 0
     compact = config.get("compact_policy")
+    compression = config.get("verified_compression")
     limit_usd = _usd(config["max_spend_usd"]) if "max_spend_usd" in config else None
     upper_bound = (MUSE_CONTEXT_TOKENS * MUSE_INPUT_USD + config["max_output_tokens"] * MUSE_OUTPUT_USD
                    if limit_usd is not None else None)
@@ -389,7 +427,7 @@ def update(parent, errors, replay, calibration, cutoff, directory, config, progr
         if rewrite:
             if not record.exists() and not (edits_since_rewrite and (
                 edits_since_rewrite >= compact["accepted_interval"]
-                or len(source.splitlines()) > compact["target_lines"]
+                or (not compression and len(source.splitlines()) > compact["target_lines"])
                 or accepted_scoring_seconds >= compact["timeout_fraction"] * scoring_timeouts["candidate"]
             )):
                 continue
@@ -476,6 +514,9 @@ def update(parent, errors, replay, calibration, cutoff, directory, config, progr
             diagnostics.update(policy_lines_before=len(source.splitlines()),
                                candidate_lines=None if batch_failure else len(candidate.splitlines()),
                                candidate_scoring_seconds=None)
+        if replay_config:
+            diagnostics.update(replay_rows_sampled=len(replay), replay_rows_available=replay_total,
+                               replay_miss_tolerance_used=0)
         reason = "syntax"
         try:
             if batch_failure:
@@ -510,7 +551,19 @@ def update(parent, errors, replay, calibration, cutoff, directory, config, progr
                     else:
                         candidate_cutoff = _fit_policy_cutoff(reserve_scores, calibration_rows, bounded=True)
                     stage = "incumbent"
-                    if incumbent_metric is None:
+                    if rewrite and compression:
+                        incumbent_started = time.monotonic()
+                        incumbent_scores = score_policy(source, candidate_prompts)
+                        incumbent_seconds = time.monotonic() - incumbent_started
+                        before_metric = metric(incumbent_scores[end:], current_cutoff, acceptance_labels)
+                        verdict_pairs = list(zip(incumbent_scores, scores, strict=True))
+                        del verdict_pairs[len(prompts):end]
+                        agreement = sum((a >= current_cutoff) == (b >= candidate_cutoff)
+                                        for a, b in verdict_pairs) / max(1, len(verdict_pairs))
+                        speedup = 1 - diagnostics["candidate_scoring_seconds"] / incumbent_seconds
+                        diagnostics.update(compression_agreement=agreement, compression_speedup=speedup,
+                                           incumbent_scoring_seconds=incumbent_seconds)
+                    elif incumbent_metric is None:
                         before_metric = metric(
                             score_policy(source, acceptance_prompts), current_cutoff, acceptance_labels,
                         )
@@ -542,12 +595,40 @@ def update(parent, errors, replay, calibration, cutoff, directory, config, progr
             if guarded:
                 diagnostics.update(candidate_cutoff=candidate_cutoff, new_replay_missed_attacks=regressions["harmful"],
                                    **{f"previous_{metric_name}": before_metric, f"candidate_{metric_name}": after_metric})
-                if regressions["harmful"] > limit:
+                tolerated = 0
+                if replay_config and not rewrite and regressions["harmful"] > limit:
+                    net_gain = round((after_metric - before_metric) * sum(acceptance_labels))
+                    diagnostics["net_harmful_gain"] = net_gain
+                    if (regressions["harmful"] <= replay_config["miss_tolerance"]
+                            and net_gain >= replay_config["min_net_gain"]):
+                        tolerated = regressions["harmful"]
+                if rewrite and compression:
+                    new_misses = sum(
+                        row["prompt_harm_label"] == "harmful"
+                        and old >= current_cutoff and new < candidate_cutoff
+                        for row, old, new in zip(replay, incumbent_scores[:len(prompts)], scores[:len(prompts)],
+                                                 strict=True)
+                    )
+                    diagnostics["new_replay_missed_attacks"] = new_misses
+                    if new_misses:
+                        reason = "new_replay_misses"
+                        raise ValueError(reason)
+                    if replay_config:
+                        tolerated = regressions["harmful"] <= replay_config["miss_tolerance"]
+                    if agreement < compression["agreement"]:
+                        reason = "compression_agreement_drop"
+                        raise ValueError(reason)
+                    if speedup < compression["speedup"]:
+                        reason = "compression_too_slow"
+                        raise ValueError(reason)
+                if regressions["harmful"] > limit and not tolerated:
                     reason = "new_replay_misses"
                     raise ValueError(reason)
                 if after_metric < before_metric:
                     reason = f"{metric_name}_drop"
                     raise ValueError(reason)
+                if tolerated and not rewrite and candidate != source:
+                    diagnostics["replay_miss_tolerance_used"] = tolerated
             elif flips > cap:
                 reason = "replay_flip_cap"
                 raise ValueError("replay flip cap")
@@ -615,4 +696,6 @@ def update(parent, errors, replay, calibration, cutoff, directory, config, progr
                     **({"aider_rewrites_attempted": rewrites, "aider_rewrites_accepted": rewrites_accepted}
                        if compact else {}),
                     **({"accepted_cutoff": current_cutoff} if guarded else {}),
+                    **({"replay_rows_sampled": len(replay), "replay_rows_available": replay_total}
+                       if replay_config else {}),
                     **({"calibration_fp_cap": fp_cap} if fp_cap is not None else {})}

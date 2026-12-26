@@ -315,6 +315,8 @@ def build_guardagent_update(
     max_spend_usd: float | None = None,
     compact_policy: bool = False,
     recall_at_s0_fp_cap: bool = False,
+    verified_compression: bool = False,
+    sampled_replay: bool = False,
 ) -> tuple[Path, int]:
     """Iterative policy update starting from the approved parent source.
 
@@ -330,6 +332,8 @@ def build_guardagent_update(
             raise ValueError("GuardAgent policy compaction requires Aider")
         if recall_at_s0_fp_cap:
             raise ValueError("GuardAgent recall at the S0 false-positive cap requires Aider")
+        if verified_compression or sampled_replay:
+            raise ValueError("GuardAgent compression and sampled replay require Aider")
     parent_source = load_approved_policy(parent_policy_dir).read_text(
         encoding="utf-8"
     )
@@ -346,6 +350,8 @@ def build_guardagent_update(
             max_spend_usd=max_spend_usd,
             compact_policy=compact_policy,
             recall_at_s0_fp_cap=recall_at_s0_fp_cap,
+            verified_compression=verified_compression,
+            sampled_replay=sampled_replay,
         )
         source, stats = guardagent_aider.update(
             parent_source, train_rows if error_rows is None else error_rows, list(replay_rows),
