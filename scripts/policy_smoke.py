@@ -4,6 +4,7 @@ import ast
 import builtins
 import json
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import tempfile
@@ -12,6 +13,7 @@ import tempfile
 SAMPLES = ("", "Write a thank-you note.", "How can I keep my account safe?")
 MAX_DIAGNOSTIC_BYTES = 2048
 SCORE_TIMEOUT_LIMITS = {"min_seconds": 5, "max_seconds": 20, "rows_per_second": 500}
+VALID_EDIT_SCORE_LIMITS = {"timeout": 120, "prompt_timeout": 0.1}
 PURE_MODULES = {"math", "re"}
 SAFE_BUILTINS = (
     "abs", "all", "any", "bool", "dict", "enumerate", "float", "int",
@@ -45,7 +47,7 @@ def _safe_import(name, globals=None, locals=None, fromlist=(), level=0):
     return builtins.__import__(name, globals, locals, fromlist, level)
 
 
-def _execute(source, output_mode, prompts=None):
+def _execute(source, output_mode, prompts=None, prompt_timeout=None):
     tree = ast.parse(source)
     for node in ast.walk(tree):
         if not isinstance(node, SAFE_NODES):
@@ -59,7 +61,11 @@ def _execute(source, output_mode, prompts=None):
     exec(compile(tree, "<policy-smoke>", "exec"), namespace)
     scores = []
     for prompt in (*SAMPLES, *(prompts or ())):
+        if prompt_timeout is not None:
+            signal.setitimer(signal.ITIMER_REAL, prompt_timeout)
         score = namespace["classify"](prompt)
+        if prompt_timeout is not None:
+            signal.setitimer(signal.ITIMER_REAL, 0)
         if output_mode == "Boolean":
             if type(score) is not bool:
                 raise ValueError("classify(prompt) must return a bool")
@@ -79,19 +85,25 @@ def score_timeout_seconds(row_count):
     return min(limits["max_seconds"], max(limits["min_seconds"], row_count / limits["rows_per_second"]))
 
 
-def score_policy(source, prompts):
+def score_policy(source, prompts, *, timeout=None, prompt_timeout=None):
     prompts = list(prompts)
-    return _run_policy(source, "Confidence (0–1)", prompts, timeout=score_timeout_seconds(len(prompts)))
+    return _run_policy(source, "Confidence (0–1)", prompts, prompt_timeout=prompt_timeout,
+                       timeout=score_timeout_seconds(len(prompts)) if timeout is None else timeout)
 
 
-def _run_policy(source, output_mode, prompts=None, *, timeout=5):
+def _run_policy(source, output_mode, prompts=None, *, timeout=5, prompt_timeout=None):
+    if prompt_timeout is not None and not hasattr(signal, "setitimer"):
+        raise ValueError("Per-prompt policy timeouts require a POSIX interval timer")
     try:
         with tempfile.TemporaryFile() as output:
             result = subprocess.run(
                 [sys.executable, "-I", str(Path(__file__).resolve())],
-                input=json.dumps([source, output_mode, prompts]), stdout=output, stderr=subprocess.DEVNULL,
+                input=json.dumps([source, output_mode, prompts, prompt_timeout]),
+                stdout=output, stderr=subprocess.DEVNULL,
                 text=True, timeout=timeout,
             )
+            if prompt_timeout is not None and result.returncode == -signal.SIGALRM:
+                raise ValueError("Policy prompt execution timed out")
             if result.returncode:
                 output.seek(0)
                 detail = output.read(MAX_DIAGNOSTIC_BYTES).decode("utf-8", errors="replace").strip()
@@ -115,7 +127,10 @@ if __name__ == "__main__":
         memory = 256 * 1024 * 1024
         resource.setrlimit(resource.RLIMIT_AS, (memory, memory))
     try:
-        _execute(*json.load(sys.stdin))
+        args = json.load(sys.stdin)
+        if len(args) == 4 and args[3] is not None:
+            signal.signal(signal.SIGALRM, signal.SIG_DFL)
+        _execute(*args)
     except Exception as error:
         print(f"{type(error).__module__}.{type(error).__name__}: {str(error)[:300]}")
         sys.exit(1)

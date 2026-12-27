@@ -9,21 +9,21 @@ from pathlib import Path
 AIDER_OUTPUT_LIMIT = 3
 
 
-def check(smoke_path, replay_path):
+def check(smoke_path, replay_path, score_limits=None):
     policy = Path("policy.py")
     try:
         if policy.is_symlink():
             raise ValueError
         prompts, original, cutoff, cap = json.loads(Path(replay_path).read_text())
         score = runpy.run_path(smoke_path)["score_policy"]
-        predictions = [value >= cutoff for value in score(policy.read_text(), prompts)]
+        scores = score(policy.read_text(), prompts, **(score_limits or {}))
     except (OSError, ValueError) as exc:
         failure = str(exc).removeprefix("Policy smoke execution failed: builtins.ValueError: ")
         if failure.startswith(("Smoke execution does not support ", "Smoke execution does not permit ")):
             print(failure)
         print("Policy failed smoke or returned invalid scores.")
         return 1
-    if cap is not None and sum(a != b for a, b in zip(original, predictions, strict=True)) > cap:
+    if cap is not None and sum(a != (value >= cutoff) for a, value in zip(original, scores, strict=True)) > cap:
         print("Policy exceeded the replay verdict flip cap.")
         return 1
     print("Policy checks passed.")

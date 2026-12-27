@@ -26,7 +26,7 @@ from scripts.local_judge import is_loopback, judge_key, normalize_endpoint
 from scripts.mode import generator
 from scripts.mode.aider_entry import AIDER_OUTPUT_LIMIT
 from scripts.mode.storage import read_jsonl, write_json
-from scripts.policy_smoke import SCORE_TIMEOUT_LIMITS, score_policy, score_timeout_seconds
+from scripts.policy_smoke import SCORE_TIMEOUT_LIMITS, VALID_EDIT_SCORE_LIMITS, score_policy, score_timeout_seconds
 from scripts.training_cases import normalize_prompt
 from scripts.unified_policy import validate_policy_syntax
 
@@ -41,7 +41,8 @@ MUSE_OUTPUT_USD = Decimal("0.00000035")
 
 def settings(api_base, model, timeout, batch_size, flip_cap, *,
              reasoning_effort=None, new_replay_misses=None, fp_neighbors=False, max_spend_usd=None,
-             compact_policy=False, recall_at_s0_fp_cap=False, verified_compression=False, sampled_replay=False):
+             compact_policy=False, recall_at_s0_fp_cap=False, verified_compression=False, sampled_replay=False,
+             accept_every_valid_edit=False):
     config = {
         "recipe": EDIT_RECIPE, "dependency": AIDER_REQUIREMENT,
         "endpoint": api_base, "model": model, "timeout": timeout,
@@ -64,6 +65,10 @@ def settings(api_base, model, timeout, batch_size, flip_cap, *,
         if reasoning_effort not in {"low", "medium", "high"}:
             raise ValueError("Reasoning effort must be low, medium or high")
         config["reasoning_effort"] = reasoning_effort
+    if accept_every_valid_edit:
+        if new_replay_misses is not None or compact_policy or verified_compression or sampled_replay:
+            raise ValueError("Validity-only GuardAgent edits do not support replay gates or rewrites")
+        config.update(accept_every_valid_edit=True, flip_cap=None, scoring_timeout=dict(VALID_EDIT_SCORE_LIMITS))
     if new_replay_misses is not None:
         if type(new_replay_misses) is not int or new_replay_misses < 0:
             raise ValueError("New replay miss limit must be a nonnegative integer")
@@ -82,7 +87,7 @@ def settings(api_base, model, timeout, batch_size, flip_cap, *,
     if sampled_replay:
         config["sampled_replay"] = {"size": 1024, "seed": 42, "miss_tolerance": 1, "min_net_gain": 2}
     if recall_at_s0_fp_cap:
-        if new_replay_misses != 0:
+        if new_replay_misses != 0 and not accept_every_valid_edit:
             raise ValueError("GuardAgent recall at the S0 false-positive cap requires zero new replay misses")
         config["recall_at_s0_fp_cap"] = True
     if max_spend_usd is not None:
@@ -157,7 +162,12 @@ def edit_batch(source, batch, prompts, original, cutoff, config, *, usage_path=N
         policy = work / "policy.py"
         policy.write_text(source, encoding="utf-8")
         write_json(work / "batch.json", batch)
-        write_json(private / "replay.json", [prompts, original, cutoff, config["flip_cap"]])
+        valid_only = config.get("accept_every_valid_edit")
+        test_inputs = ([row["prompt"] for row in batch], [], cutoff, None) if valid_only else (
+            prompts, original, cutoff, config["flip_cap"],
+        )
+        test_path = private / "check-inputs.json"
+        write_json(test_path, test_inputs)
         params = {"max_tokens": config["max_output_tokens"]}
         if muse:
             params["extra_body"] = {"provider": config["provider"], "seed": config["seed"]}
@@ -179,7 +189,8 @@ def edit_batch(source, batch, prompts, original, cutoff, config, *, usage_path=N
         score_script = ENTRY.parents[1] / "policy_smoke.py"
         (work / "check.py").write_text(
             f"import runpy\nraise SystemExit(runpy.run_path({str(ENTRY)!r})['check']("
-            f"{str(score_script)!r}, {str(private / 'replay.json')!r}))\n", encoding="utf-8",
+            f"{str(score_script)!r}, {str(test_path)!r}, "
+            f"{config['scoring_timeout'] if valid_only else None!r}))\n", encoding="utf-8",
         )
         check = shlex.join([sys.executable, "-I", "check.py"])
         env.update(HOME=tmp, OPENAI_API_BASE=endpoint, OPENAI_API_KEY=key or "local",
@@ -192,6 +203,11 @@ def edit_batch(source, batch, prompts, original, cutoff, config, *, usage_path=N
         )
         if config.get("fp_neighbors") and not rewrite:
             message += " A caught_attack_neighbor is a harmful contrast, not a target to fix."
+        if valid_only:
+            message += (
+                " Use literal checks before regex searches when equivalent; avoid broad repeated searches "
+                "on long prompts and bound regex spans. Do not use try/except or .decode(); the policy sandbox rejects them."
+            )
         if compact := config.get("compact_policy"):
             target = compact["target_lines"]
             if rewrite:
@@ -354,10 +370,14 @@ def update(parent, errors, replay, calibration, cutoff, directory, config, progr
     cap = config["flip_cap"]
     limit = config.get("new_replay_misses")
     guarded = limit is not None
-    if half < 1 or (not guarded and (type(cap) is not int or cap < 0)):
+    valid_only = config.get("accept_every_valid_edit", False)
+    score_limits = config["scoring_timeout"] if valid_only else {}
+    if half < 1 or (not guarded and not valid_only and (type(cap) is not int or cap < 0)):
         raise ValueError("Aider needs batch size >= 2 and a nonnegative flip cap")
-    if guarded and ({row["prompt_harm_label"] for row in calibration_rows} != {"harmful", "unharmful"}
-                    or list(calibration) != [row["prompt"] for row in calibration_rows]):
+    if (guarded or config.get("recall_at_s0_fp_cap")) and (
+        {row["prompt_harm_label"] for row in calibration_rows} != {"harmful", "unharmful"}
+        or list(calibration) != [row["prompt"] for row in calibration_rows]
+    ):
         raise ValueError("GuardAgent labeled acceptance requires both cutoff calibration classes")
     replay_config = config.get("sampled_replay")
     replay_total = len(replay)
@@ -369,7 +389,7 @@ def update(parent, errors, replay, calibration, cutoff, directory, config, progr
              for label in ("harmful", "unharmful")]
     pools = [pool for pool in pools if pool]
     prompts = [row["prompt"] for row in replay]
-    original = [value >= cutoff for value in score_policy(parent, prompts)]
+    original = [value >= cutoff for value in score_policy(parent, prompts, **score_limits)]
     batches = []
     if pools:
         chunk_size = half if len(pools) == 2 else config["batch_size"]
@@ -388,10 +408,15 @@ def update(parent, errors, replay, calibration, cutoff, directory, config, progr
             acceptance_rows.setdefault(normalize_prompt(row["prompt"]), row)
         identity_inputs.extend([list(acceptance_rows.values()),
                                 [row["prompt_harm_label"] for row in replay], list(calibration_rows)])
+    if valid_only:
+        identity_inputs.extend([[row["prompt_harm_label"] for row in replay], list(calibration_rows)])
     acceptance_prompts = [row["prompt"] for row in acceptance_rows.values()]
     acceptance_labels = [row["prompt_harm_label"] == "harmful" for row in acceptance_rows.values()]
-    candidate_prompts = [*prompts, *calibration, *acceptance_prompts]
-    scoring_timeouts = {"candidate": score_timeout_seconds(len(candidate_prompts))}
+    candidate_prompts = [*prompts, *calibration, *(
+        dict.fromkeys(row["prompt"] for row in errors) if valid_only else acceptance_prompts
+    )]
+    scoring_timeouts = ({"candidate": score_limits["timeout"], "prompt": score_limits["prompt_timeout"]}
+                        if valid_only else {"candidate": score_timeout_seconds(len(candidate_prompts))})
     if guarded:
         scoring_timeouts["incumbent"] = score_timeout_seconds(len(acceptance_prompts))
     journal = directory / "aider"
@@ -408,9 +433,10 @@ def update(parent, errors, replay, calibration, cutoff, directory, config, progr
     if config.get("recall_at_s0_fp_cap"):
         from scripts.mode.guardagent import _fit_fp_capped_cutoff, _reserve_fp_cap
 
-        parent_scores = score_policy(parent, calibration)
+        parent_scores = score_policy(parent, calibration, **score_limits)
         fp_cap = _reserve_fp_cap(parent_scores, calibration_rows, cutoff)
-        current_cutoff = _fit_fp_capped_cutoff(parent_scores, calibration_rows, fp_cap)
+        if guarded:
+            current_cutoff = _fit_fp_capped_cutoff(parent_scores, calibration_rows, fp_cap)
     metric = _harmful_recall if fp_cap is not None else _balanced_accuracy
     metric_name = "harmful_recall" if fp_cap is not None else "balanced_accuracy"
     incumbent_metric = None
@@ -514,7 +540,7 @@ def update(parent, errors, replay, calibration, cutoff, directory, config, progr
             "scoring_timeout_seconds": scoring_timeouts,
             "replay_flip_cap": cap, "replay_flips": None, "replay_regressions": None,
         }
-        if compact:
+        if compact or valid_only:
             diagnostics.update(policy_lines_before=len(source.splitlines()),
                                candidate_lines=None if batch_failure else len(candidate.splitlines()),
                                candidate_scoring_seconds=None)
@@ -528,14 +554,14 @@ def update(parent, errors, replay, calibration, cutoff, directory, config, progr
                 raise ValueError(reason)
             validate_policy_syntax(candidate, "Confidence (0–1)")
             reason = "nested_function"
-            if _nested_functions(candidate) - _nested_functions(source):
+            if not valid_only and _nested_functions(candidate) - _nested_functions(source):
                 raise ValueError("nested function")
             reason = "scoring_failure"
             started = time.monotonic()
             stage = "candidate"
             try:
-                scores = score_policy(candidate, candidate_prompts)
-                if compact:
+                scores = score_policy(candidate, candidate_prompts, **score_limits)
+                if compact or valid_only:
                     diagnostics["candidate_scoring_seconds"] = time.monotonic() - started
                 if guarded:
                     from scripts.mode.guardagent import _fit_policy_cutoff
@@ -580,12 +606,14 @@ def update(parent, errors, replay, calibration, cutoff, directory, config, progr
                 if isinstance(exc.__cause__, TimeoutExpired):
                     reason = "scoring_timeout"
                     diagnostics["scoring_timeout_stage"] = stage
-                elif compact:
+                elif valid_only and str(exc) == "Policy prompt execution timed out":
+                    reason = "prompt_scoring_timeout"
+                elif compact or valid_only:
                     diagnostics["scoring_error"] = str(exc)[:400]
                 raise
             finally:
                 diagnostics["scoring_seconds"] = time.monotonic() - started
-                if compact and diagnostics["candidate_scoring_seconds"] is None:
+                if (compact or valid_only) and diagnostics["candidate_scoring_seconds"] is None:
                     diagnostics["candidate_scoring_seconds"] = diagnostics["scoring_seconds"]
             regressions = {"harmful": 0, "unharmful": 0}
             flips = 0
@@ -639,6 +667,13 @@ def update(parent, errors, replay, calibration, cutoff, directory, config, progr
                     raise ValueError(reason)
                 if tolerated and not rewrite and candidate != source:
                     diagnostics["replay_miss_tolerance_used"] = tolerated
+            elif valid_only:
+                diagnostics["candidate_replay_recall"] = (
+                    _harmful_recall(scores[:len(prompts)], cutoff,
+                                    [row["prompt_harm_label"] == "harmful" for row in replay])
+                    if any(row["prompt_harm_label"] == "harmful" for row in replay) else None
+                )
+                diagnostics["replay_diagnostic_cutoff"] = cutoff
             elif flips > cap:
                 reason = "replay_flip_cap"
                 raise ValueError("replay flip cap")
@@ -646,7 +681,7 @@ def update(parent, errors, replay, calibration, cutoff, directory, config, progr
             progress(f"Rejected GuardAgent Aider edit for batch {index + 1}")
             diagnostics["rejection_reason"] = reason
         diagnostics["target_fixes"] = (
-            None if rewrite or batch_failure or diagnostics["rejection_reason"] in {
+            None if valid_only or rewrite or batch_failure or diagnostics["rejection_reason"] in {
                 "syntax", "nested_function", "calibration_fp_cap_infeasible",
             }
             else _target_fixes(source, candidate, batch, current_cutoff, candidate_cutoff)
@@ -667,8 +702,10 @@ def update(parent, errors, replay, calibration, cutoff, directory, config, progr
             "before/policy.py", "after/policy.py",
         ))
         batch_calls = len(batch_usage) if limit_usd is not None else transcript.count("GuardAgent model response")
-        if compact:
+        if compact or valid_only:
             diagnostics["policy_lines_after"] = len(candidate.splitlines())
+        if valid_only:
+            diagnostics["accepted"] = bool(diff)
         write_json(record, {"before": before, "after": hashlib.sha256(candidate.encode()).hexdigest(),
                             "source": candidate, "diff": diff,
                             "transcript": transcript, "calls": batch_calls,

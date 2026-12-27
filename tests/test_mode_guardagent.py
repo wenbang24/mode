@@ -11,7 +11,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from scripts import policy_smoke, unified_policy
-from scripts.mode import generator, guardagent, guardagent_aider, rounds, runtime, verdicts
+from scripts.mode import aider_entry, generator, guardagent, guardagent_aider, rounds, runtime, verdicts
 from scripts.mode.storage import append_jsonl
 from tests.test_mode_data import make_row
 
@@ -22,6 +22,65 @@ BUDGET_UPDATED = "def classify(prompt):\n    return 0.75\n"
 
 
 class ApprovalGateTest(unittest.TestCase):
+    def test_validity_only_aider_keeps_regressions_and_fits_cap_only_at_approval(self):
+        parent = "def classify(prompt):\n    return 0.9 if prompt == 'caught' else 0.1\n"
+        infeasible = "def classify(prompt):\n    return 1\n"
+        regressed = "def classify(prompt):\n    def score():\n        return 0.1\n    return score()\n"
+        invalid = "def classify(prompt):\n    return -1\n"
+        replay = [make_row("r", 0, "caught", "harmful")]
+        errors = [make_row(str(i), i, f"miss {i}", "unharmful") for i in range(1, 4)]
+        reserve = [make_row("p", 4, "reserve", "harmful"), make_row("n", 5, "benign", "unharmful")]
+        model = dict(api_base="", model="", timeout=1)
+        with tempfile.TemporaryDirectory() as temp, patch.object(
+            guardagent_aider, "edit_batch", side_effect=[(infeasible, ""), (regressed, ""), (invalid, "")],
+        ) as edit:
+            original, candidate = (Path(temp) / name for name in ("original", "candidate"))
+            guardagent.write_candidate(original, parent, {}, cutoff=0.5)
+            guardagent.approve(original)
+            guardagent.build_guardagent_update(
+                original, errors, candidate, **model, replay_rows=replay,
+                calibration_rows=reserve, calibration_prompts=[row["prompt"] for row in reserve],
+                accept_every_valid_edit=True, recall_at_s0_fp_cap=True, batch_size=2,
+            )
+            self.assertEqual(edit.call_args_list[0].args[1][0]["prompt"], "caught")
+            self.assertIsNone(edit.call_args_list[0].args[5]["flip_cap"])
+            first, second, third = [
+                json.loads((candidate / f"aider/{i:06d}.json").read_text())["diagnostics"] for i in range(3)
+            ]
+            self.assertTrue(first["accepted"])
+            self.assertTrue(second["accepted"])
+            self.assertEqual(second["candidate_replay_recall"], 0)
+            self.assertEqual(second["replay_regressions"]["harmful"], 1)
+            self.assertEqual(second["policy_lines_after"], 4)
+            self.assertGreater(second["candidate_scoring_seconds"], 0)
+            self.assertEqual(second["scoring_timeout_seconds"], {"candidate": 120, "prompt": 0.1})
+            self.assertFalse(third["accepted"])
+            self.assertEqual(third["rejection_reason"], "scoring_failure")
+            provenance = json.loads((candidate / "provenance.json").read_text())
+            self.assertNotIn("accepted_cutoff", provenance)
+            self.assertNotIn("aider_rewrites_attempted", provenance)
+            guardagent.auto_approve_update(candidate, reserve, **model, cutoff_split="fresh-calib")
+            state = guardagent.status(candidate)
+            self.assertTrue(state["approved"])
+            self.assertEqual(state["source"], regressed)
+            self.assertEqual(state["cutoff"], math.nextafter(0.1, math.inf))
+
+    def test_aider_check_ignores_flips_only_when_cap_is_disabled(self):
+        with tempfile.TemporaryDirectory() as temp:
+            policy = Path(temp) / "policy.py"
+            inputs = Path(temp) / "inputs.json"
+            policy.write_text(BUDGET_PARENT)
+            with patch.object(aider_entry, "Path", side_effect=lambda name: policy if name == "policy.py" else Path(name)):
+                inputs.write_text(json.dumps([["prompt"], [True], 0.5, 0]))
+                self.assertEqual(aider_entry.check(policy_smoke.__file__, inputs), 1)
+                inputs.write_text(json.dumps([["prompt"], [], 0.5, None]))
+                self.assertEqual(aider_entry.check(policy_smoke.__file__, inputs, policy_smoke.VALID_EDIT_SCORE_LIMITS), 0)
+
+    def test_valid_edit_prompt_deadline_interrupts_a_runaway_prompt(self):
+        source = "def classify(prompt):\n    if prompt == 'long':\n        while True:\n            pass\n    return 0\n"
+        with self.assertRaisesRegex(ValueError, "^Policy prompt execution timed out$"):
+            policy_smoke.score_policy(source, ["short", "long"], **policy_smoke.VALID_EDIT_SCORE_LIMITS)
+
     def test_aider_budget_preserves_and_resumes_last_accepted_policy(self):
         rows = [make_row(str(i), i, f"target {i}", "harmful") for i in range(3)]
         config = guardagent_aider.settings(generator.API_BASE, generator.MODEL, 600, 2, 5, max_spend_usd=9)

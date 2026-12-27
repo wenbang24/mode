@@ -179,7 +179,7 @@ def auto_approve_update(
     cutoff_split: str = "round0_train",
 ) -> Path:
     """Fit and approve without judging policy content, repairing only validation failures."""
-    from scripts.policy_smoke import score_policy
+    from scripts.policy_smoke import VALID_EDIT_SCORE_LIMITS, score_policy
     from scripts.unified_policy import validate_or_repair_policy, validate_policy_syntax
     from scripts.training_cases import prompt_label_sha256
 
@@ -201,13 +201,18 @@ def auto_approve_update(
 
     cutoff = None
     fp_cap = provenance.get("calibration_fp_cap")
+    valid_only = provenance.get("aider_settings", {}).get("accept_every_valid_edit", False)
+    score_limits = VALID_EDIT_SCORE_LIMITS if valid_only else {}
     prompts = [row["prompt"] for row in train_rows]
 
     def fit(source):
         nonlocal cutoff
-        scores = score_policy(source, prompts)
+        scores = score_policy(source, prompts, **score_limits)
         if fp_cap is not None:
-            cutoff = _validate_cutoff(_fit_fp_capped_cutoff(scores, train_rows, fp_cap))
+            fitted = _fit_fp_capped_cutoff(scores, train_rows, fp_cap)
+            if fitted is None:
+                raise ValueError("GuardAgent final policy cannot meet the calibration false-positive cap")
+            cutoff = _validate_cutoff(fitted)
             return
         cutoff = _fit_policy_cutoff(
             scores, train_rows, bounded=cutoff_split == "calibration" or "accepted_cutoff" in provenance,
@@ -231,6 +236,12 @@ def auto_approve_update(
             elif cutoff != parent_approval["cutoff"]:
                 raise ValueError("Unchanged GuardAgent policy must retain the parent cutoff")
         else:
+            if valid_only and fp_cap is not None:
+                if provenance.get("fp_cap_calibration_sha256") != prompt_label_sha256(train_rows):
+                    raise ValueError("GuardAgent FP-cap calibration rows differ from approval rows")
+                parent_scores = score_policy(parent_approval["source"], prompts, **score_limits)
+                if _reserve_fp_cap(parent_scores, train_rows, parent_approval["cutoff"]) != fp_cap:
+                    raise ValueError("GuardAgent approval false-positive cap does not match the parent")
             fit(source)
     else:
         source, repairs = validate_or_repair_policy(
@@ -317,6 +328,7 @@ def build_guardagent_update(
     recall_at_s0_fp_cap: bool = False,
     verified_compression: bool = False,
     sampled_replay: bool = False,
+    accept_every_valid_edit: bool = False,
 ) -> tuple[Path, int]:
     """Iterative policy update starting from the approved parent source.
 
@@ -326,6 +338,8 @@ def build_guardagent_update(
     from scripts.unified_policy import build_policy
 
     if mode != "aider":
+        if accept_every_valid_edit:
+            raise ValueError("Validity-only GuardAgent edits require Aider")
         if max_spend_usd is not None:
             raise ValueError("GuardAgent spend limits require Aider")
         if compact_policy:
@@ -352,16 +366,18 @@ def build_guardagent_update(
             recall_at_s0_fp_cap=recall_at_s0_fp_cap,
             verified_compression=verified_compression,
             sampled_replay=sampled_replay,
+            accept_every_valid_edit=accept_every_valid_edit,
         )
         source, stats = guardagent_aider.update(
             parent_source, train_rows if error_rows is None else error_rows, list(replay_rows),
             tuple(calibration_prompts), policy_cutoff(parent_policy_dir), directory, config, progress,
             calibration_rows=calibration_rows, neighbors=fp_neighbors,
         )
-        if new_replay_misses is not None:
+        if new_replay_misses is not None or (accept_every_valid_edit and recall_at_s0_fp_cap):
             from scripts.training_cases import prompt_label_sha256
 
-            stats["acceptance_calibration_sha256"] = prompt_label_sha256(calibration_rows)
+            hash_key = "fp_cap_calibration_sha256" if accept_every_valid_edit else "acceptance_calibration_sha256"
+            stats[hash_key] = prompt_label_sha256(calibration_rows)
         stats["aider_settings"] = config
     elif mode == "full_rewrite":
         strategy = "Iterative policy update"
