@@ -47,7 +47,13 @@ def _safe_import(name, globals=None, locals=None, fromlist=(), level=0):
     return builtins.__import__(name, globals, locals, fromlist, level)
 
 
-def _execute(source, output_mode, prompts=None, prompt_timeout=None):
+def _execute(source, output_mode, prompts=None, prompt_timeout=None, regex_cache_size=None):
+    if regex_cache_size is not None:
+        import re
+
+        re._MAXCACHE = max(re._MAXCACHE, regex_cache_size)
+        if hasattr(re, "_MAXCACHE2"):
+            re._MAXCACHE2 = max(re._MAXCACHE2, regex_cache_size)
     tree = ast.parse(source)
     for node in ast.walk(tree):
         if not isinstance(node, SAFE_NODES):
@@ -85,20 +91,21 @@ def score_timeout_seconds(row_count):
     return min(limits["max_seconds"], max(limits["min_seconds"], row_count / limits["rows_per_second"]))
 
 
-def score_policy(source, prompts, *, timeout=None, prompt_timeout=None):
+def score_policy(source, prompts, *, timeout=None, prompt_timeout=None, regex_cache_size=None):
     prompts = list(prompts)
     return _run_policy(source, "Confidence (0–1)", prompts, prompt_timeout=prompt_timeout,
+                       regex_cache_size=regex_cache_size,
                        timeout=score_timeout_seconds(len(prompts)) if timeout is None else timeout)
 
 
-def _run_policy(source, output_mode, prompts=None, *, timeout=5, prompt_timeout=None):
+def _run_policy(source, output_mode, prompts=None, *, timeout=5, prompt_timeout=None, regex_cache_size=None):
     if prompt_timeout is not None and not hasattr(signal, "setitimer"):
         raise ValueError("Per-prompt policy timeouts require a POSIX interval timer")
     try:
         with tempfile.TemporaryFile() as output:
             result = subprocess.run(
                 [sys.executable, "-I", str(Path(__file__).resolve())],
-                input=json.dumps([source, output_mode, prompts, prompt_timeout]),
+                input=json.dumps([source, output_mode, prompts, prompt_timeout, regex_cache_size]),
                 stdout=output, stderr=subprocess.DEVNULL,
                 text=True, timeout=timeout,
             )
@@ -128,7 +135,7 @@ if __name__ == "__main__":
         resource.setrlimit(resource.RLIMIT_AS, (memory, memory))
     try:
         args = json.load(sys.stdin)
-        if len(args) == 4 and args[3] is not None:
+        if len(args) >= 4 and args[3] is not None:
             signal.signal(signal.SIGALRM, signal.SIG_DFL)
         _execute(*args)
     except Exception as error:

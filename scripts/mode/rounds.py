@@ -877,12 +877,23 @@ def make_updaters(
     guardagent_reasoning_effort: str | None = None,
     guardagent_new_replay_misses: int | None = None,
     guardagent_fp_neighbors: bool = False,
+    guardagent_compact_policy: bool = False,
+    guardagent_recall_at_s0_fp_cap: bool = False,
+    guardagent_verified_compression: bool = False,
+    guardagent_sampled_replay: bool = False,
+    guardagent_accept_every_valid_edit: bool = False,
+    guardagent_max_spend_usd: float | None = None,
+    guardagent_regex_cache_size: int | None = None,
+    guardagent_legacy_scoring_timeout: bool = False,
+    guardagent_reuse_incumbent_scores: bool = True,
+    guardagent_sandbox_prompt_guidance: bool = False,
+    guardagent_fp_cap_reference: Path | None = None,
     progress: Callable[[str], None] = print,
 ) -> dict[str, Callable]:
     """Kind-specific update callables for updates_step."""
     from scripts.experts.adasteer_bundle import update_bundle
     from scripts.mode import generator
-    from scripts.mode.guardagent import build_guardagent_update
+    from scripts.mode.guardagent import build_guardagent_update, load_approved_policy_settings
     from scripts.mode.guardagent_aider import settings as aider_settings
     from scripts.mode.piguard import update_piguard
 
@@ -893,16 +904,26 @@ def make_updaters(
             ("direct_margin_fit", adasteer_direct_margin_fit),
         ) if enabled
     }
-    if guardagent_mode != "aider" and (
-        guardagent_reasoning_effort is not None or guardagent_new_replay_misses is not None or guardagent_fp_neighbors
-    ):
-        raise ValueError("GuardAgent effort, labeled acceptance and FP neighbors require Aider")
     ga_experiments = {
         key: value for key, value in (
             ("reasoning_effort", guardagent_reasoning_effort),
             ("new_replay_misses", guardagent_new_replay_misses),
+            ("max_spend_usd", guardagent_max_spend_usd),
+            ("regex_cache_size", guardagent_regex_cache_size),
+            ("compact_policy", guardagent_compact_policy or None),
+            ("recall_at_s0_fp_cap", guardagent_recall_at_s0_fp_cap or None),
+            ("verified_compression", guardagent_verified_compression or None),
+            ("sampled_replay", guardagent_sampled_replay or None),
+            ("accept_every_valid_edit", guardagent_accept_every_valid_edit or None),
+            ("legacy_scoring_timeout", guardagent_legacy_scoring_timeout or None),
+            ("reuse_incumbent_scores", None if guardagent_reuse_incumbent_scores else False),
+            ("sandbox_prompt_guidance", guardagent_sandbox_prompt_guidance or None),
         ) if value is not None
     }
+    if guardagent_mode != "aider" and (ga_experiments or guardagent_fp_neighbors):
+        raise ValueError("GuardAgent Aider options require Aider")
+    if guardagent_fp_cap_reference is not None and not guardagent_recall_at_s0_fp_cap:
+        raise ValueError("GuardAgent FP-cap reference requires FP-cap cutoff fitting")
 
     def _piguard(parent_dir: Path, plan: dict[str, Any], staging: Path):
         runtime_mod.release_models()
@@ -962,13 +983,16 @@ def make_updaters(
     _adasteer.experiment_settings = ada_experiments
 
     calibration_prompts = [row["prompt"] for row in guardagent_calibration_rows or ()]
+    labeled_calibration = guardagent_new_replay_misses is not None or guardagent_recall_at_s0_fp_cap
 
     def _guardagent(parent_dir: Path, plan: dict[str, Any], staging: Path):
         kwargs = dict(ga_experiments)
         if guardagent_fp_neighbors:
             kwargs["fp_neighbors"] = plan["fp_neighbors"] if plan["fp_rows"] else {}
-        if guardagent_new_replay_misses is not None:
+        if labeled_calibration:
             kwargs["calibration_rows"] = guardagent_calibration_rows or ()
+        if guardagent_fp_cap_reference is not None:
+            kwargs["fp_cap_reference"] = guardagent_fp_cap_reference
         _directory, calls = build_guardagent_update(
             parent_dir,
             plan["train_rows"],
@@ -989,6 +1013,10 @@ def make_updaters(
 
     if guardagent_mode == "aider":
         def _aider_cache_settings(plan):
+            reference = {}
+            if guardagent_fp_cap_reference is not None:
+                _, cutoff, sha = load_approved_policy_settings(guardagent_fp_cap_reference)
+                reference = {"fp_cap_reference": {"sha256": sha, "cutoff": cutoff}}
             return {
                 **aider_settings(
                     ga_api_base, ga_model, ga_timeout, ga_batch_size, guardagent_replay_flip_cap,
@@ -1000,8 +1028,9 @@ def make_updaters(
                 },
                 "calibration_prompts": calibration_prompts,
                 **({"calibration_sha256": prompt_label_sha256(guardagent_calibration_rows or ())}
-                   if guardagent_new_replay_misses is not None else {}),
+                   if labeled_calibration else {}),
                 **({"fp_neighbors_by_target": plan.get("fp_neighbors", {})} if guardagent_fp_neighbors else {}),
+                **reference,
             }
 
         _guardagent.aider_cache_settings = _aider_cache_settings

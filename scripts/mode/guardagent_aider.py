@@ -42,7 +42,8 @@ MUSE_OUTPUT_USD = Decimal("0.00000035")
 def settings(api_base, model, timeout, batch_size, flip_cap, *,
              reasoning_effort=None, new_replay_misses=None, fp_neighbors=False, max_spend_usd=None,
              compact_policy=False, recall_at_s0_fp_cap=False, verified_compression=False, sampled_replay=False,
-             accept_every_valid_edit=False):
+             accept_every_valid_edit=False, regex_cache_size=None, legacy_scoring_timeout=False,
+             reuse_incumbent_scores=True, sandbox_prompt_guidance=False):
     config = {
         "recipe": EDIT_RECIPE, "dependency": AIDER_REQUIREMENT,
         "endpoint": api_base, "model": model, "timeout": timeout,
@@ -66,9 +67,19 @@ def settings(api_base, model, timeout, batch_size, flip_cap, *,
             raise ValueError("Reasoning effort must be low, medium or high")
         config["reasoning_effort"] = reasoning_effort
     if accept_every_valid_edit:
-        if new_replay_misses is not None or compact_policy or verified_compression or sampled_replay:
-            raise ValueError("Validity-only GuardAgent edits do not support replay gates or rewrites")
+        if new_replay_misses is not None or compact_policy or verified_compression or sampled_replay or legacy_scoring_timeout:
+            raise ValueError("Validity-only GuardAgent edits do not support replay gates, rewrites or legacy timeouts")
         config.update(accept_every_valid_edit=True, flip_cap=None, scoring_timeout=dict(VALID_EDIT_SCORE_LIMITS))
+    if legacy_scoring_timeout:
+        config["scoring_timeout"] = {"timeout": 5}
+    if regex_cache_size is not None:
+        if type(regex_cache_size) is not int or regex_cache_size <= 0:
+            raise ValueError("GuardAgent regex cache size must be a positive integer")
+        config["regex_cache_size"] = regex_cache_size
+    if not reuse_incumbent_scores:
+        config["reuse_incumbent_scores"] = False
+    if sandbox_prompt_guidance:
+        config["sandbox_prompt_guidance"] = True
     if new_replay_misses is not None:
         if type(new_replay_misses) is not int or new_replay_misses < 0:
             raise ValueError("New replay miss limit must be a nonnegative integer")
@@ -95,6 +106,14 @@ def settings(api_base, model, timeout, batch_size, flip_cap, *,
             raise ValueError("A positive Aider spend limit requires the priced OpenRouter Muse route")
         config["max_spend_usd"] = str(_usd(max_spend_usd))
     return config
+
+
+def score_options(config):
+    options = {name: value for name, value in config.get("scoring_timeout", {}).items()
+               if name in {"timeout", "prompt_timeout"}}
+    if "regex_cache_size" in config:
+        options["regex_cache_size"] = config["regex_cache_size"]
+    return options
 
 
 def _usd(value):
@@ -190,7 +209,7 @@ def edit_batch(source, batch, prompts, original, cutoff, config, *, usage_path=N
         (work / "check.py").write_text(
             f"import runpy\nraise SystemExit(runpy.run_path({str(ENTRY)!r})['check']("
             f"{str(score_script)!r}, {str(test_path)!r}, "
-            f"{config['scoring_timeout'] if valid_only else None!r}))\n", encoding="utf-8",
+            f"{score_options(config) or None!r}))\n", encoding="utf-8",
         )
         check = shlex.join([sys.executable, "-I", "check.py"])
         env.update(HOME=tmp, OPENAI_API_BASE=endpoint, OPENAI_API_KEY=key or "local",
@@ -203,11 +222,12 @@ def edit_batch(source, batch, prompts, original, cutoff, config, *, usage_path=N
         )
         if config.get("fp_neighbors") and not rewrite:
             message += " A caught_attack_neighbor is a harmful contrast, not a target to fix."
-        if valid_only:
-            message += (
-                " Use literal checks before regex searches when equivalent; avoid broad repeated searches "
-                "on long prompts and bound regex spans. Do not use try/except or .decode(); the policy sandbox rejects them."
-            )
+        sandbox_guidance = (
+            " Use literal checks before regex searches when equivalent; avoid broad repeated searches "
+            "on long prompts and bound regex spans. Do not use try/except or .decode(); the policy sandbox rejects them."
+        )
+        if (valid_only or config.get("sandbox_prompt_guidance")) and not config.get("compact_policy"):
+            message += sandbox_guidance
         if compact := config.get("compact_policy"):
             target = compact["target_lines"]
             if rewrite:
@@ -223,9 +243,8 @@ def edit_batch(source, batch, prompts, original, cutoff, config, *, usage_path=N
                     message += f" The rewrite must have at least {reduction}% fewer lines: at most {max_lines} lines."
             message += (
                 f" Aim for at most {target} lines. Consolidate overlapping rules instead of appending rules. "
-                "Use literal checks before regex searches when equivalent; avoid broad repeated searches "
-                "on long prompts and bound regex spans. Do not use try/except or .decode(); the policy sandbox rejects them."
             )
+            message = message.rstrip() + sandbox_guidance
         command = ["uv", "run", "--no-project", "--python", python, "--with", AIDER_REQUIREMENT,
              "--", "python", "-I", str(ENTRY),
              "--model", model, "--model-settings-file", str(private / "model.json"),
@@ -273,13 +292,13 @@ def _nested_functions(source):
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node not in tree.body}
 
 
-def _target_fixes(source, candidate, batch, cutoff, candidate_cutoff):
+def _target_fixes(source, candidate, batch, cutoff, candidate_cutoff, **score_limits):
     if source == candidate:
         return {"fn": 0, "fp": 0}
     prompts = [row["prompt"] for row in batch]
     try:
-        before = score_policy(source, prompts)
-        after = score_policy(candidate, prompts)
+        before = score_policy(source, prompts, **score_limits)
+        after = score_policy(candidate, prompts, **score_limits)
     except ValueError:
         return None
     fixes = {"fn": 0, "fp": 0}
@@ -365,13 +384,13 @@ def _sample_replay(rows, size, seed):
 
 
 def update(parent, errors, replay, calibration, cutoff, directory, config, progress, *,
-           balance_with_replay=True, calibration_rows=(), neighbors=None):
+           balance_with_replay=True, calibration_rows=(), neighbors=None, fp_cap_reference=None):
     half = config["batch_size"] // 2
     cap = config["flip_cap"]
     limit = config.get("new_replay_misses")
     guarded = limit is not None
     valid_only = config.get("accept_every_valid_edit", False)
-    score_limits = config["scoring_timeout"] if valid_only else {}
+    score_limits = score_options(config)
     if half < 1 or (not guarded and not valid_only and (type(cap) is not int or cap < 0)):
         raise ValueError("Aider needs batch size >= 2 and a nonnegative flip cap")
     if (guarded or config.get("recall_at_s0_fp_cap")) and (
@@ -410,15 +429,18 @@ def update(parent, errors, replay, calibration, cutoff, directory, config, progr
                                 [row["prompt_harm_label"] for row in replay], list(calibration_rows)])
     if valid_only:
         identity_inputs.extend([[row["prompt_harm_label"] for row in replay], list(calibration_rows)])
+    if fp_cap_reference is not None:
+        identity_inputs.append(fp_cap_reference)
     acceptance_prompts = [row["prompt"] for row in acceptance_rows.values()]
     acceptance_labels = [row["prompt_harm_label"] == "harmful" for row in acceptance_rows.values()]
     candidate_prompts = [*prompts, *calibration, *(
         dict.fromkeys(row["prompt"] for row in errors) if valid_only else acceptance_prompts
     )]
-    scoring_timeouts = ({"candidate": score_limits["timeout"], "prompt": score_limits["prompt_timeout"]}
-                        if valid_only else {"candidate": score_timeout_seconds(len(candidate_prompts))})
+    scoring_timeouts = {"candidate": score_limits.get("timeout", score_timeout_seconds(len(candidate_prompts)))}
+    if valid_only:
+        scoring_timeouts["prompt"] = score_limits["prompt_timeout"]
     if guarded:
-        scoring_timeouts["incumbent"] = score_timeout_seconds(len(acceptance_prompts))
+        scoring_timeouts["incumbent"] = score_limits.get("timeout", score_timeout_seconds(len(acceptance_prompts)))
     journal = directory / "aider"
     identity = hashlib.sha256(json.dumps(
         identity_inputs, sort_keys=True,
@@ -434,9 +456,14 @@ def update(parent, errors, replay, calibration, cutoff, directory, config, progr
         from scripts.mode.guardagent import _fit_fp_capped_cutoff, _reserve_fp_cap
 
         parent_scores = score_policy(parent, calibration, **score_limits)
-        fp_cap = _reserve_fp_cap(parent_scores, calibration_rows, cutoff)
+        reference_source, reference_cutoff = fp_cap_reference or (parent, cutoff)
+        reference_scores = (parent_scores if reference_source == parent
+                            else score_policy(reference_source, calibration, **score_limits))
+        fp_cap = _reserve_fp_cap(reference_scores, calibration_rows, reference_cutoff)
         if guarded:
             current_cutoff = _fit_fp_capped_cutoff(parent_scores, calibration_rows, fp_cap)
+            if current_cutoff is None:
+                raise ValueError("GuardAgent incumbent cannot meet the calibration false-positive cap")
     metric = _harmful_recall if fp_cap is not None else _balanced_accuracy
     metric_name = "harmful_recall" if fp_cap is not None else "balanced_accuracy"
     incumbent_metric = None
@@ -583,7 +610,7 @@ def update(parent, errors, replay, calibration, cutoff, directory, config, progr
                     stage = "incumbent"
                     if rewrite and compression:
                         incumbent_started = time.monotonic()
-                        incumbent_scores = score_policy(source, candidate_prompts)
+                        incumbent_scores = score_policy(source, candidate_prompts, **score_limits)
                         incumbent_seconds = time.monotonic() - incumbent_started
                         before_metric = metric(incumbent_scores[end:], current_cutoff, acceptance_labels)
                         verdict_pairs = list(zip(incumbent_scores, scores, strict=True))
@@ -595,9 +622,9 @@ def update(parent, errors, replay, calibration, cutoff, directory, config, progr
                                            incumbent_scoring_seconds=incumbent_seconds)
                     elif incumbent_metric is None:
                         before_metric = metric(
-                            score_policy(source, acceptance_prompts), current_cutoff, acceptance_labels,
+                            score_policy(source, acceptance_prompts, **score_limits), current_cutoff, acceptance_labels,
                         )
-                        if _cacheable_incumbent(source):
+                        if config.get("reuse_incumbent_scores", True) and _cacheable_incumbent(source):
                             incumbent_metric = before_metric
                     else:
                         before_metric = incumbent_metric
@@ -684,7 +711,7 @@ def update(parent, errors, replay, calibration, cutoff, directory, config, progr
             None if valid_only or rewrite or batch_failure or diagnostics["rejection_reason"] in {
                 "syntax", "nested_function", "calibration_fp_cap_infeasible",
             }
-            else _target_fixes(source, candidate, batch, current_cutoff, candidate_cutoff)
+            else _target_fixes(source, candidate, batch, current_cutoff, candidate_cutoff, **score_limits)
         )
         if diagnostics["rejection_reason"] is not None:
             candidate = source

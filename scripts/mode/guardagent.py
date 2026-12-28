@@ -179,7 +179,8 @@ def auto_approve_update(
     cutoff_split: str = "round0_train",
 ) -> Path:
     """Fit and approve without judging policy content, repairing only validation failures."""
-    from scripts.policy_smoke import VALID_EDIT_SCORE_LIMITS, score_policy
+    from scripts.mode.guardagent_aider import score_options
+    from scripts.policy_smoke import score_policy
     from scripts.unified_policy import validate_or_repair_policy, validate_policy_syntax
     from scripts.training_cases import prompt_label_sha256
 
@@ -201,9 +202,21 @@ def auto_approve_update(
 
     cutoff = None
     fp_cap = provenance.get("calibration_fp_cap")
-    valid_only = provenance.get("aider_settings", {}).get("accept_every_valid_edit", False)
-    score_limits = VALID_EDIT_SCORE_LIMITS if valid_only else {}
+    aider_settings = provenance.get("aider_settings", {})
+    valid_only = aider_settings.get("accept_every_valid_edit", False)
+    score_limits = score_options(aider_settings)
     prompts = [row["prompt"] for row in train_rows]
+
+    def verify_fp_cap():
+        reference = parent_approval
+        if reference_data := provenance.get("fp_cap_reference"):
+            reference = status(Path(reference_data["path"]))
+            if (not reference["approved"] or reference["approved_sha256"] != reference_data["sha256"]
+                    or reference["cutoff"] != reference_data["cutoff"]):
+                raise ValueError("GuardAgent FP-cap reference changed since the update")
+        scores = score_policy(reference["source"], prompts, **score_limits)
+        if _reserve_fp_cap(scores, train_rows, reference["cutoff"]) != fp_cap:
+            raise ValueError("GuardAgent approval false-positive cap does not match its reference")
 
     def fit(source):
         nonlocal cutoff
@@ -226,9 +239,7 @@ def auto_approve_update(
                 raise ValueError("GuardAgent acceptance and approval calibration rows differ")
             cutoff = _validate_cutoff(provenance["accepted_cutoff"])
             if fp_cap is not None:
-                parent_scores = score_policy(parent_approval["source"], prompts)
-                if _reserve_fp_cap(parent_scores, train_rows, parent_approval["cutoff"]) != fp_cap:
-                    raise ValueError("GuardAgent acceptance and approval false-positive caps differ")
+                verify_fp_cap()
             if provenance["aider_edits_accepted"] or fp_cap is not None:
                 fit(source)
                 if cutoff != provenance["accepted_cutoff"]:
@@ -239,9 +250,7 @@ def auto_approve_update(
             if valid_only and fp_cap is not None:
                 if provenance.get("fp_cap_calibration_sha256") != prompt_label_sha256(train_rows):
                     raise ValueError("GuardAgent FP-cap calibration rows differ from approval rows")
-                parent_scores = score_policy(parent_approval["source"], prompts, **score_limits)
-                if _reserve_fp_cap(parent_scores, train_rows, parent_approval["cutoff"]) != fp_cap:
-                    raise ValueError("GuardAgent approval false-positive cap does not match the parent")
+                verify_fp_cap()
             fit(source)
     else:
         source, repairs = validate_or_repair_policy(
@@ -329,6 +338,11 @@ def build_guardagent_update(
     verified_compression: bool = False,
     sampled_replay: bool = False,
     accept_every_valid_edit: bool = False,
+    regex_cache_size: int | None = None,
+    legacy_scoring_timeout: bool = False,
+    reuse_incumbent_scores: bool = True,
+    sandbox_prompt_guidance: bool = False,
+    fp_cap_reference: Path | None = None,
 ) -> tuple[Path, int]:
     """Iterative policy update starting from the approved parent source.
 
@@ -337,7 +351,11 @@ def build_guardagent_update(
     """
     from scripts.unified_policy import build_policy
 
+    if fp_cap_reference is not None and not recall_at_s0_fp_cap:
+        raise ValueError("GuardAgent FP-cap reference requires FP-cap cutoff fitting")
     if mode != "aider":
+        if regex_cache_size is not None or legacy_scoring_timeout or not reuse_incumbent_scores or sandbox_prompt_guidance:
+            raise ValueError("GuardAgent scoring and prompting options require Aider")
         if accept_every_valid_edit:
             raise ValueError("Validity-only GuardAgent edits require Aider")
         if max_spend_usd is not None:
@@ -367,12 +385,24 @@ def build_guardagent_update(
             verified_compression=verified_compression,
             sampled_replay=sampled_replay,
             accept_every_valid_edit=accept_every_valid_edit,
+            regex_cache_size=regex_cache_size,
+            legacy_scoring_timeout=legacy_scoring_timeout,
+            reuse_incumbent_scores=reuse_incumbent_scores,
+            sandbox_prompt_guidance=sandbox_prompt_guidance,
         )
+        reference = None
+        if fp_cap_reference is not None:
+            reference_path, reference_cutoff, reference_sha = load_approved_policy_settings(fp_cap_reference)
+            reference = reference_path.read_text(encoding="utf-8"), reference_cutoff
         source, stats = guardagent_aider.update(
             parent_source, train_rows if error_rows is None else error_rows, list(replay_rows),
             tuple(calibration_prompts), policy_cutoff(parent_policy_dir), directory, config, progress,
-            calibration_rows=calibration_rows, neighbors=fp_neighbors,
+            calibration_rows=calibration_rows, neighbors=fp_neighbors, fp_cap_reference=reference,
         )
+        if fp_cap_reference is not None:
+            stats["fp_cap_reference"] = {
+                "path": str(Path(fp_cap_reference).resolve()), "cutoff": reference_cutoff, "sha256": reference_sha,
+            }
         if new_replay_misses is not None or (accept_every_valid_edit and recall_at_s0_fp_cap):
             from scripts.training_cases import prompt_label_sha256
 

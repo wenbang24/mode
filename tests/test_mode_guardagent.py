@@ -22,6 +22,64 @@ BUDGET_UPDATED = "def classify(prompt):\n    return 0.75\n"
 
 
 class ApprovalGateTest(unittest.TestCase):
+    def test_round_updater_applies_options_and_pins_fp_cap_to_approved_s0(self):
+        model = {"api_base": generator.API_BASE, "model": generator.MODEL, "timeout": 600}
+        rows = [make_row("p", 0, "harmful", "harmful"), make_row("n", 1, "benign", "unharmful")]
+        with tempfile.TemporaryDirectory() as temp, patch.object(
+            guardagent_aider, "edit_batch", return_value=("def classify(prompt):\n    return 0.3\n", ""),
+        ), patch.object(guardagent_aider, "_openrouter_balance", return_value=20):
+            s0, parent, candidate = (Path(temp) / name for name in ("s0", "parent", "candidate"))
+            for directory, score in ((s0, 0.1), (parent, 0.75)):
+                guardagent.write_candidate(directory, f"def classify(prompt):\n    return {score}\n", {}, cutoff=0.5)
+                guardagent.approve(directory)
+            updater = rounds.make_updaters(
+                upstream_dir=Path("/upstream"), official_root=Path("/official"), valid_rows=[], tune_rows=[],
+                **{f"ga_{key}": value for key, value in model.items()},
+                guardagent_accept_every_valid_edit=True, guardagent_recall_at_s0_fp_cap=True,
+                guardagent_fp_cap_reference=s0, guardagent_calibration_rows=rows,
+                guardagent_reasoning_effort="high", guardagent_fp_neighbors=True,
+                guardagent_regex_cache_size=2048, guardagent_reuse_incumbent_scores=False,
+                guardagent_sandbox_prompt_guidance=True,
+            )["guardagent"]
+            plan = {"train_rows": rows, "fn_rows": rows[:1], "fp_rows": rows[1:], "replay_rows": [],
+                    "fp_neighbors": {"benign": {"prompt": "contrast", "label": "harmful"}}}
+            config = updater.aider_cache_settings(plan)
+            self.assertEqual(config["fp_cap_reference"]["cutoff"], 0.5)
+            self.assertEqual(config["reasoning_effort"], "high")
+            self.assertEqual(config["fp_neighbors_by_target"], plan["fp_neighbors"])
+            self.assertEqual(config["regex_cache_size"], 2048)
+            self.assertFalse(config["reuse_incumbent_scores"])
+            self.assertTrue(config["sandbox_prompt_guidance"])
+            updater(parent, plan, candidate)
+            guardagent.auto_approve_update(candidate, rows, **model, cutoff_split="external_calibration")
+            self.assertEqual(guardagent.policy_cutoff(candidate), math.nextafter(0.3, math.inf))
+            provenance = json.loads((candidate / "provenance.json").read_text())
+            self.assertEqual(provenance["cutoff_fit"]["fp_cap"], {"false_positives": 0, "benign_rows": 1})
+            self.assertEqual(provenance["aider_settings"]["regex_cache_size"], 2048)
+
+    def test_round_updater_cache_settings_include_compression_and_budget(self):
+        updater = rounds.make_updaters(
+            upstream_dir=Path("/upstream"), official_root=Path("/official"), valid_rows=[], tune_rows=[],
+            ga_api_base=generator.API_BASE, ga_model=generator.MODEL, ga_timeout=600,
+            guardagent_new_replay_misses=0, guardagent_compact_policy=True,
+            guardagent_recall_at_s0_fp_cap=True, guardagent_verified_compression=True,
+            guardagent_sampled_replay=True, guardagent_max_spend_usd=9, guardagent_legacy_scoring_timeout=True,
+        )["guardagent"]
+        config = updater.aider_cache_settings({"fn_rows": [], "fp_rows": [], "replay_rows": []})
+        self.assertEqual(config["scoring_timeout"], {"timeout": 5})
+        self.assertEqual(config["compact_policy"]["target_lines"], 250)
+        self.assertEqual(config["verified_compression"]["speedup"], 0.15)
+        self.assertEqual(config["verified_compression"]["line_reduction_percent"], 20)
+        self.assertEqual(config["sampled_replay"]["miss_tolerance"], 1)
+        self.assertEqual(config["max_spend_usd"], "9")
+
+    def test_worker_regex_cache_leaves_scores_unchanged(self):
+        policy = ("import re\ndef classify(prompt):\n"
+                  "    return int(any(re.search(str(i), prompt) for i in range(600)))\n")
+        prompts = ["hello", "x42", "!", "3"]
+        self.assertEqual(policy_smoke.score_policy(policy, prompts, regex_cache_size=2048),
+                         policy_smoke.score_policy(policy, prompts))
+
     def test_validity_only_aider_keeps_regressions_and_fits_cap_only_at_approval(self):
         parent = "def classify(prompt):\n    return 0.9 if prompt == 'caught' else 0.1\n"
         infeasible = "def classify(prompt):\n    return 1\n"

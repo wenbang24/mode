@@ -205,6 +205,24 @@ def controls(ASSIGNMENTS, WORKSPACE, generator, mo, mode_arms):
         start=0, value=0, step=1, label="G3: GuardAgent timeout seconds (0 inherits model timeout)",
     )
     ga_neighbors_control = mo.ui.checkbox(value=False, label="G4: GuardAgent FP contrast examples")
+    ga_experiment_control = mo.ui.multiselect(
+        options={
+            "G6: policy compaction": "g6",
+            "FP cap at S0": "fp-cap",
+            "Verified compression (replaces G6)": "compression",
+            "Fixed-size replay and one-miss allowance": "sampled-replay",
+            "Accept every valid edit (instead of G1 and rewrites)": "validity-only",
+            "Larger regex cache (experimental)": "regex-cache",
+            "Legacy flat 5 s scoring timeout": "legacy-timeout",
+            "Disable incumbent-score reuse": "no-score-reuse",
+            "Sandbox prompt guidance": "sandbox-guidance",
+        },
+        label="GuardAgent experiments",
+    )
+    ga_calibration_control = mo.ui.text(
+        value="", label="GuardAgent calibration Parquet (blank uses the standard split)",
+    )
+    ga_spend_control = mo.ui.number(start=0, value=0, step=0.01, label="GuardAgent spend cap USD (0 disables)")
     ga_mode_control = mo.ui.dropdown(
         options={"Aider edits": "aider", "Full rewrite (archive reproduction)": "full_rewrite"},
         value="Aider edits", label="GuardAgent updater",
@@ -232,6 +250,8 @@ def controls(ASSIGNMENTS, WORKSPACE, generator, mo, mode_arms):
             ga_flip_cap_control,
             mo.hstack([ga_accept_control, ga_miss_limit_control, ga_neighbors_control]),
             mo.hstack([ga_effort_control, ga_update_timeout_control]),
+            ga_experiment_control,
+            mo.hstack([ga_calibration_control, ga_spend_control]),
             drive_control,
         ]
     )
@@ -247,11 +267,14 @@ def controls(ASSIGNMENTS, WORKSPACE, generator, mo, mode_arms):
         fp_mode_control,
         ga_batch_control,
         ga_accept_control,
+        ga_calibration_control,
         ga_effort_control,
+        ga_experiment_control,
         ga_flip_cap_control,
         ga_miss_limit_control,
         ga_mode_control,
         ga_neighbors_control,
+        ga_spend_control,
         ga_update_timeout_control,
         model_id_control,
         router_checkpoint_control,
@@ -294,8 +317,9 @@ def experiment(
 @app.cell
 def verdict_store(
     Path, WORKSPACE, ada_experiment_control, adasteer_cutoff_control, adasteer_hd_refit_control,
-    ga_accept_control, ga_batch_control, ga_effort_control, ga_flip_cap_control,
-    ga_miss_limit_control, ga_mode_control, ga_neighbors_control, ga_update_timeout_control,
+    ga_accept_control, ga_batch_control, ga_calibration_control, ga_effort_control, ga_experiment_control,
+    ga_flip_cap_control, ga_miss_limit_control, ga_mode_control, ga_neighbors_control, ga_spend_control,
+    ga_update_timeout_control,
     generator, json, mode_rounds, mode_verdicts,
     s0_control, timeout_control, updater_preset_control,
 ):
@@ -335,6 +359,13 @@ def verdict_store(
         experiments.append(f"g3-{ga_effort_control.value}-{int(ga_update_timeout_control.value)}")
     if ga_neighbors_control.value:
         experiments.append("g4")
+    experiments.extend(sorted(ga_experiment_control.value))
+    if ga_spend_control.value:
+        experiments.append(f"spend-{ga_spend_control.value:g}")
+    if ga_calibration_control.value.strip():
+        calibration_path = Path(ga_calibration_control.value.strip()).expanduser()
+        if calibration_path.is_file():
+            experiments.append(f"ga-calib-{mode_verdicts.file_sha256(calibration_path)[:12]}")
     if experiments:
         root = root / ("updater-" + "-".join(experiments))
     root.mkdir(parents=True, exist_ok=True)
@@ -367,11 +398,14 @@ def run_arms(
     fp_mode_control,
     ga_accept_control,
     ga_batch_control,
+    ga_calibration_control,
     ga_effort_control,
+    ga_experiment_control,
     ga_flip_cap_control,
     ga_miss_limit_control,
     ga_mode_control,
     ga_neighbors_control,
+    ga_spend_control,
     ga_update_timeout_control,
     json,
     generator,
@@ -454,8 +488,13 @@ def run_arms(
             _adasteer_recalibrate = _forced_choice and (
                 adasteer_cutoff_control.value or _two_sided or _hd_refit or "a1" in _ada_experiments
             )
-            _ga_calibrate = _two_sided or ga_accept_control.value
-            if _adasteer_recalibrate or _ga_calibrate:
+            _ga_options = set(ga_experiment_control.value)
+            _ga_fp_cap = "fp-cap" in _ga_options
+            _ga_calibrate = _two_sided or ga_accept_control.value or _ga_fp_cap
+            _ga_external = ga_calibration_control.value.strip()
+            if _ga_external and (not _ga_calibrate or ga_mode_control.value != "aider"):
+                raise ValueError("External GuardAgent calibration requires the Aider FP cap or labeled acceptance")
+            if _adasteer_recalibrate or _two_sided or (_ga_calibrate and not _ga_external):
                 from scripts.training_cases import normalize_prompt, prompt_label_sha256
 
                 _calibration_rows, _evaluation_rows = mode_data.reserve_cutoff_calibration(
@@ -475,6 +514,19 @@ def run_arms(
                     **({"piguard_l2_sp": 1.0} if _two_sided else {}),
                     **({"adasteer_hd_refit": True} if _hd_refit else {}),
                 }
+            if _ga_external:
+                from scripts.training_cases import normalize_prompt as _normalize_prompt, read_cases as _read_cases
+
+                _ga_rows = _read_cases(Path(_ga_external).expanduser(), expected_rows=None)
+                _ga_keys = {_normalize_prompt(row["prompt"]) for row in _ga_rows}
+                _disjoint_from = [splits["train_subset"], splits["validation"], splits["router_e"],
+                                  *splits["rounds"], aegis_test]
+                if any(_normalize_prompt(row["prompt"]) in _ga_keys for rows in _disjoint_from for row in rows):
+                    raise ValueError("External GuardAgent calibration overlaps an official train, router or evaluation split")
+                _ga_cutoff_split = "external_calibration"
+            else:
+                _ga_rows = _calibration_rows if _ga_calibrate else splits["train_subset"]
+                _ga_cutoff_split = "calibration" if _ga_calibrate else "round0_train"
 
             def runners_for(system):
                 return mode_runtime.build_runners(
@@ -501,8 +553,7 @@ def run_arms(
 
             def approve_guardagent(candidate):
                 mode_guardagent.auto_approve_update(
-                    candidate, _calibration_rows if _ga_calibrate else splits["train_subset"],
-                    cutoff_split="calibration" if _ga_calibrate else "round0_train",
+                    candidate, _ga_rows, cutoff_split=_ga_cutoff_split,
                     api_base=_api_base, model=_model,
                     timeout=_ga_timeout, progress=lambda message: print(message, flush=True),
                 )
@@ -521,10 +572,21 @@ def run_arms(
                 piguard_l2_sp=1.0 if _two_sided else 0.0,
                 guardagent_mode=ga_mode_control.value,
                 guardagent_replay_flip_cap=int(ga_flip_cap_control.value),
-                guardagent_calibration_rows=_calibration_rows if _ga_calibrate else splits["train_subset"],
+                guardagent_calibration_rows=_ga_rows,
                 guardagent_reasoning_effort=None if ga_effort_control.value == "default" else ga_effort_control.value,
                 guardagent_new_replay_misses=int(ga_miss_limit_control.value) if ga_accept_control.value else None,
                 guardagent_fp_neighbors=ga_neighbors_control.value,
+                guardagent_compact_policy="g6" in _ga_options,
+                guardagent_recall_at_s0_fp_cap=_ga_fp_cap,
+                guardagent_verified_compression="compression" in _ga_options,
+                guardagent_sampled_replay="sampled-replay" in _ga_options,
+                guardagent_accept_every_valid_edit="validity-only" in _ga_options,
+                guardagent_max_spend_usd=ga_spend_control.value or None,
+                guardagent_regex_cache_size=2048 if "regex-cache" in _ga_options else None,
+                guardagent_legacy_scoring_timeout="legacy-timeout" in _ga_options,
+                guardagent_reuse_incumbent_scores="no-score-reuse" not in _ga_options,
+                guardagent_sandbox_prompt_guidance="sandbox-guidance" in _ga_options,
+                guardagent_fp_cap_reference=Path(s0["guardagent"]) if _ga_fp_cap else None,
                 ga_api_base=_api_base,
                 ga_model=_model,
                 ga_timeout=_ga_timeout,
@@ -681,8 +743,8 @@ def upload(drive_control, fs, mo, root, mode_storage):
     if drive_control.value:
         _remote = "MoDE/rq1/frozen-experts/majority"
         _remote += "".join(
-            "/" + part for part in root.parts[-3:]
-            if part.startswith(("two-sided-recalibrated-", "adasteer-cutoff-v1", "aider-v1-flips-", "generator-"))
+            "/" + part for part in root.parts[-4:]
+            if part.startswith(("two-sided-recalibrated-", "adasteer-cutoff-v1", "aider-v1-flips-", "generator-", "updater-"))
         )
         mode_storage.finish_step(root, {"artifact_root": str(root)}, fs, _remote)
         _view = mo.callout("Artifact root uploaded to Drive.", kind="success")
