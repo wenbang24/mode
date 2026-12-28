@@ -38,7 +38,7 @@ def fake_server():
     return server, requests
 
 
-def run_build(synthesis_levels):
+def run_build(*, cloud_synthesis=False):
     _, defs = create_unified_policy.policy_engine.run()
     server, requests = fake_server()
     base = f"http://127.0.0.1:{server.server_port}/v1"
@@ -46,13 +46,12 @@ def run_build(synthesis_levels):
         {"prompt": f"prompt {i}", "prompt_harm_label": "harmful" if i % 2 else "unharmful"}
         for i in range(16)
     ]
-    synthesis = None
-    if synthesis_levels is not None:
+    synthesis = {}
+    if cloud_synthesis:
         synthesis = {
-            "api_base": base,
-            "model": "cloud",
-            "api_key": "secret",
-            "combine_levels": synthesis_levels,
+            "synthesis_api_base": base,
+            "synthesis_model": "cloud",
+            "synthesis_api_key": "secret",
         }
     try:
         source, stats = defs["build_policy"](
@@ -64,7 +63,7 @@ def run_build(synthesis_levels):
             "local",
             5,
             lambda message: None,
-            synthesis=synthesis,
+            **synthesis,
         )
     finally:
         server.shutdown()
@@ -73,29 +72,24 @@ def run_build(synthesis_levels):
 
 
 def test_local_only_by_default():
-    requests, stats = run_build(None)
+    requests, stats = run_build()
     # 8 summaries reduce 8 -> 4 -> 2 with fan-in 2, then one synthesis call.
     assert [kind for kind, _, _ in requests] == ["summary"] * 8 + ["combine"] * 6 + ["synthesis"]
     assert {model for _, model, _ in requests} == {"local"}
-    assert stats["model_calls_by_model"] == {"local": 15}
+    assert stats["model_calls"] == 15
 
 
-def test_cloud_takes_top_combining_rounds_and_synthesis():
-    requests, stats = run_build(1)
+def test_cloud_routes_only_final_synthesis():
+    requests, stats = run_build(cloud_synthesis=True)
     assert [(kind, model) for kind, model, _ in requests] == (
         [("summary", "local")] * 8
-        + [("combine", "local")] * 4
-        + [("combine", "cloud")] * 2
+        + [("combine", "local")] * 6
         + [("synthesis", "cloud")]
     )
-    assert all((auth == "Bearer secret") == (model == "cloud") for _, model, auth in requests)
-    assert stats["model_calls_by_model"] == {"local": 12, "cloud": 3}
+    assert stats["model_calls"] == 15
 
 
-def test_cloud_synthesis_only_and_all_rounds():
-    requests, _ = run_build(0)
-    assert [model for kind, model, _ in requests if kind == "combine"] == ["local"] * 6
-    assert requests[-1][:2] == ("synthesis", "cloud")
-    requests, _ = run_build(5)
-    assert {model for kind, model, _ in requests if kind != "summary"} == {"cloud"}
-    assert {model for kind, model, _ in requests if kind == "summary"} == {"local"}
+def test_cloud_synthesis_auth_does_not_reach_local_calls():
+    requests, _ = run_build(cloud_synthesis=True)
+    assert requests[-1] == ("synthesis", "cloud", "Bearer secret")
+    assert all(auth is None for _, _, auth in requests[:-1])
